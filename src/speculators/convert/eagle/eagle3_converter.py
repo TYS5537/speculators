@@ -122,21 +122,15 @@ class Eagle3Converter:
         )
         verifier_config = self._create_verifier_config(base_model)
 
-        proposal_config = GreedyTokenProposalConfig(
-            proposal_type="greedy",
-            speculative_tokens=3,
-        )
-
-        speculators_config = SpeculatorsConfig(
-            algorithm="eagle3",
-            proposal_methods=[proposal_config],
-            default_proposal_method="greedy",
-            verifier=verifier_config,
-        )
-
         return Eagle3SpeculatorConfig(
             transformer_layer_config=transformer_config,
-            speculators_config=speculators_config,
+            speculators_config=SpeculatorsConfig.with_proposal(
+                algorithm="eagle3",
+                proposal=GreedyTokenProposalConfig(
+                    proposal_type="greedy", speculative_tokens=3
+                ),
+                verifier=verifier_config,
+            ),
             draft_vocab_size=eagle_config.get("draft_vocab_size", 32000),
             norm_before_residual=norm_before_residual,
             norm_before_fc=norm_before_fc or eagle_config.get("norm_before_fc", False),

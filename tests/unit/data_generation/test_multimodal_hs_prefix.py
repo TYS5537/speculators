@@ -128,6 +128,37 @@ def api(monkeypatch):
     )
 
 
+def test_fp8_prefix_validates_scales_and_keeps_each_tokens_scale(api):
+    from hs_connectors.fp8_utils import (  # noqa: PLC0415
+        dequantize_fp8_tensor,
+        quantize_tensor_to_fp8,
+    )
+
+    states = torch.arange(24, dtype=torch.float32).reshape(4, 2, 3)
+    quantized, scales = quantize_tensor_to_fp8(states)
+    raw = {
+        "token_ids": torch.arange(4),
+        "hidden_states": quantized,
+        "hidden_states_scales": scales,
+    }
+    prefix = api.offline.align_hidden_states(raw, [0, 1], allow_prefix=True)
+    restored = dequantize_fp8_tensor(
+        prefix["hidden_states"], prefix["hidden_states_scales"]
+    )
+    torch.testing.assert_close(restored, dequantize_fp8_tensor(quantized, scales)[:2])
+    for bad_scale in (None, scales[:2], scales.flatten(), -scales, scales * torch.nan):
+        bad = raw | {"hidden_states_scales": bad_scale}
+        with pytest.raises(ValueError, match="scales"):
+            api.offline.align_hidden_states(bad, [0, 1], allow_prefix=True)
+    states[-1, 0, 0] = torch.nan
+    with pytest.raises(ValueError, match="non-finite"):
+        api.offline.align_hidden_states(
+            raw | {"hidden_states": states.to(quantized.dtype)},
+            [0, 1],
+            allow_prefix=True,
+        )
+
+
 def _row():
     return {
         "input_ids": torch.tensor([10, 20]),
@@ -477,6 +508,7 @@ def test_template_end_markers_match_preprocessing(
         "json": json,
         "Path": Path,
         "log": logging.getLogger("template-parity"),
+        "normalize_conversation": preprocessing_helpers.normalize_conversation,
         "_adapt_conv_for_vllm": preprocessing_helpers._adapt_conv_for_vllm,
         "_parse_tools": preprocessing_helpers.parse_conv_tools,
     }

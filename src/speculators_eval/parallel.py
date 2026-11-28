@@ -15,6 +15,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 
+from speculators_eval.cli import LEAGLE_OPTIMIZATIONS
 from speculators_eval.data import (
     dataset_id,
     discover_datasets,
@@ -102,16 +103,9 @@ def _proposal_worker_args(args) -> list[str]:
             result.append(f"--{flag}")
         elif value is False:
             result.append(f"--no-{flag}")
-    for flag in (
-        "leagle_sparse_candidates",
-        "leagle_static_kv",
-        "leagle_reuse_rollout_buffers",
-        "leagle_static_target_kv",
-        "leagle_selective_target_hidden_states",
-        "leagle_share_output_head",
-    ):
-        if getattr(args, flag, False):
-            result.append("--" + flag.replace("_", "-"))
+    for name in LEAGLE_OPTIMIZATIONS:
+        if getattr(args, f"leagle_{name}", False):
+            result.append("--leagle-" + name.replace("_", "-"))
     return result
 
 
@@ -305,7 +299,7 @@ def _run_parallel_datasets(args, *, entrypoint, pool):
             read_worker_row(shard_output_dir) for _, shard_output_dir, _ in processes
         ]
         row = aggregate_rows(dataset, shard_rows)
-        if not args.measure_base_speedup:
+        if not args.measure_base_speedup and not getattr(args, "check_greedy", False):
             row["elapsed_s"] = time.perf_counter() - dataset_start
             row["requests_per_second"] = (
                 row["num_requests"] / row["elapsed_s"] if row["elapsed_s"] else 0

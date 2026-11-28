@@ -3,6 +3,23 @@
 import argparse
 from pathlib import Path
 
+LEAGLE_OPTIMIZATIONS = {
+    "sparse_candidates": (
+        "Experimental compact candidate sampling and exact sparse-q "
+        "rejection correction"
+    ),
+    "static_kv": (
+        "Experimental request-local preallocated LEAGLE prefix/rollout KV buffers"
+    ),
+    "reuse_rollout_buffers": (
+        "Experimental reuse of rollout buffer storage across rounds; "
+        "requires --leagle-static-kv and verified-prefix KV reuse"
+    ),
+    "static_target_kv": "Preallocated target KV with speculative rollback",
+    "selective_target_hidden_states": "Capture only the required Qwen3 target states",
+    "share_output_head": "Share identical frozen draft/teacher output weights",
+}
+
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -59,7 +76,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--keep-target-hs", action="store_true")
     parser.add_argument("--datasets-root", type=Path, required=True)
     parser.add_argument("--datasets", default=None)
-    parser.add_argument("--output-dir", type=Path, default=Path("dspark_offline_eval"))
+    parser.add_argument(
+        "--output-dir", type=Path, default=Path("speculators_offline_eval")
+    )
     parser.add_argument(
         "--max-samples",
         type=int,
@@ -80,7 +99,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--check-greedy",
         action="store_true",
-        help="Audit HF temperature=0 outputs against target-only generation.",
+        help="Audit HF temperature=0 outputs against target-only generation. "
+        "Throughput timings exclude this check.",
     )
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--seed", type=int, default=980406)

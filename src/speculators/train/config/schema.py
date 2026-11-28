@@ -34,7 +34,12 @@ from speculators.models.leagle.options import (
 )
 from speculators.models.leagle.options import TRAINING_DEFAULTS as LEAGLE_DEFAULTS
 from speculators.models.mmuse.config import MMuseOptions
-from speculators.train.leagle_optimizations import resolve_optimization_groups
+from speculators.train.leagle_optimizations import (
+    resolve_optimization_groups,
+    validate_cache_dependencies,
+    validate_optimization_options,
+)
+from speculators.train.model_config import validate_leagle_training_options
 
 # A bool that must render as an argparse ``--x/--no-x`` (``BooleanOptionalAction``)
 # even though it defaults to False. Bools defaulting to True or None get that form
@@ -1121,116 +1126,22 @@ class TrainConfig(BaseSettings):
             self.dflash.block_size = 16 if is_dflash else 8
 
     @model_validator(mode="after")
-    def _validate_loop_training(self) -> "TrainConfig":
-        if self.draft.loop_mode != "full" and self.speculator_type != "leagle":
-            raise ValueError(
-                "--loop-mode is only supported by --speculator-type leagle"
-            )
-        if self.loss.leagle_loop_hs_loss and (
-            self.speculator_type != "leagle" or self.draft.candidate_head_only
-        ):
-            raise ValueError(
-                "Loop HS alignment requires --speculator-type leagle and backbone "
-                "training; --candidate-head-only is unsupported"
-            )
-        return self
-
-    @model_validator(mode="after")
-    def _validate_candidate_head(self) -> "TrainConfig":
-        if (
-            self.draft.candidate_head
-            or self.draft.candidate_head_only
-            or not self.draft.candidate_rerank
-            or self.draft.candidate_head_train_stride > 1
-        ) and self.speculator_type != "leagle":
-            raise ValueError(
-                "--candidate-head / --no-candidate-rerank are only supported "
-                "by --speculator-type leagle"
-            )
-        if self.draft.candidate_head_only and (
-            not self.draft.from_pretrained or not self.draft.candidate_rerank
-        ):
-            raise ValueError(
-                "--candidate-head-only requires --from-pretrained "
-                "and candidate reranking"
-            )
-        if self.draft.candidate_head_only and any(
-            value is not None
-            for value in (
-                self.draft.draft_vocab_size,
-                self.draft.d2t_path,
-                self.draft.t2d_path,
-                self.draft.token_freq_path,
-            )
-        ):
-            raise ValueError(
-                "Candidate-only training inherits vocabulary mappings; "
-                "omit vocabulary overrides"
-            )
+    def _validate_leagle_training(self) -> "TrainConfig":
+        validate_leagle_training_options(self.speculator_type, self.draft, self.loss)
         return self
 
     @model_validator(mode="after")
     def _validate_leagle_optimizations(self) -> "TrainConfig":
         for name, value in resolve_optimization_groups(self.flatten()).items():
             setattr(self.trainer, name, value)
-        enabled = (
-            self.trainer.leagle_reuse_training_kv
-            or self.trainer.leagle_chunked_loss
-            or self.trainer.leagle_sparse_attention
-            or self.trainer.leagle_candidate_grad_addmm
-            or self.trainer.leagle_candidate_backward_recompute
-            or self.trainer.leagle_teacher_cache
-            or self.trainer.leagle_cache_frozen_head_weights
-            or self.trainer.leagle_cache_teacher_indices
-            or self.trainer.leagle_masked_head
-            or self.trainer.leagle_teacher_cache_supervised
-            or self.trainer.leagle_shared_loss_normalization
-            or self.trainer.leagle_stream_main_loss
-            or self.trainer.leagle_align_candidate_chunks
-            or self.trainer.leagle_selective_checkpoint
-            or self.trainer.leagle_cache_attention_masks
-            or self.trainer.leagle_fsdp_keep_forward_params
-            or self.trainer.leagle_share_output_head
-            or self.trainer.leagle_ddp_gradient_as_bucket_view
-            or self.trainer.leagle_ddp_batched_grad_copy
-            or self.trainer.leagle_ddp_bucket_cap_mb is not None
+        validate_optimization_options(
+            self.trainer, self.speculator_type, self.draft.draft_attn_impl
         )
-        if enabled and self.speculator_type != "leagle":
-            raise ValueError(
-                "LEAGLE training optimizations require --speculator-type leagle"
-            )
-        if (
-            self.trainer.leagle_sparse_attention
-            and self.draft.draft_attn_impl != "sdpa"
-        ):
-            raise ValueError("LEAGLE sparse attention requires --draft-attn-impl sdpa")
-        if (
-            self.trainer.leagle_teacher_cache_supervised
-            and not self.trainer.leagle_teacher_cache
-        ):
-            raise ValueError("Supervised teacher cache requires --leagle-teacher-cache")
-        if self.trainer.leagle_fsdp_keep_forward_params and not self.trainer.fsdp_shard:
-            raise ValueError("LEAGLE parameter retention requires --fsdp-shard")
         from speculators.train.ddp_options import validate_ddp_options  # noqa: PLC0415
 
+        # The typed CLI reports backend errors before DDP and cache errors afterwards.
         validate_ddp_options(self.trainer)
-        if (
-            self.trainer.leagle_cache_teacher_indices
-            and not self.trainer.leagle_teacher_cache
-        ):
-            raise ValueError("Teacher index plans require --leagle-teacher-cache")
-        if (
-            self.trainer.leagle_selective_checkpoint
-            or self.trainer.leagle_cache_attention_masks
-        ) and not self.trainer.leagle_sparse_attention:
-            raise ValueError(
-                "Selective checkpoint and mask cache require sparse attention"
-            )
-        if (
-            self.trainer.leagle_selective_checkpoint
-            and not self.trainer.activation_checkpointing
-        ):
-            raise ValueError("Selective checkpoint requires activation checkpointing")
+        validate_cache_dependencies(self.trainer)
         return self
 
     @model_validator(mode="after")

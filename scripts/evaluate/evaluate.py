@@ -193,19 +193,15 @@ def _run_subset(
     """Run benchmark for one subset.
 
     *subset* is the human-readable label used for output file names and the
-    acceptance CSV.  When ``guidellm_common["dataset"]`` is a local file path
-    the ``--data-args`` flag is suppressed automatically; when it is an HF
-    dataset ID *subset* is also passed as the data-args filter so guidellm
-    loads just that split.
+    acceptance CSV. GuideLLM reads a local file directly. For a dataset ID
+    or directory it loads the named subset's JSONL file.
     """
 
     logger.info("[%s] Starting", subset)
     safe = subset.replace("/", "_").replace(" ", "_")
     max_tokens = 4096
 
-    # For local JSONL files (SPEED-Bench) the dataset path IS the file —
-    # no --data-args needed.  For HF datasets subset name doubles as the filter.
-    guidellm_subset = None if Path(guidellm_common["dataset"]).exists() else subset
+    guidellm_subset = None if Path(guidellm_common["dataset"]).is_file() else subset
 
     if is_sweep:
         gen_len_dir = artifacts_dir / "gen_len"
@@ -225,8 +221,7 @@ def _run_subset(
             [gen_len_output],
             gen_len_dir / f"max_tokens_{safe}.json",
         )
-        key = guidellm_subset if guidellm_subset else safe
-        max_tokens = mapping.get(key, max_tokens)
+        max_tokens = mapping.get(safe, max_tokens)
         logger.info("[%s] max_tokens=%d", subset, max_tokens)
 
     baseline = _require_metrics(metrics_url)
@@ -281,6 +276,14 @@ def _run_subset(
     return acceptance_csv, perf_csv, max_tokens if is_sweep else None
 
 
+def _dataset_labels(dataset: Path, subsets: str) -> list[str]:
+    if dataset.is_file():
+        if subsets != DEFAULT_SUBSETS:
+            logger.warning("--subsets is ignored for a single dataset file")
+        return [dataset.stem]
+    return list(dict.fromkeys(s.strip() for s in subsets.split(",") if s.strip()))
+
+
 def run_benchmark(args: argparse.Namespace) -> None:
     check_dependencies()
     is_sweep = args.mode == "sweep"
@@ -304,11 +307,11 @@ def run_benchmark(args: argparse.Namespace) -> None:
     all_max_tokens: dict[str, int] = {}
 
     # Build a flat list of (label, guidellm_common) to run uniformly.
-    # _run_subset auto-detects whether --data-args is needed from the dataset path.
     dataset_spec = args.dataset
+    dataset_file = Path(dataset_spec)
     run_items: list[tuple[str, dict]] = []
 
-    if dataset_spec.startswith("speedbench/"):
+    if dataset_spec.startswith("speedbench/") and not dataset_file.is_file():
         if not getattr(args, "speedbench_data_dir", None):
             logger.error(
                 "--speedbench-data-dir is required for speedbench/ datasets.\n"
@@ -336,7 +339,7 @@ def run_benchmark(args: argparse.Namespace) -> None:
             "data_column_mapper": args.data_column_mapper,
             "max_concurrency": args.max_concurrency,
         }
-        for subset in [s.strip() for s in args.subsets.split(",") if s.strip()]:
+        for subset in _dataset_labels(dataset_file, args.subsets):
             run_items.append((subset, guidellm_common))
 
     logger.info(
@@ -403,12 +406,12 @@ def main() -> None:
     parser.add_argument(
         "--dataset",
         default=DEFAULT_DATASET,
-        help=f"HF dataset ID or local directory (default: {DEFAULT_DATASET})",
+        help=f"HF dataset ID, directory, or JSONL file (default: {DEFAULT_DATASET})",
     )
     parser.add_argument(
         "--subsets",
         default=DEFAULT_SUBSETS,
-        help="Comma-separated subset names (default: all 9 standard subsets)",
+        help="Comma-separated subsets for an HF dataset or directory (default: all 9)",
     )
     parser.add_argument(
         "--output-dir",

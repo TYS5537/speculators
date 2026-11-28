@@ -59,7 +59,7 @@ try:
 except ImportError:  # pragma: no cover - optional dependency
     tqdm = None
 
-logger = logging.getLogger("dspark_offline_eval")
+logger = logging.getLogger("speculators_eval")
 torch = None
 DynamicCache = None
 _TOKEN_LOGIT_RANK = 2
@@ -296,7 +296,7 @@ def _ensure_loaded_vocab_mappings(draft_model, args: argparse.Namespace) -> None
     )
     if d2t is None or t2d is None:
         raise ValueError(
-            "DSpark draft uses a pruned draft vocab, but no real d2t/t2d mapping "
+            "The draft uses a pruned draft vocab, but no real d2t/t2d mapping "
             "was loaded. Pass --d2t-path and --t2d-path, or place d2t.npy and "
             "t2d.npy under --draft-model."
         )
@@ -774,6 +774,7 @@ class DSparkOfflineRunner:
             getattr(draft_model, "correction_head", None) is not None
             and not self.sample_from_anchor
             and correction_output_mode == "logits"
+            and getattr(draft_model.config, "correction_logit_feedback", True)
         )
         configure = getattr(target_model, "configure_evaluation", None)
         if configure is not None:
@@ -1207,6 +1208,28 @@ class DSparkOfflineRunner:
             )
 
     def generate_one(self, prompt: str, stop_token_ids: list[int] | None):
+        response = self.generate_unchecked(prompt, stop_token_ids)
+        if getattr(self.args, "check_greedy", False):
+            self.audit_greedy(prompt, response, stop_token_ids)
+        return response
+
+    def audit_greedy(self, prompt, response, stop_token_ids):
+        from speculators_eval.leagle_decoding import (  # noqa: PLC0415
+            check_greedy_output,
+        )
+
+        input_ids = self.tokenizer(
+            prompt, return_tensors="pt", add_special_tokens=False
+        ).input_ids.to(self.device)
+        check_greedy_output(
+            self.target_model,
+            input_ids,
+            response,
+            int(self.args.max_new_tokens),
+            stop_token_ids,
+        )
+
+    def generate_unchecked(self, prompt: str, stop_token_ids: list[int] | None):
         token_options = {"return_tensors": "pt"}
         if getattr(self.args, "target_backend", "hf") == "hf":
             token_options["add_special_tokens"] = False
@@ -1239,18 +1262,6 @@ class DSparkOfflineRunner:
                 )
 
             response = generate()
-            if getattr(self.args, "check_greedy", False):
-                from speculators_eval.leagle_decoding import (  # noqa: PLC0415
-                    check_greedy_output,
-                )
-
-                check_greedy_output(
-                    self.target_model,
-                    input_ids,
-                    response,
-                    int(self.args.max_new_tokens),
-                    stop_token_ids,
-                )
             if replay:
                 self.target_model.audit(generate, response)
             return response
@@ -1285,11 +1296,11 @@ def _synchronize_device(device) -> None:
         synchronize(device)
 
 
-def _timed_generate(runner, prompt: str, stop_token_ids: list[int] | None):
-    _synchronize_device(runner.device)
+def _timed_generate(generate, device, prompt: str, stop_token_ids: list[int] | None):
+    _synchronize_device(device)
     start_time = time.perf_counter()
-    response = runner.generate_one(prompt, stop_token_ids)
-    _synchronize_device(runner.device)
+    response = generate(prompt, stop_token_ids)
+    _synchronize_device(device)
     return response, time.perf_counter() - start_time
 
 
@@ -1312,7 +1323,7 @@ def _warmup_dataset(
     warmup_records = indexed_records[:warmup_samples]
     if warmup_records:
         logger.info(
-            "[%s] warming up DSpark and base model with %d sample(s)",
+            "[%s] warming up draft and base model with %d sample(s)",
             dataset,
             len(warmup_records),
         )
@@ -1356,7 +1367,7 @@ def _log_dataset_progress(
         base_tps = base_total_output_tokens / base_elapsed_s if base_elapsed_s else 0.0
         speedup = out_tps / base_tps if base_tps else 0.0
         logger.info(
-            "[%s] %d/%d samples | DSpark=%.2f tok/s | "
+            "[%s] %d/%d samples | draft=%.2f tok/s | "
             "base=%.2f tok/s | speedup=%.3fx | acc_len=%.3f",
             dataset,
             processed,
@@ -1368,15 +1379,7 @@ def _log_dataset_progress(
         )
 
 
-def _evaluate_dataset(
-    *,
-    path: Path,
-    runner: DSparkOfflineRunner,
-    base_runner: BaseModelOfflineRunner | None,
-    args: argparse.Namespace,
-    stop_token_ids: list[int] | None,
-) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    dataset = _dataset_id(path, args.datasets_root)
+def _load_dataset_shard(path: Path, dataset: str, args: argparse.Namespace):
     records = _load_jsonl(path)
     total_records = len(records)
     records = _select_eval_records(
@@ -1393,12 +1396,23 @@ def _evaluate_dataset(
             total_records,
             int(args.seed),
         )
-    indexed_records = _shard_records(
+    return _shard_records(
         records,
         shard_index=getattr(args, "worker_shard_index", None),
         num_shards=getattr(args, "worker_num_shards", 1),
     )
 
+
+def _evaluate_dataset(
+    *,
+    path: Path,
+    runner: DSparkOfflineRunner,
+    base_runner: BaseModelOfflineRunner | None,
+    args: argparse.Namespace,
+    stop_token_ids: list[int] | None,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    dataset = _dataset_id(path, args.datasets_root)
+    indexed_records = _load_dataset_shard(path, dataset, args)
     stats = EvalStats(
         probability_diagnostics_available=getattr(
             getattr(runner, "target_model", None),
@@ -1429,6 +1443,8 @@ def _evaluate_dataset(
 
     # Keep the wall-clock boundary before progress construction. Paired runs
     # instead accumulate only the synchronized generation times below.
+    check_greedy = getattr(args, "check_greedy", False)
+    generate = runner.generate_unchecked if check_greedy else runner.generate_one
     start_time = time.perf_counter()
     iterator = indexed_records
     if tqdm is not None and not args.no_progress:
@@ -1456,21 +1472,30 @@ def _evaluate_dataset(
             )
             if base_runner is None:
                 with profile_stage(getattr(runner, "target_model", None), "generation"):
-                    response = runner.generate_one(prompt, stop_token_ids)
+                    response = generate(prompt, stop_token_ids)
             else:
                 response, dspark_elapsed = _timed_generate(
-                    runner,
+                    generate,
+                    runner.device,
                     prompt,
                     stop_token_ids,
                 )
                 base_response, base_elapsed = _timed_generate(
-                    base_runner,
+                    base_runner.generate_one,
+                    base_runner.device,
                     prompt,
                     stop_token_ids,
                 )
                 stats.elapsed_s += dspark_elapsed
                 base_elapsed_s += base_elapsed
                 base_total_output_tokens += int(base_response.num_output_tokens)
+            if check_greedy:
+                _synchronize_device(runner.device)
+                audit_start = time.perf_counter()
+                runner.audit_greedy(prompt, response, stop_token_ids)
+                _synchronize_device(runner.device)
+                # Unpaired throughput uses dataset wall time. Pause it for the audit.
+                start_time += time.perf_counter() - audit_start
         stats.add_response(response)
         profiler.count("samples", 1)
         profiler.count("output_tokens", int(response.num_output_tokens))

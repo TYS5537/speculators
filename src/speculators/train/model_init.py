@@ -19,6 +19,13 @@ from speculators.utils.loading import is_config_only_dir
 _LOGGER = logging.getLogger(__name__)
 
 
+def _checkpoint_config(
+    path: str, config: SpeculatorModelConfig | None
+) -> SpeculatorModelConfig:
+    """Reuse the config already reconciled for logging when invoked by the CLI."""
+    return config if config is not None else SpeculatorModelConfig.from_pretrained(path)
+
+
 def build_from_config_only(
     model_class: type[SpeculatorModel],
     path: str,
@@ -29,6 +36,7 @@ def build_from_config_only(
     training_args: argparse.Namespace | None = None,
     *,
     logger: logging.Logger | None = None,
+    config: SpeculatorModelConfig | None = None,
 ) -> SpeculatorModel:
     """Initialize a fresh draft from a saved speculator *config* (no weights).
 
@@ -37,7 +45,7 @@ def build_from_config_only(
     no trained draft weights to restore (decoder weights are randomly initialized).
     """
     logger = _LOGGER if logger is None else logger
-    config = SpeculatorModelConfig.from_pretrained(path)
+    config = _checkpoint_config(path, config)
     model_class = SpeculatorModel.registered_model_class_from_config(config)
     if training_args is not None:
         reconcile_pretrained_config_args(training_args, config, logger=logger)
@@ -72,6 +80,7 @@ def build_draft_model(
     draft_vocab_size: int | None,
     *,
     logger: logging.Logger | None = None,
+    pretrained_config: SpeculatorModelConfig | None = None,
 ) -> SpeculatorModel:
     """Resolve the draft model from one of these sources:
 
@@ -95,7 +104,7 @@ def build_draft_model(
 
         if not args.from_pretrained:
             raise ValueError("Candidate-only training requires --from-pretrained")
-        config = SpeculatorModelConfig.from_pretrained(args.from_pretrained)
+        config = _checkpoint_config(args.from_pretrained, pretrained_config)
         return build_candidate_training_model(args, config, t2d, d2t)
     if args.from_pretrained:
         if is_config_only_dir(args.from_pretrained):
@@ -115,14 +124,15 @@ def build_draft_model(
                 ),
                 training_args=args,
                 logger=logger,
+                config=pretrained_config,
             )
+        config = _checkpoint_config(args.from_pretrained, pretrained_config)
+        reconcile_pretrained_config_args(args, config, logger=logger)
         if args.speculator_type != "mtp":
             # _attn_implementation is never serialized by HF configs, so re-apply
             # the CLI selection before construction -- mirroring from_training_args.
             # MTP is skipped: its from_training_args never sets the field and its
             # __init__ resolves its own default ("eager") when it is absent.
-            config = SpeculatorModelConfig.from_pretrained(args.from_pretrained)
-            reconcile_pretrained_config_args(args, config, logger=logger)
             config.transformer_layer_config._attn_implementation = (  # noqa: SLF001
                 args.draft_attn_impl
             )
@@ -135,8 +145,6 @@ def build_draft_model(
             )
         # MTP keeps its own attention default, but it still needs the same saved
         # architecture/explicit-override checks as the other checkpoint paths.
-        config = SpeculatorModelConfig.from_pretrained(args.from_pretrained)
-        reconcile_pretrained_config_args(args, config, logger=logger)
         return model_class.from_pretrained(
             args.from_pretrained,
             config=config,

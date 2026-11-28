@@ -21,6 +21,7 @@ from speculators.models import metrics
         ("dflash_loss_decay", utils),
         ("exp_loss_decay", utils),
         ("dpace_loss_decay", utils),
+        ("compound_loss", utils),
     ],
 )
 def test_legacy_imports_reexport_shared_primitives(name, owner):
@@ -30,7 +31,6 @@ def test_legacy_imports_reexport_shared_primitives(name, owner):
 def test_numerically_distinct_legacy_policies_are_not_replaced():
     assert metrics.js_div_loss is not eager.js_div_loss
     assert metrics.neg_log_acceptance_loss is not eager.neg_log_acceptance_loss
-    assert metrics.compound_loss is not utils.compound_loss
     assert signature(metrics.loss_function).parameters["loss_fn"].default is (
         eager.kl_div_loss
     )

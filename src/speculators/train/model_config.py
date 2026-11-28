@@ -1,11 +1,67 @@
 """Training model-configuration compatibility and checkpoint override policy."""
 
 import argparse
+import json
 import logging
+import math
+from pathlib import Path
 
 from transformers import PretrainedConfig
 
 from speculators.models.mmuse.config import MMUSE_OPTION_FIELDS, validate_mmuse_options
+
+
+def validate_leagle_training_options(
+    speculator_type: str,
+    draft,
+    loss,
+    *,
+    candidate_type_error: str = (
+        "--candidate-head / --no-candidate-rerank are only supported "
+        "by --speculator-type leagle"
+    ),
+) -> None:
+    """Check loop supervision and candidate training in both CLI representations."""
+    if draft.loop_mode != "full" and speculator_type != "leagle":
+        raise ValueError("--loop-mode is only supported by --speculator-type leagle")
+    if not math.isfinite(loss.leagle_loop_hs_loss_weight) or (
+        loss.leagle_loop_hs_loss_weight < 0
+    ):
+        raise ValueError("--leagle-loop-hs-loss-weight must be finite and nonnegative")
+    if loss.leagle_loop_hs_loss and (
+        speculator_type != "leagle" or draft.candidate_head_only
+    ):
+        raise ValueError(
+            "Loop HS alignment requires --speculator-type leagle and backbone "
+            "training; --candidate-head-only is unsupported"
+        )
+    if (
+        draft.candidate_head
+        or draft.candidate_head_only
+        or not draft.candidate_rerank
+        or draft.candidate_head_train_stride > 1
+    ) and speculator_type != "leagle":
+        raise ValueError(candidate_type_error)
+    if draft.candidate_head_only and (
+        not draft.from_pretrained or not draft.candidate_rerank
+    ):
+        raise ValueError(
+            "--candidate-head-only requires --from-pretrained and candidate reranking"
+        )
+    if draft.candidate_head_only and any(
+        value is not None
+        for value in (
+            draft.draft_vocab_size,
+            draft.d2t_path,
+            draft.t2d_path,
+            draft.token_freq_path,
+        )
+    ):
+        raise ValueError(
+            "Candidate-only training inherits vocabulary mappings; "
+            "omit vocabulary overrides"
+        )
+
 
 # CLI flags that synthesize the draft decoder shape. They conflict with both
 # --from-pretrained and --draft-config, each of which fully defines the draft.
@@ -63,6 +119,7 @@ PRETRAINED_MODEL_CONFIG_FLAGS: dict[str, str] = {
     "correction_gate_bias": "--correction-gate-bias",
     "correction_hidden_aux_loss": "--correction-hidden-aux-loss",
     "correction_hidden_aux_weight": "--correction-hidden-aux-weight",
+    "correction_logit_feedback": "--correction-logit-feedback",
     "correction_hidden_feedback": "--correction-hidden-feedback",
     "selector_correction_feedback": "--selector-correction-feedback",
     "correction_project_corrected_hidden": ("--correction-project-corrected-hidden"),
@@ -89,6 +146,22 @@ PRETRAINED_RUNTIME_CONFIG_FIELDS = {
 }
 
 MMUSE_MODEL_CONFIG_FIELDS = MMUSE_OPTION_FIELDS
+
+
+def resolve_resume_logit_feedback(checkpoint: Path, requested: bool | None) -> bool:
+    """Reconcile MMuse conditioning with the checkpoint selected for auto-resume."""
+    path = checkpoint / "config.json"
+    saved = json.loads(path.read_text(encoding="utf-8")).get(
+        "correction_logit_feedback", True
+    )
+    if not isinstance(saved, bool):
+        raise ValueError(f"Invalid correction_logit_feedback in {path}: {saved!r}")
+    if requested is not None and requested != saved:
+        raise ValueError(
+            f"Cannot resume {checkpoint} with correction_logit_feedback={requested}: "
+            f"the checkpoint uses {saved}. Use the saved setting or a fresh save path."
+        )
+    return saved
 
 
 def plan_pretrained_config_overrides(
@@ -177,56 +250,46 @@ def reconcile_pretrained_config_args(
         )
 
 
+def draft_init_conflict(
+    speculator_type: str,
+    from_pretrained: str | None,
+    draft_config: str | None,
+    provided: set[str],
+) -> str | None:
+    """Check explicitly provided shaping flags, even when equal to their defaults."""
+    conflicting = [
+        flag for dest, flag in DECODER_SHAPING_FLAGS.items() if dest in provided
+    ]
+    if from_pretrained:
+        reason = (
+            "--from-pretrained loads a complete draft model and takes precedence "
+            "over all other model-definition options, so these conflict with it"
+        )
+    elif speculator_type == "mtp":
+        reason = (
+            "--speculator-type mtp reuses the verifier's decoder config, so these "
+            "options do not apply"
+        )
+    elif draft_config:
+        reason = (
+            "--draft-config defines the draft decoder, so these flags conflict with it"
+        )
+    else:
+        return None
+
+    if draft_config and (from_pretrained or speculator_type == "mtp"):
+        conflicting.append("--draft-config")
+    return f"{reason} (remove them): {', '.join(conflicting)}" if conflicting else None
+
+
 def validate_draft_init_args(
     parser: argparse.ArgumentParser,
     args: argparse.Namespace,
     provided: set[str],
 ) -> None:
-    """Enforce the draft-init contract.
-
-    The draft model may be defined in exactly one way:
-
-    * ``--from-pretrained`` -- load a complete speculator checkpoint (or a
-      config-only directory); or
-    * ``--draft-config`` -- load just the decoder config and build the rest of
-      the speculator from the other CLI args; or
-    * the decoder-shaping flags (``--num-layers`` etc.) -- synthesize everything.
-
-    ``--from-pretrained`` takes precedence over all other model-definition
-    options: it is mutually exclusive with ``--draft-config`` and with the
-    decoder-shaping flags, since those values come from the checkpoint.
-    ``--draft-config`` is likewise incompatible with the decoder-shaping flags.
-    MTP from scratch (``--speculator-type mtp`` without ``--from-pretrained``)
-    reuses the verifier's own decoder config, so ``--draft-config`` and the
-    decoder-shaping flags do not apply and are rejected.
-
-    ``provided`` is the set of decoder-shaping dests the user explicitly passed
-    (see :func:`speculators.utils.argparse_utils.explicitly_provided_dests`); a flag
-    passed at its default value still counts as a conflict.
-    """
-    shaping = [flag for dest, flag in DECODER_SHAPING_FLAGS.items() if dest in provided]
-    if args.from_pretrained:
-        conflicting = shaping + (["--draft-config"] if args.draft_config else [])
-        if conflicting:
-            parser.error(
-                "--from-pretrained loads a complete draft model and takes precedence "
-                "over all other model-definition options, so these conflict with it "
-                f"(remove them): {', '.join(conflicting)}"
-            )
-        return
-    if args.speculator_type == "mtp":
-        # MTP-from-scratch reuses the verifier's own decoder config and extracts the
-        # native MTP head weights; --draft-config and the decoder-shaping flags do not
-        # apply, so reject them rather than silently ignoring them.
-        conflicting = shaping + (["--draft-config"] if args.draft_config else [])
-        if conflicting:
-            parser.error(
-                "--speculator-type mtp reuses the verifier's decoder config, so these "
-                f"options do not apply (remove them): {', '.join(conflicting)}"
-            )
-        return
-    if args.draft_config and shaping:
-        parser.error(
-            "--draft-config defines the draft decoder, so these flags conflict with "
-            f"it (remove them): {', '.join(shaping)}"
-        )
+    """Report draft initialization conflicts through the legacy CLI."""
+    reason = draft_init_conflict(
+        args.speculator_type, args.from_pretrained, args.draft_config, provided
+    )
+    if reason:
+        parser.error(reason)

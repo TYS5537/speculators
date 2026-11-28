@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import ExitStack
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -263,7 +264,7 @@ class OfflineEvalDatasetTests(unittest.TestCase):
             case.details("log")[1:],
             [
                 (
-                    "[%s] %d/%d samples | DSpark=%.2f tok/s | "
+                    "[%s] %d/%d samples | draft=%.2f tok/s | "
                     "base=%.2f tok/s | speedup=%.3fx | acc_len=%.3f",
                     "group/custom",
                     i,
@@ -301,7 +302,7 @@ class OfflineEvalDatasetTests(unittest.TestCase):
             [
                 ("[%s] selected %d/%d samples with seed=%d", "group/custom", 5, 8, 17),
                 (
-                    "[%s] warming up DSpark and base model with %d sample(s)",
+                    "[%s] warming up draft and base model with %d sample(s)",
                     "group/custom",
                     2,
                 ),
@@ -309,6 +310,32 @@ class OfflineEvalDatasetTests(unittest.TestCase):
         )
         self.assert_prompt_contract(case, [f"{case.path}:{i}" for i in (2, 5, 2, 5)])
         self.assertEqual(case.details("draft")[:2], case.details("draft")[2:])
+
+    def test_greedy_audits_do_not_change_reported_throughput(self):
+        for paired in (False, True):
+            with self.subTest(paired=paired):
+                baseline = _DatasetRun(
+                    self.evaluator, count=2, paired=paired, throughput_warmup_samples=0
+                )
+                # Device synchronization is instantaneous in this test.
+                baseline.costs["sync"] = 0
+                ordinary, _ = baseline.run()
+                case = _DatasetRun(
+                    self.evaluator,
+                    count=2,
+                    paired=paired,
+                    throughput_warmup_samples=0,
+                    check_greedy=True,
+                )
+                case.costs.update(sync=0, audit=300)
+                case.runner.generate_unchecked = case.runner.generate_one
+                case.runner.generate_one = Mock(
+                    side_effect=AssertionError("timed audit")
+                )
+                case.runner.audit_greedy = partial(case.record, "audit")
+                audited, _ = case.run()
+                self.assertEqual(case.calls["audit"], 2)
+                self.assertEqual(audited, ordinary)
 
     def test_empty_selection_or_shard_still_resets_seed_only_for_paired_runs(self):
         for paired in (False, True):

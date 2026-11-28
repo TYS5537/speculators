@@ -1,7 +1,7 @@
 #!/bin/bash
-# Offline DSpark evaluation on local JSONL datasets.
+# Offline DSpark/MMuse/DFlash2 evaluation on local JSONL datasets.
 #
-# This example is the public entry point for evaluating a trained DSpark draft
+# This example is the public entry point for evaluating a trained draft
 # model against a target/verifier model. DATASETS_ROOT can be either one JSONL
 # file or a directory containing many JSONL files, such as:
 #
@@ -37,12 +37,12 @@ export PYTHONPATH="$REPO_ROOT/src:$REPO_ROOT/hs_connectors/src:$REPO_ROOT:${PYTH
 
 # Required inputs.
 : "${VERIFIER_MODEL:?set VERIFIER_MODEL to the target/verifier model path or HF id}"
-: "${DRAFT_MODEL:?set DRAFT_MODEL to the trained DSpark checkpoint}"
+: "${DRAFT_MODEL:?set DRAFT_MODEL to the trained DSpark/MMuse/DFlash2 checkpoint}"
 : "${DATASETS_ROOT:?set DATASETS_ROOT to a JSONL file or directory of JSONL files}"
 
 # Dataset/output controls.
 : "${DATASETS:=}"
-: "${OUTPUT_DIR:=dspark_offline_eval}"
+: "${OUTPUT_DIR:=speculators_offline_eval}"
 : "${MAX_SAMPLES:=}"
 
 # Generation controls.

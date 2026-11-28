@@ -26,6 +26,7 @@
 #   position 2: 11.00%
 
 set -euo pipefail
+source ./examples/train/common/vllm_server.sh
 
 # ============ Configuration ============
 MODEL="Qwen/Qwen3-8B"
@@ -59,22 +60,11 @@ speculators prepare-data \
 # Step 2: Launch vLLM server in the background
 echo "=== Step 2: Launching vLLM server ==="
 CUDA_VISIBLE_DEVICES="$VLLM_GPUS" python scripts/launch_vllm.py "$MODEL" \
+    --provenance-dir "$OUTPUT_DIR/checkpoints" \
     -- --data-parallel-size 2 --port "$VLLM_PORT" --gpu-memory-utilization 0.85 &
 VLLM_PID=$!
-
-# Ensure vLLM is cleaned up on exit
-cleanup() {
-    echo "Stopping vLLM server..."
-    kill "$VLLM_PID" 2>/dev/null || true
-    wait "$VLLM_PID" 2>/dev/null || true
-}
-trap cleanup EXIT
-
-echo "Waiting for vLLM server to be ready..."
-until curl -sf "http://localhost:${VLLM_PORT}/health" > /dev/null 2>&1; do
-    sleep 2
-done
-echo "vLLM server ready."
+trap 'stop_vllm_server "$VLLM_PID"' EXIT
+wait_for_vllm_server "$VLLM_PORT"
 
 # Step 3: Train against the live vLLM server
 echo "=== Step 3: Training ==="

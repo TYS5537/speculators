@@ -34,6 +34,10 @@ from speculators.data_generation.legacy_preprocessing import (
     load_and_preprocess_dataset,
 )
 from speculators.data_generation.logging_utils import PipelineLogger
+from speculators.data_generation.preprocessing_helpers import (
+    DATASET_ARTIFACT_NAMES,
+    check_output_artifacts,
+)
 
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
@@ -41,41 +45,16 @@ logging.basicConfig(
 log = PipelineLogger(__name__)
 
 
-# Files prepare_data.py itself writes into --output; only these may be removed by
-# --overwrite.
 PREPARE_DATA_OVERWRITE_ALLOWED_FILES = {
-    "dataset_info.json",
-    "state.json",
-    "token_freq.pt",
+    *DATASET_ARTIFACT_NAMES,
     "dspark_dsv4_data.json",
 }
 
 
 def assert_safe_to_overwrite(output: Path, token_freq_path: Path) -> None:
-    """Refuse to ``--overwrite`` a directory holding non-artifact files.
-
-    Guards against pointing ``--output`` at a directory with unrelated user files
-    and wiping it: only prepare_data.py's own outputs (``.arrow`` shards, dataset
-    metadata, and the token frequency file) may be deleted.
-    """
-    unexpected_paths = []
-    resolved_token_freq_path = token_freq_path.resolve()
-    for path in output.iterdir():
-        if path.is_file() and (
-            path.suffix == ".arrow"
-            or path.name in PREPARE_DATA_OVERWRITE_ALLOWED_FILES
-            or path.resolve() == resolved_token_freq_path
-        ):
-            continue
-        unexpected_paths.append(path)
-
-    if unexpected_paths:
-        formatted_paths = ", ".join(str(path) for path in unexpected_paths)
-        raise ValueError(
-            "--overwrite would delete files that do not look like prepare_data.py "
-            f"artifacts: {formatted_paths}. Remove them manually or choose a "
-            "different --output directory."
-        )
+    check_output_artifacts(
+        output, token_freq_path, PREPARE_DATA_OVERWRITE_ALLOWED_FILES, "prepare_data.py"
+    )
 
 
 def parse_args():

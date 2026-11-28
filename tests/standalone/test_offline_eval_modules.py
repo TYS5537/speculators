@@ -132,6 +132,22 @@ class OfflineEvalModuleTests(unittest.TestCase):
                 else:
                     self.assertIs(self.module._load_draft_config("checkpoint"), config)
 
+    def test_debug_probe_help_without_model_dependencies(self):
+        for name, input_flag in (
+            ("arrow_anchor_probe.py", "--data-path"),
+            ("jsonl_sample_probe.py", "--dataset"),
+        ):
+            with self.subTest(name=name):
+                script = ROOT / "scripts" / "debug" / name
+                result = subprocess.run(  # noqa: S603 -- Fixed probe and interpreter.
+                    [sys.executable, "-EBS", str(script), "--help"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                for flag in (input_flag, "--draft-attn-impl", "--sample-from-anchor"):
+                    self.assertIn(flag, result.stdout)
+
     def test_dflash2_entrypoint_help_uses_shared_parser(self):
         result = subprocess.run(  # noqa: S603 -- Fixed entrypoint and interpreter.
             [
@@ -306,7 +322,7 @@ class OfflineEvalModuleTests(unittest.TestCase):
                 "target_request_timeout": 120.0,
                 "keep_target_hs": False,
                 "datasets": None,
-                "output_dir": Path("dspark_offline_eval"),
+                "output_dir": Path("speculators_offline_eval"),
                 "max_samples": None,
                 "max_new_tokens": 512,
                 "spec_tokens": None,

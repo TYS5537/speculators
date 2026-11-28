@@ -49,6 +49,50 @@ _CHUNKED_OPTIONS = (
 )
 
 
+def validate_optimization_options(
+    options, speculator_type: str, draft_attn_impl: str
+) -> None:
+    """Check optimization eligibility, resource sizes, and backend requirements."""
+    flags = (*SAFE_OPTIONS, *NUMERICAL_OPTIONS, "leagle_candidate_backward_recompute")
+    enabled = options.leagle_ddp_bucket_cap_mb is not None or any(
+        getattr(options, flag) for flag in flags
+    )
+    if enabled and speculator_type != "leagle":
+        raise ValueError(
+            "LEAGLE training optimizations require --speculator-type leagle"
+        )
+    if (
+        min(
+            options.leagle_loss_chunk_size,
+            options.leagle_attn_chunk_size,
+            options.leagle_teacher_cache_mb,
+            options.leagle_attention_mask_cache_mb,
+        )
+        < 1
+    ):
+        raise ValueError(
+            "LEAGLE optimization chunk sizes and cache budget must be positive"
+        )
+    if options.leagle_sparse_attention and draft_attn_impl != "sdpa":
+        raise ValueError("LEAGLE sparse attention requires --draft-attn-impl sdpa")
+    if options.leagle_teacher_cache_supervised and not options.leagle_teacher_cache:
+        raise ValueError("Supervised teacher cache requires --leagle-teacher-cache")
+    if options.leagle_fsdp_keep_forward_params and not options.fsdp_shard:
+        raise ValueError("LEAGLE parameter retention requires --fsdp-shard")
+
+
+def validate_cache_dependencies(options) -> None:
+    """Validate teacher indexing, attention mask caching and checkpointing."""
+    if options.leagle_cache_teacher_indices and not options.leagle_teacher_cache:
+        raise ValueError("Teacher index plans require --leagle-teacher-cache")
+    if (
+        options.leagle_selective_checkpoint or options.leagle_cache_attention_masks
+    ) and not options.leagle_sparse_attention:
+        raise ValueError("Selective checkpoint and mask cache require sparse attention")
+    if options.leagle_selective_checkpoint and not options.activation_checkpointing:
+        raise ValueError("Selective checkpoint requires activation checkpointing")
+
+
 def _candidate_only_options(options):
     if not options.get("candidate_head_only", False):
         return {}

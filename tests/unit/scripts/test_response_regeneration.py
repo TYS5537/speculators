@@ -646,7 +646,7 @@ def test_extract_tools_raises_when_declared_but_unusable():
 
 
 def test_extract_conversation_collects_ordered_results():
-    # role=tool results without a <tool_response> wrapper -> content, no names.
+    # The orphan result in the second user turn must never be replayed.
     row = {
         "messages": [
             {"role": "user", "content": "q"},
@@ -656,7 +656,9 @@ def test_extract_conversation_collects_ordered_results():
             {"role": "tool", "content": "r2"},
         ]
     }
-    assert regen.extract_conversation(row, None)[1] == [("r1", []), ("r2", [])]
+    assert regen.extract_conversation(row, None)[1] == {
+        0: [("get_weather", '{"city": "Tokyo"}', "r1")]
+    }
     # from/value schema (the Hermes shape), non-dict elements skipped.
     conv = {
         "conversations": [
@@ -665,10 +667,10 @@ def test_extract_conversation_collects_ordered_results():
             {"from": "tool", "value": "r"},
         ]
     }
-    assert regen.extract_conversation(conv, None)[1] == [("r", [])]
+    assert regen.extract_conversation(conv, None)[1] == {}
     # Tool-free row -> no results.
     only_user = {"messages": [{"role": "user", "content": "q"}]}
-    assert regen.extract_conversation(only_user, None)[1] == []
+    assert regen.extract_conversation(only_user, None)[1] == {}
 
 
 def test_extract_conversation_pairs_hermes_results_with_tool_names():
@@ -678,7 +680,10 @@ def test_extract_conversation_pairs_hermes_results_with_tool_names():
         "conversations": [
             {"from": "system", "value": "sys"},
             {"from": "human", "value": "weather?"},
-            {"from": "gpt", "value": '<tool_call>{"name": "get_weather"}</tool_call>'},
+            {
+                "from": "gpt",
+                "value": '<tool_call>{"name":"get_weather","arguments":{}}</tool_call>',
+            },
             {
                 "from": "tool",
                 "value": '<tool_response>\n{"name": "get_weather", "content": "15C"}\n'
@@ -693,8 +698,8 @@ def test_extract_conversation_pairs_hermes_results_with_tool_names():
         {"role": "user", "content": "weather?"},
     ]
     assert len(results) == 1
-    content, names = results[0]
-    assert names == ["get_weather"]
+    ((name, arguments, content),) = results[1]
+    assert (name, arguments) == ("get_weather", "{}")
     assert "<tool_response>" in content
 
 
@@ -776,7 +781,7 @@ def test_regenerate_splices_cached_result_after_regenerated_call():
         "primary_id": "u1",
         "turns": [{"role": "user", "content": "weather?"}],
         "tools": [{"type": "function", "function": {"name": "get_weather"}}],
-        "tool_results": [("15C", ["get_weather"])],
+        "tool_results": {0: [("get_weather", '{"city": "Tokyo"}', "15C")]},
     }
     responses = [
         _response(  # target regenerates a tool call (empty content)
@@ -813,7 +818,7 @@ def test_regenerate_splices_cached_result_after_regenerated_call():
     [
         ([_tool_call()], []),  # no cached result left to splice
         # parallel call: no 1:1 pairing (result shape is (content, names))
-        ([_tool_call("a"), _tool_call("b")], [("r", [])]),
+        ([_tool_call("a"), _tool_call("b")], {0: [("get_weather", "{}", "r")]}),
     ],
     ids=["no_cached_result", "parallel_calls"],
 )
@@ -848,7 +853,7 @@ def test_regenerate_truncates_on_tool_name_mismatch():
         "primary_id": "u",
         "turns": [{"role": "user", "content": "q"}],
         "tools": [{"type": "function", "function": {"name": "get_time"}}],
-        "tool_results": [("<tool_response>15C</tool_response>", ["get_weather"])],
+        "tool_results": {0: [("get_weather", '{"city": "Tokyo"}', "15C")]},
     }
     responses = [
         _response(
@@ -924,6 +929,7 @@ def test_tools_and_results_are_read_from_the_normalized_row():
     row = {
         "input": [
             {"role": "user", "content": "weather in Tokyo?"},
+            {"role": "assistant", "tool_calls": [_tool_call()]},
             {"role": "tool", "content": "sunny"},
         ],
         "tools": [{"type": "function", "function": {"name": "get_weather"}}],
@@ -934,6 +940,6 @@ def test_tools_and_results_are_read_from_the_normalized_row():
     assert regen.extract_tools(normalized) == [
         {"type": "function", "function": {"name": "get_weather"}}
     ]
-    assert tool_results == [("sunny", [])]
+    assert tool_results == {0: [("get_weather", '{"city": "Tokyo"}', "sunny")]}
     # the raw row hides the conversation behind `input`: results would be lost
-    assert regen.extract_conversation(row, None)[1] == []
+    assert regen.extract_conversation(row, None)[1] == {}

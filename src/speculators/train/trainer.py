@@ -40,6 +40,7 @@ from speculators.train.graceful_shutdown import (
     TrainingInterruptedError,
     with_graceful_shutdown,
 )
+from speculators.train.model_config import resolve_resume_logit_feedback
 from speculators.train.optimizers import build_optimizers
 from speculators.train.recovery import BatchRecoveryCoordinator
 from speculators.train.rng import capture_rng_states, restore_rng_states
@@ -316,12 +317,17 @@ class Trainer:
         self._init_loss_curricula()
 
     def validate_training_identity(self) -> None:
-        """Check DSV4 auto-resume identity before model/optimizer restoration."""
+        """Check checkpoint semantics before restoring the model or optimizer."""
         model_config = getattr(self.model, "config", None)
-        if (
-            getattr(model_config, "target_hidden_state_format", "standard")
-            != "deepseek_v4_mean_hc_head"
-        ):
+        dsv4 = (
+            getattr(model_config, "target_hidden_state_format", None)
+            == "deepseek_v4_mean_hc_head"
+        )
+        mmuse_resume = (
+            self.resume_from_checkpoint
+            and getattr(model_config, "speculators_model_type", None) == "mmuse"
+        )
+        if not (dsv4 or mmuse_resume):
             return
         from speculators_dsv4.training_contract import (  # noqa: PLC0415
             distributed_validation,
@@ -331,10 +337,16 @@ class Trainer:
         checkpoint_path = (
             self.checkpointer.prev_path if self.resume_from_checkpoint else None
         )
-        distributed_validation(
-            lambda: validate_resume_contract(model_config.to_dict(), checkpoint_path),
-            dist if self.is_distributed else None,
-        )
+
+        def validate():
+            if dsv4:
+                validate_resume_contract(model_config.to_dict(), checkpoint_path)
+            if mmuse_resume and checkpoint_path is not None:
+                resolve_resume_logit_feedback(
+                    checkpoint_path, model_config.correction_logit_feedback
+                )
+
+        distributed_validation(validate, dist if self.is_distributed else None)
 
     def _init_loss_curricula(self) -> None:
         """Pull trainer-owned curricula out of the model call kwargs."""

@@ -66,6 +66,7 @@ python scripts/prepare_data.py \
 # Step 2: Launch vLLM server in the background
 echo "=== Step 2: Launching vLLM server on Ascend NPU(s): $VLLM_NPUS ==="
 env ASCEND_RT_VISIBLE_DEVICES="$VLLM_NPUS" python scripts/launch_vllm.py "$MODEL" \
+    --provenance-dir "$OUTPUT_DIR/checkpoints" \
     --target-layer-ids $TARGET_LAYER_IDS \
     -- --port "$VLLM_PORT" "${VLLM_EXTRA_ARGS[@]}" &
 VLLM_PID=$!

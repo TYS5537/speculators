@@ -3,9 +3,39 @@ from pathlib import Path
 import pytest
 from datasets import Dataset as HFDataset
 
-from speculators.cli.prepare_data import assert_safe_to_overwrite
+from scripts import prepare_data as legacy_cli
+from speculators.cli.prepare_data import assert_safe_to_overwrite, prepare_data
+from speculators.data_generation import dataset_sources, legacy_preprocessing
 from speculators.data_generation import preprocessing as preprocessing_module
 from speculators.data_generation.preprocessing import load_and_preprocess_dataset
+
+
+def test_dsv4_manifest_is_an_output_of_the_legacy_entry_only(tmp_path):
+    (tmp_path / "dspark_dsv4_data.json").touch()
+    token_freq_path = tmp_path / "token_freq.pt"
+    legacy_cli.assert_safe_to_overwrite(tmp_path, token_freq_path)
+    with pytest.raises(ValueError, match="dspark_dsv4_data.json"):
+        assert_safe_to_overwrite(tmp_path, token_freq_path)
+
+
+def test_hub_messages_column_is_supported_by_legacy_preprocessing(monkeypatch):
+    raw = HFDataset.from_dict({"messages": [[]]})
+    monkeypatch.setattr(dataset_sources, "load_dataset", lambda *a, **kw: raw)
+    assert legacy_preprocessing.load_raw_dataset("hf:org/data") == (raw, None)
+    with pytest.raises(ValueError, match="conversations"):
+        preprocessing_module.load_raw_dataset("hf:org/data")
+
+
+@pytest.mark.parametrize("source_file", [False, True])
+def test_overwrite_preserves_input_dataset(tmp_path, source_file):
+    shard = tmp_path / "data.arrow"
+    shard.write_bytes(b"input dataset")
+    source = shard if source_file else tmp_path
+    with pytest.raises(ValueError, match="output contains an input dataset"):
+        prepare_data(
+            "fixture", ["sharegpt", str(source)], str(tmp_path), overwrite=True
+        )
+    assert shard.read_bytes() == b"input dataset"
 
 
 def test_assert_safe_to_overwrite_allows_prepare_data_artifacts(tmp_path: Path):
@@ -158,8 +188,8 @@ def test_huggingface_jsonl_uri_downloads_dataset_file(monkeypatch: pytest.Monkey
         calls["load_dataset"] = (args, kwargs)
         return raw
 
-    monkeypatch.setattr(preprocessing_module, "hf_hub_download", fake_download)
-    monkeypatch.setattr(preprocessing_module, "load_dataset", fake_load_dataset)
+    monkeypatch.setattr(dataset_sources, "hf_hub_download", fake_download)
+    monkeypatch.setattr(dataset_sources, "load_dataset", fake_load_dataset)
 
     loaded, normalize_fn = preprocessing_module.load_raw_dataset(
         "hf://datasets/example-org/regenerated-responses/qwen3.jsonl"

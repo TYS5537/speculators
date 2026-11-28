@@ -27,7 +27,8 @@ class MMuseOptions(MMuseBackboneConfigMixin):
         description=(
             "Correction output space. 'hidden' preserves the single full LM-head "
             "baseline. 'logits' adds a Markov-like low-rank bias to DFlash base "
-            "logits and feeds the previous position's logits into Correction."
+            "logits. Previous-distribution input is controlled separately by "
+            "correction_logit_feedback."
         ),
     )
     correction_hidden_size: int = Field(
@@ -74,6 +75,15 @@ class MMuseOptions(MMuseBackboneConfigMixin):
         default=0.1,
         ge=0.0,
         description="Weight of the optional Correction hidden-alignment loss.",
+    )
+    correction_logit_feedback: bool = Field(
+        default=True,
+        description=(
+            "In logits mode, encode the previous target/generated distribution "
+            "as a Correction input. Disable to skip feedback softmax and both "
+            "input projections in training and rollout. Defaults to True for old "
+            "checkpoints; token conditioning and hidden feedback are independent."
+        ),
     )
     correction_hidden_feedback: bool = Field(
         default=False,

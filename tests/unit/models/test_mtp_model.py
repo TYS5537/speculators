@@ -83,6 +83,27 @@ def test_forward_output_structure(mtp_model, seed):
 
 
 class TestLossMasking:
+    def test_cross_document_and_padding_targets(self, mtp_model, seed):
+        input_ids = torch.randint(0, mtp_model.config.vocab_size, (1, SEQ_LEN))
+        hidden_states = torch.randn(1, SEQ_LEN, mtp_model.config.hidden_size)
+        docs = torch.tensor([[0, 0, 0, 1, 1, 1, 1, -1, -1, -1]])
+        logits, loss, metrics = mtp_model(
+            input_ids=input_ids,
+            hidden_states=hidden_states,
+            document_ids=docs,
+            loss_mask=torch.tensor([[1, 1, 0, 1, 1, 1, 1, 1, 1, 1]]),
+        )
+        # Document 0's only reachable target is masked. In document 1, sources
+        # 3 and 4 can reach targets 5 and 6 at step 0; only 3 reaches 6 at step 1.
+        for step, (starts, targets) in enumerate([([3, 4], [5, 6]), ([3], [6])]):
+            expected = torch.nn.functional.cross_entropy(
+                logits[step][0, starts], input_ids[0, targets]
+            )
+            torch.testing.assert_close(metrics[f"loss_step_{step}"], expected)
+        assert metrics["loss_step_2"].item() == 0
+        loss.backward()
+        assert torch.isfinite(loss)
+
     def test_zero_mask_ignores_all_targets(self, mtp_model, seed):
         """All-zero loss_mask sets every target to -100. Loss returns 0.0
         (not NaN) because the denominator is clamped to min=1."""

@@ -31,8 +31,8 @@ Both `throughput` and `sweep` share the same options:
 
 ```
   --target URL               vLLM server endpoint (required)
-  --dataset DATASET          HF dataset ID or local dir (default: RedHatAI/speculator_benchmarks)
-  --subsets LIST             Comma-separated subset names (default: all 9)
+  --dataset DATASET          HF dataset ID, local dir, or a single JSONL file (default: RedHatAI/speculator_benchmarks)
+  --subsets LIST             Subsets for an HF dataset or directory (default: all 9). A single file runs once under its own name.
   --output-dir DIR           Output directory (default: perf_results_TIMESTAMP)
   --max-concurrency N        Max concurrent requests (default: 128)
   --max-requests N           Max requests per sweep point (default: 200)

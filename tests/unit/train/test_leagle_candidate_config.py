@@ -87,7 +87,7 @@ def test_from_training_args_builds_trainable_head_without_svd_or_conversion(
         lambda *args, **kwargs: [0, 1],
     )
     monkeypatch.setattr(
-        "speculators.models.leagle.core.VerifierConfig.from_pretrained",
+        "speculators.config.VerifierConfig.from_pretrained",
         lambda *args, **kwargs: seed_model.config.speculators_config.verifier,
     )
 

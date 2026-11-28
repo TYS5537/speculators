@@ -37,6 +37,8 @@ from speculators.proposals.greedy import GreedyTokenProposalConfig
 from speculators.train import checkpointer as checkpointer_module
 from speculators.train import trainer as trainer_module
 from speculators.train.checkpointer import SingleGPUCheckpointer
+from speculators.train.cli import _resolve_mmuse_resume_feedback
+from speculators.train.config import TrainConfig
 from speculators.train.rng import capture_rng_states
 from speculators.train.trainer import Trainer, TrainerConfig
 
@@ -183,6 +185,53 @@ def _trainer(path, config, *, epochs, resume=False, max_steps=None):
         ),
         _loader(),
     )
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_auto_resume_preserves_logit_feedback(tmp_path, cpu_training, legacy):
+    saved_value = legacy  # Missing fields historically enabled feedback.
+    config = _config("logits")
+    config.correction_logit_feedback = saved_value
+    first = _trainer(tmp_path, config, epochs=1)
+    first.run_training()
+    path = tmp_path / "0" / "config.json"
+    if legacy:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        del saved["correction_logit_feedback"]
+        path.write_text(json.dumps(saved), encoding="utf-8")
+
+    flags = [
+        "--verifier-name-or-path",
+        "local",
+        "--speculator-type",
+        "mmuse",
+        "--save-path",
+        str(tmp_path),
+        "--enable-correction-head",
+        "--correction-output-mode",
+        "logits",
+    ]
+    implicit = TrainConfig.resolve(flags)
+    _resolve_mmuse_resume_feedback(implicit)
+    assert implicit.mmuse.correction_logit_feedback is saved_value
+    if not saved_value:
+        assert implicit.provenance["correction_logit_feedback"] == "checkpoint"
+    config.correction_logit_feedback = implicit.mmuse.correction_logit_feedback
+    resumed = _trainer(tmp_path, config, epochs=2, resume=True)
+    assert resumed.global_step == first.global_step
+    assert resumed.model.correction_head.enable_logit_feedback is saved_value
+
+    conflicting = (
+        "--no-correction-logit-feedback"
+        if saved_value
+        else "--correction-logit-feedback"
+    )
+    explicit = TrainConfig.resolve([*flags, conflicting])
+    with pytest.raises(ValueError, match="Cannot resume .*correction_logit_feedback"):
+        _resolve_mmuse_resume_feedback(explicit)
+    config.correction_logit_feedback = not saved_value
+    with pytest.raises(ValueError, match="Cannot resume .*correction_logit_feedback"):
+        _trainer(tmp_path, config, epochs=2, resume=True)
 
 
 def _observe(model):

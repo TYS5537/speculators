@@ -41,42 +41,19 @@ from speculators.data_generation.preprocessing import (
     default_preprocessing_workers,
     load_and_preprocess_dataset,
 )
+from speculators.data_generation.preprocessing_helpers import (
+    DATASET_ARTIFACT_NAMES,
+    check_output_artifacts,
+)
 
 log = PipelineLogger(__name__)
-
-
-PREPARE_DATA_OVERWRITE_ALLOWED_FILES = {
-    "dataset_info.json",
-    "state.json",
-    "token_freq.pt",
-}
+PREPARE_DATA_OVERWRITE_ALLOWED_FILES = set(DATASET_ARTIFACT_NAMES)
 
 
 def assert_safe_to_overwrite(output: Path, token_freq_path: Path) -> None:
-    """Refuse to ``--overwrite`` a directory holding non-artifact files.
-
-    Guards against pointing ``--output`` at a directory with unrelated user files
-    and wiping it: only prepare-data's own outputs (``.arrow`` shards, dataset
-    metadata, and the token frequency file) may be deleted.
-    """
-    unexpected_paths = []
-    resolved_token_freq_path = token_freq_path.resolve()
-    for path in output.iterdir():
-        if path.is_file() and (
-            path.suffix == ".arrow"
-            or path.name in PREPARE_DATA_OVERWRITE_ALLOWED_FILES
-            or path.resolve() == resolved_token_freq_path
-        ):
-            continue
-        unexpected_paths.append(path)
-
-    if unexpected_paths:
-        formatted_paths = ", ".join(str(path) for path in unexpected_paths)
-        raise ValueError(
-            "--overwrite would delete files that do not look like prepare-data "
-            f"artifacts: {formatted_paths}. Remove them manually or choose a "
-            "different --output directory."
-        )
+    check_output_artifacts(
+        output, token_freq_path, PREPARE_DATA_OVERWRITE_ALLOWED_FILES, "prepare-data"
+    )
 
 
 def prepare_data(
@@ -212,6 +189,11 @@ def prepare_data(
             )
             raise typer.Exit
         if overwrite:
+            for source in map(Path, data):
+                if source.exists() and source.resolve().is_relative_to(
+                    output_path.resolve()
+                ):
+                    raise ValueError("--overwrite output contains an input dataset")
             assert_safe_to_overwrite(output_path, resolved_token_freq_path)
             log.warning(f"Removing existing output directory: {output_path}")
             shutil.rmtree(output_path)

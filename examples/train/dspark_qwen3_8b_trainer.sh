@@ -18,7 +18,6 @@ export NO_PROXY=localhost,127.0.0.1,80.5.5.45,80.5.5.44,80.5.5.54 no_proxy=local
 # ============ Configuration ============
 MODEL="/mnt/pipeline-data/beta_lab/weights/Qwen3-8B"
 DATASET="sharegpt"                # sharegpt, ultrachat, or path to custom data
-OUTPUT_DIR="./output/dspark_qwen3_8b_sharegpt_ascend"
 VLLM_PORT=8000
 MAX_SAMPLES=5000
 SEQ_LENGTH=8192
@@ -32,6 +31,7 @@ SPECULATOR_TYPE="${SPECULATOR_TYPE:-dspark}"
 if [[ "$SPECULATOR_TYPE" == muse ]]; then
     SPECULATOR_TYPE=mmuse
 fi
+OUTPUT_DIR="${OUTPUT_DIR:-./output/${SPECULATOR_TYPE}_qwen3_8b_sharegpt_ascend}"
 BLOCK_SIZE=7
 MAX_ANCHORS=512
 NUM_LAYERS=5

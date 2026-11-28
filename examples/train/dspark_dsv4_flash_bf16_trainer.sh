@@ -29,7 +29,8 @@ TRAIN_NPUS="${TRAIN_NPUS:-0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15}"
 NUM_TRAIN_NPUS="${NUM_TRAIN_NPUS:-16}"
 TARGET_MASTER_IP="${TARGET_MASTER_IP:-80.48.17.187}"
 VLLM_ENDPOINT="${VLLM_ENDPOINT:-http://${TARGET_MASTER_IP}:8001/v1}"
-OUTPUT_DIR="${OUTPUT_DIR:-./output/dspark_dsv4_flash_bestArch_lr4.5e-5}"
+# The script name is a compatibility entry point; this recipe trains MMuse.
+OUTPUT_DIR="${OUTPUT_DIR:-./output/mmuse_dsv4_flash_bestArch_lr4.5e-5}"
 LOG_DIR="$OUTPUT_DIR/logs"
 source "$(dirname "${BASH_SOURCE[0]}")/common/dsv4_hs_transport.sh"
 configure_dsv4_hs_transport trainer
@@ -55,6 +56,7 @@ case "${TRAINING_SMOKE:-0}" in
 esac
 source "$(dirname "${BASH_SOURCE[0]}")/common/ascend_training_env.sh"
 configure_ascend_training_env
+export HCCL_NPU_SOCKET_PORT_RANGE="${HCCL_NPU_SOCKET_PORT_RANGE:-auto}"
 
 # Contact the configured target directly; keep proxies for other destinations.
 # Preserve both existing exclusion lists and export both spellings to workers.

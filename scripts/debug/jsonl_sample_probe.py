@@ -3,19 +3,19 @@
 
 from __future__ import annotations
 
-import argparse
 import json
 import logging
 from pathlib import Path
 from types import SimpleNamespace
 
 from dspark_debug_utils import (
-    dtype_of,
+    add_runtime_args,
     load_eval_impl,
     load_jsonl_record,
-    load_vocab_maps,
+    load_probe_runner,
     log_sample_from_anchor_contract,
     log_token_window,
+    probe_parser,
     token_text,
     topk_rows,
 )
@@ -57,9 +57,7 @@ def _initial_anchor(torch, target, input_ids, eval_impl):
 def run(args):
     # Import model dependencies only after argument parsing (including --help).
     import torch  # noqa: PLC0415
-    from transformers import AutoModelForCausalLM, AutoTokenizer  # noqa: PLC0415
-
-    from speculators.model import SpeculatorModel  # noqa: PLC0415
+    from transformers import AutoTokenizer  # noqa: PLC0415
 
     torch.manual_seed(args.seed)
     eval_impl = load_eval_impl(torch)
@@ -72,41 +70,11 @@ def run(args):
     prompt = _format_prompt(eval_impl, tokenizer, record, args)
     input_ids = tokenizer(prompt, return_tensors="pt").input_ids.to(device)
 
-    cfg = eval_impl._load_draft_config(args.draft_model)
-    if args.sample_from_anchor is not None:
-        cfg.sample_from_anchor = args.sample_from_anchor == "true"
-    if args.draft_attn_impl != "auto":
-        cfg.transformer_layer_config._attn_implementation = args.draft_attn_impl
-    d2t, t2d = load_vocab_maps(torch, args)
-    draft = (
-        SpeculatorModel.from_pretrained(
-            args.draft_model,
-            config=cfg,
-            d2t=d2t,
-            t2d=t2d,
-        )
-        .to(device)
-        .eval()
+    runner = load_probe_runner(
+        torch, eval_impl, args, device, tokenizer, temperature=args.temperature
     )
-    target = (
-        AutoModelForCausalLM.from_pretrained(
-            args.verifier_model,
-            torch_dtype=dtype_of(torch, args.dtype),
-            trust_remote_code=args.trust_remote_code,
-        )
-        .to(device)
-        .eval()
-    )
-    runner = eval_impl.DSparkOfflineRunner(
-        target,
-        draft,
-        tokenizer,
-        SimpleNamespace(
-            temperature=args.temperature,
-            max_new_tokens=args.max_new_tokens,
-        ),
-    )
-
+    draft = runner.draft_model
+    target = runner.target_model
     target_out, past, anchor_token = _initial_anchor(
         torch,
         target,
@@ -233,9 +201,7 @@ def run(args):
 
 
 def parse_args():
-    p = argparse.ArgumentParser()
-    p.add_argument("--verifier-model", required=True)
-    p.add_argument("--draft-model", required=True)
+    p = probe_parser()
     p.add_argument("--dataset", type=Path, required=True)
     p.add_argument("--sample-index", type=int, default=0)
     p.add_argument("--max-new-tokens", type=int, default=32)
@@ -254,18 +220,7 @@ def parse_args():
         choices=["auto", "chat_template", "raw"],
         default="auto",
     )
-    p.add_argument("--device", default="npu:0")
-    p.add_argument("--dtype", default="bfloat16")
-    p.add_argument(
-        "--draft-attn-impl",
-        choices=["auto", "simple_flex_attention", "sdpa", "eager"],
-        default="auto",
-    )
-    p.add_argument("--d2t-path", type=Path, default=None)
-    p.add_argument("--t2d-path", type=Path, default=None)
-    p.add_argument("--sample-from-anchor", choices=["true", "false"], default=None)
-    p.add_argument("--trust-remote-code", action="store_true")
-    p.add_argument("--seed", type=int, default=0)
+    add_runtime_args(p)
     return p.parse_args()
 
 

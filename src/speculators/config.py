@@ -26,7 +26,7 @@ import torch
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from transformers import PretrainedConfig
 
-from speculators.proposals import TokenProposalConfig
+from speculators.proposals import GreedyTokenProposalConfig, TokenProposalConfig
 from speculators.utils import PydanticClassRegistryMixin, ReloadableBaseModel
 
 __all__ = [
@@ -156,6 +156,29 @@ class SpeculatorsConfig(ReloadableBaseModel):
             "compatibility for a new verifier, if needed."
         ),
     )
+
+    @classmethod
+    def with_proposal(
+        cls, *, algorithm: str, proposal: TokenProposalConfig, verifier: VerifierConfig
+    ) -> "SpeculatorsConfig":
+        """Build a config with one proposal method and select it as the default."""
+        return cls(
+            algorithm=algorithm,
+            proposal_methods=[proposal],
+            default_proposal_method=proposal.proposal_type,
+            verifier=verifier,
+        )
+
+    @classmethod
+    def greedy_for_verifier(
+        cls, *, algorithm: str, speculative_tokens: int, verifier_name_or_path: str
+    ) -> "SpeculatorsConfig":
+        """Configure greedy proposals using the verifier's published architectures."""
+        return cls.with_proposal(
+            algorithm=algorithm,
+            proposal=GreedyTokenProposalConfig(speculative_tokens=speculative_tokens),
+            verifier=VerifierConfig.from_pretrained(verifier_name_or_path),
+        )
 
     @model_validator(mode="after")
     def check_default_proposal_method(self) -> "SpeculatorsConfig":

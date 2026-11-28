@@ -8,12 +8,12 @@ export PYTHONPATH="$REPO_ROOT/src:$REPO_ROOT:${PYTHONPATH:-}"
 
 # Required inputs.
 : "${VERIFIER_MODEL:?set VERIFIER_MODEL to the verifier model path or HF id}"
-: "${DRAFT_MODEL:?set DRAFT_MODEL to the DSpark checkpoint}"
+: "${DRAFT_MODEL:?set DRAFT_MODEL to the DSpark/MMuse/DFlash2 checkpoint}"
 : "${DATASETS_ROOT:?set DATASETS_ROOT to a JSONL file or directory}"
 
 # Dataset/output controls.
 : "${DATASETS:=}"
-: "${OUTPUT_DIR:=dspark_offline_eval}"
+: "${OUTPUT_DIR:=speculators_offline_eval}"
 : "${MAX_SAMPLES:=}"
 
 # Generation controls. TEMPERATURE=0.0 is greedy; nonzero sampling applies to
@@ -35,7 +35,7 @@ export PYTHONPATH="$REPO_ROOT/src:$REPO_ROOT:${PYTHONPATH:-}"
 : "${SKIP_ARTIFACTS:=0}"
 : "${TRUST_REMOTE_CODE:=1}"
 # Set MEASURE_BASE_SPEEDUP=1 to run paired verifier-only decoding and report
-# measured DSpark/base output-throughput speedup. Warmup is excluded from timing.
+# measured draft/base output-throughput speedup. Warmup is excluded from timing.
 : "${MEASURE_BASE_SPEEDUP:=0}"
 : "${THROUGHPUT_WARMUP_SAMPLES:=1}"
 

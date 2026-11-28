@@ -6,7 +6,6 @@ import logging
 import random
 import sys
 import time
-from collections import deque
 from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated, Any, cast
@@ -22,17 +21,25 @@ from speculators.data_generation.regeneration_helpers import (  # noqa: F401
     _TOOL_RESPONSE_RE,
     RETRYABLE_HTTP_STATUSES,
     SERVER_ERROR_STATUS,
+    TurnResults,
     _content_hash,
     _is_present,
     _list_field,
     _maybe_json,
-    _message_role_content,
     _post_chat,
     _primary_identifier,
-    _tool_result_message,
-    _tool_result_names,
     build_boundary_sample,
+    detect_server_model,
     extract_tools,
+    extract_turn_results,
+    iter_regeneration_items,
+    load_seen,
+    log_regeneration_summary,
+    next_cached_tool_result,
+    prepare_regeneration_row,
+    process_regeneration_queue,
+    read_generation,
+    regenerate_turns,
     sanitize_filename,
 )
 from speculators.data_generation.vllm_client import (  # noqa: F401
@@ -66,55 +73,23 @@ def _conversation_messages(row: dict[str, Any]) -> list:
 
 def extract_conversation(
     row: dict[str, Any], prompt_field: str | None
-) -> tuple[list[dict[str, Any]], list[tuple[Any, list[str]]]]:
-    """Read the regeneration turns and the cached tool results in one pass.
-
-    Walks a ``messages``/``conversations`` field (role/content or from/value
-    schema). System and user turns drive regeneration; the original assistant
-    turns are dropped and regenerated. Each tool-result turn is captured as a
-    ``(content, tool_names)`` pair, where ``tool_names`` are the tools that
-    result answers (read from its ``<tool_response>`` payload) -- used to guard
-    the positional splice against a call for a different tool. Rows without a
-    usable conversation fall back to a single ``prompt_field`` user turn and
-    carry no results.
-    """
-    turns: list[dict[str, Any]] = []
-    results: list[tuple[Any, list[str]]] = []
-    for m in _conversation_messages(row):
-        if not isinstance(m, dict):
-            continue
-        role, content = _message_role_content(m)
-        if role in ("system", "user") and content:
-            turns.append({"role": role, "content": content})
-        elif role == "tool" and content is not None:
-            results.append((content, _tool_result_names(content)))
-        # original assistant/gpt turns are dropped and regenerated
+) -> tuple[list[dict[str, Any]], TurnResults]:
+    """Read user/system turns and their source-matched tool results."""
+    turns, results = extract_turn_results(_conversation_messages(row))
     if any(turn["role"] == "user" for turn in turns):
         return turns, results
 
     # no usable user turn: fall back to the prompt_field
     prompt = row.get(prompt_field) if prompt_field else None
     if isinstance(prompt, str) and prompt:
-        return [{"role": "user", "content": prompt}], []
-    return [], []
+        return [{"role": "user", "content": prompt}], {}
+    return [], {}
 
 
 def prepare_row(
     row: dict[str, Any], config: DatasetConfig
-) -> tuple[dict[str, Any], list[dict[str, Any]], list[tuple[Any, list[str]]]] | None:
-    """The normalized row, its regeneration turns, and cached tool results.
-
-    ``filter_fn`` sees the raw row; ``normalize_fn`` is merged over it (HF
-    ``map`` keeps raw columns). Turns and results are read from that one
-    normalized row so they stay paired; ``None`` to skip the row.
-    """
-    if config.filter_fn is not None and not config.filter_fn(row):
-        return None
-    normalized = {**row, **config.normalize_fn(row)} if config.normalize_fn else row
-    turns, tool_results = extract_conversation(normalized, config.prompt_field)
-    if not turns:
-        return None
-    return normalized, turns, tool_results
+) -> tuple[dict[str, Any], list[dict[str, Any]], TurnResults] | None:
+    return prepare_regeneration_row(row, config, extract_conversation)
 
 
 # ---------------------------------------------------------------------------
@@ -122,61 +97,8 @@ def prepare_row(
 # ---------------------------------------------------------------------------
 
 
-def load_seen(path: str) -> set[str]:
-    """Load previously completed conversation ids from the output file.
-
-    A conversation fans out to one row per target generation -- a tool call or a
-    final answer -- whose ``id`` carries a ``_gen<N>`` suffix; the conversation's
-    own :func:`_primary_identifier` is kept alongside it as ``primary_id``.
-    Resume keys on that, since the suffixed ids never match a recomputed one.
-    Rows are written only after the conversation finishes, so one row is enough
-    to mark it done.
-
-    ``id`` is the fallback for output files written before the fan-out, where the
-    top-level ``id`` *was* the primary identifier.
-    """
-    seen: set[str] = set()
-    if not Path(path).is_file():
-        return seen
-
-    with Path(path).open(encoding="utf-8") as f:
-        for line in f:
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            key = obj.get("primary_id")
-            if not _is_present(key):
-                key = obj.get("id")
-            if _is_present(key):
-                seen.add(str(key))
-    return seen
-
-
 async def detect_model(endpoint: str) -> str:
-    """Automatically detect the model name from the vLLM server."""
-    models_endpoint = endpoint.replace("/v1/chat/completions", "/v1/models")
-
-    timeout = aiohttp.ClientTimeout(total=10)
-    try:
-        async with (
-            aiohttp.ClientSession(timeout=timeout) as session,
-            session.get(models_endpoint) as response,
-        ):
-            data = await response.json()
-            models = data.get("data", [])
-            if models:
-                model_name = models[0]["id"]
-                typer.echo(f"Auto-detected model: {model_name}")
-                return model_name
-            raise ValueError("No models found at endpoint")
-    except ValueError:
-        raise
-    except Exception as e:
-        raise ValueError(
-            f"Failed to auto-detect model from {models_endpoint}: {e}\n"
-            f"Please specify model with --model argument"
-        ) from e
+    return await detect_server_model(endpoint, typer.echo)
 
 
 def build_detokenizer(model: str) -> Callable[[list[int]], str]:
@@ -212,42 +134,9 @@ def _sample_from_response(
     endpoint: str,
     sampling_params: dict[str, Any],
 ) -> tuple[dict[str, Any], dict[str, Any], list | None]:
-    """Turn one chat-completion response into a boundary sample and the assistant
-    message to append to the running prefix.
-
-    Returns ``(sample, assistant_msg, tool_calls)``; ``tool_calls`` is truthy when
-    the target emitted a tool call (its content may be empty). Raises on a wholly
-    empty generation or a response missing the ``return_token_ids`` payload.
-    """
-    choice = data["choices"][0]
-    message = choice["message"]
-    content = message.get("content")
-    tool_calls = message.get("tool_calls")
-
-    # A tool call legitimately has empty content; only a wholly empty generation
-    # corrupts the next prefix and must fail the conversation.
-    if not content and not tool_calls:
-        raise ValueError(f"empty assistant generation (sample {sample_index})")
-
-    prompt_token_ids = data.get("prompt_token_ids")
-    completion_token_ids = choice.get("token_ids")
-    if not prompt_token_ids or not completion_token_ids:
-        raise ValueError(
-            "endpoint returned no token ids; it must support return_token_ids"
-        )
-
-    input_ids, loss_mask = build_boundary_sample(prompt_token_ids, completion_token_ids)
-    if tool_calls:
-        # History keeps the parsed call; any generated <think> is supervised in
-        # this row's completion tokens, not re-rendered.
-        assistant_msg = {
-            "role": "assistant",
-            "content": content or "",
-            "tool_calls": tool_calls,
-        }
-    else:
-        assistant_msg = {"role": "assistant", "content": content}
-
+    input_ids, loss_mask, assistant_msg, tool_calls = read_generation(
+        data, sample_index
+    )
     sample = {
         "id": f"{conv_id}_gen{sample_index}",
         # Conversation-level key for --resume; the row `id` is generation-suffixed
@@ -261,7 +150,7 @@ def _sample_from_response(
         "text": detokenize(input_ids),
         "metadata": {
             "idx": idx,
-            "finish_reason": choice.get("finish_reason"),
+            "finish_reason": data["choices"][0].get("finish_reason"),
             "is_tool_call": bool(tool_calls),
             "usage": data.get("usage") or {},
             "endpoint": endpoint,
@@ -284,124 +173,40 @@ async def regenerate_conversation(
     reasoning_effort: str | None = None,
     temperature: float | None = None,
 ) -> bool:
-    """Regenerate one conversation into per-generation boundary samples.
+    """Regenerate a conversation and append one boundary sample per generation."""
+    recorded_params = dict(sampling_params)
+    if reasoning_effort is not None:
+        recorded_params["reasoning_effort"] = reasoning_effort
+    if temperature is not None:
+        recorded_params["temperature"] = temperature
 
-    Each target generation -- a tool call *or* a final answer -- is one boundary
-    row (loss_mask 0 over the prompt, 1 over the generated tokens). Tool calls
-    are not executed: the target's i-th regenerated call is paired with the i-th
-    cached result from the source row.
+    def format_sample(data, _prefix, sample_index):
+        return _sample_from_response(
+            data,
+            detokenize=detokenize,
+            conv_id=item["primary_id"],
+            sample_index=sample_index,
+            idx=item["idx"],
+            endpoint=endpoint,
+            sampling_params=dict(recorded_params),
+        )
 
-    Returns whether the conversation was truncated -- which happens when a call
-    cannot be paired 1:1 with a cached result (results exhausted, a parallel
-    call, or a different tool than the result answers). Completed rows are
-    appended to ``samples`` as they go, so the caller keeps partial progress if
-    this raises.
-    """
-    turns = item["turns"]
-    tools = item.get("tools")
-    tool_results = deque(item.get("tool_results") or [])
-    conv_id = item["primary_id"]
-
-    prefix: list[dict[str, Any]] = []
-    truncated = False
-
-    for turn in turns:
-        if turn["role"] == "system":
-            prefix.append({"role": "system", "content": turn["content"]})
-            continue
-
-        prefix.append({"role": "user", "content": turn["content"]})
-
-        # Tool-call loop: a tool call splices a cached result and continues;
-        # a final answer ends the turn.
-        while True:
-            overrides = {
-                k: v
-                for k, v in (
-                    ("reasoning_effort", reasoning_effort),
-                    ("temperature", temperature),
-                )
-                if v is not None
-            }
-            recorded_params = {**sampling_params, **overrides}
-            payload: dict[str, Any] = {
-                # Spread first: the keys below are ours to own and must not be
-                # overridden by user-supplied sampling params.
-                **recorded_params,
-                "model": model,
-                "messages": prefix,
-                "max_tokens": max_tokens,
-                "return_token_ids": True,  # prompt_token_ids + completion token_ids
-            }
-            if tools:
-                payload["tools"] = tools
-                payload["tool_choice"] = "auto"
-
-            data = await post_fn(payload)
-            sample, assistant_msg, tool_calls = _sample_from_response(
-                data,
-                detokenize=detokenize,
-                conv_id=conv_id,
-                sample_index=len(samples),
-                idx=item["idx"],
-                endpoint=endpoint,
-                sampling_params=recorded_params,
-            )
-            samples.append(sample)
-            prefix.append(assistant_msg)
-
-            prompt_token_ids = data.get("prompt_token_ids")
-            completion_token_ids = data["choices"][0].get("token_ids")
-            total_tokens = len(prompt_token_ids or []) + len(completion_token_ids or [])
-            if total_tokens > max_tokens:
-                truncated = True
-                break
-
-            if not tool_calls:
-                break  # final answer: this user turn is done
-
-            # To continue past a tool call we need exactly one call and a cached
-            # result to pair with it; otherwise keep this (committed) call row
-            # and truncate.
-            # TODO(regen): support parallel/multi tool calls -- a turn with >1
-            # call truncates here (dropped ~16/50 rows in a Hermes validation run).
-            if len(tool_calls) != 1 or not tool_results:
-                truncated = True
-                break
-
-            content, result_names = tool_results.popleft()
-            call_name = (tool_calls[0].get("function") or {}).get("name")
-            # Splice only if the regenerated call is for the tool this cached
-            # result answers; a different tool cannot be paired coherently, so
-            # keep the committed call row and truncate.
-            if result_names and call_name not in result_names:
-                truncated = True
-                break
-
-            prefix.append(_tool_result_message(tool_calls[0], content))
-
-        if truncated:
-            break
-
-    return truncated
+    return await regenerate_turns(
+        post_fn,
+        item,
+        model=model,
+        max_tokens=max_tokens,
+        samples=samples,
+        sampling_params=recorded_params,
+        format_sample=format_sample,
+        max_context_tokens=max_tokens,
+    )
 
 
 def _log_summary(stats: dict[str, Any]) -> None:
-    elapsed = time.perf_counter() - stats["start_time"]
-    n_convs = stats["ok"] + stats["errors"]
-    typer.echo(
-        f"\nPipeline complete in {elapsed:.1f}s: {n_convs} conversations "
-        f"({stats['ok']} ok, {stats['errors']} errors, "
-        f"{stats['truncated']} truncated)"
+    log_regeneration_summary(
+        stats, time.perf_counter() - stats["start_time"], typer.echo
     )
-    if stats["requests"] > 0:
-        rps = stats["requests"] / elapsed if elapsed > 0 else 0
-        tps = int(stats["completion_tokens"] / elapsed) if elapsed > 0 else 0
-        avg_latency = stats["total_request_s"] / stats["requests"] * 1000
-        typer.echo(
-            f"Throughput: {rps:.1f} req/s, {tps} tok/s | "
-            f"Avg request latency: {avg_latency:.0f} ms"
-        )
 
 
 def ensure_parent_dirs(*paths: str) -> None:
@@ -451,71 +256,34 @@ async def _worker(
         logger.debug("vLLM request completed in %.0f ms", latency * 1000)
         return result
 
-    while True:
-        item = await queue.get()
-        if item is None:
-            queue.task_done()
-            return
+    async def generate(item, samples):
+        truncated = await regenerate_conversation(
+            post,
+            item,
+            model=model,
+            max_tokens=max_tokens,
+            endpoint=endpoint,
+            sampling_params=sampling_params,
+            samples=samples,
+            detokenize=detokenize,
+            reasoning_effort=item.get("reasoning_effort"),
+            temperature=item.get("temperature"),
+        )
+        return truncated or any(
+            sample.get("metadata", {}).get("finish_reason") == "length"
+            for sample in samples
+        )
 
-        conv_id = item["primary_id"]
-        # Held by the caller so a mid-conversation failure can still report how
-        # many rows had been completed.
-        samples: list[dict[str, Any]] = []
-        try:
-            truncated = await regenerate_conversation(
-                post,
-                item,
-                model=model,
-                max_tokens=max_tokens,
-                endpoint=endpoint,
-                sampling_params=sampling_params,
-                samples=samples,
-                detokenize=detokenize,
-                reasoning_effort=item.get("reasoning_effort"),
-                temperature=item.get("temperature"),
-            )
-            # Written only after the conversation finishes -- a clean truncation
-            # included, since rerunning it would truncate again. An exception
-            # writes nothing, so any row in the output file means the
-            # conversation needs no rerun (see load_seen).
-            for sample in samples:
-                out_fh.write(json.dumps(sample, ensure_ascii=False) + "\n")
-                usage = sample.get("metadata", {}).get("usage", {})
-                stats["completion_tokens"] += usage.get("completion_tokens", 0)
-            out_fh.flush()
-            if samples:
-                stats["ok"] += 1
-            if truncated or any(
-                s.get("metadata", {}).get("finish_reason") == "length" for s in samples
-            ):
-                stats["truncated"] += 1
-        except Exception as e:  # noqa: BLE001
-            # Failures go to a separate error file, not the training output.
-            error_output = {
-                "id": conv_id,
-                "metadata": {
-                    "idx": item["idx"],
-                    "error": repr(e),
-                    "generations_completed": len(samples),
-                    "endpoint": endpoint,
-                },
-            }
-            err_fh.write(json.dumps(error_output, ensure_ascii=False) + "\n")
-            err_fh.flush()
-            stats["errors"] += 1
-        finally:
-            elapsed = time.perf_counter() - stats["start_time"]
-            postfix = {
-                "ok": stats["ok"],
-                "err": stats["errors"],
-                "trunc": stats["truncated"],
-            }
-            if elapsed > 0 and stats["requests"] > 0:
-                postfix["rps"] = f"{stats['requests'] / elapsed:.1f}"
-                postfix["tps"] = f"{stats['completion_tokens'] / elapsed:.0f}"
-            progress.set_postfix(postfix, refresh=False)
-            progress.update(1)
-            queue.task_done()
+    await process_regeneration_queue(
+        queue,
+        generate,
+        out_fh=out_fh,
+        err_fh=err_fh,
+        endpoint=endpoint,
+        progress=progress,
+        stats=stats,
+        clock=time.perf_counter,
+    )
 
 
 def load_input_dataset(
@@ -543,7 +311,7 @@ def load_input_dataset(
     return config, dataset, resolved_split
 
 
-async def _run(  # noqa: C901
+async def _run(
     *,
     endpoint: str,
     model: str | None,
@@ -661,56 +429,22 @@ async def _run(  # noqa: C901
             ]
 
             rng = random.Random(seed)
-            processed_count = 0
-            for index, row in enumerate(hf_dataset):
-                if limit is not None and processed_count >= limit:
-                    break
 
-                if language_filter and row.get("language") != language_filter:
-                    continue
+            items = iter_regeneration_items(
+                hf_dataset,
+                dataset_config,
+                prepare_row=prepare_row,
+                seen_ids=seen_ids,
+                language_filter=language_filter,
+                limit=limit,
+                error_file=error_file,
+                endpoint=endpoint,
+                logger=logger,
+                stats=stats,
+                progress=progress,
+            )
 
-                prepared = prepare_row(row, dataset_config)
-                if prepared is None:
-                    continue
-                normalized, turns, tool_results = prepared
-
-                primary_id = _primary_identifier(row)
-                if primary_id in seen_ids:
-                    continue
-
-                # Broken input tool schema: record and skip (don't crash the run).
-                try:
-                    tools = extract_tools(normalized)
-                except ValueError as exc:
-                    logger.warning(
-                        "Skipping row %s: input tool schema is broken (%s)",
-                        primary_id,
-                        exc,
-                    )
-                    error_output = {
-                        "id": primary_id,
-                        "metadata": {
-                            "idx": index,
-                            "error": repr(exc),
-                            "generations_completed": 0,
-                            "endpoint": endpoint,
-                        },
-                    }
-                    error_file.write(
-                        json.dumps(error_output, ensure_ascii=False) + "\n"
-                    )
-                    error_file.flush()
-                    stats["errors"] += 1
-                    progress.update(1)
-                    continue
-
-                queue_item: dict[str, Any] = {
-                    "idx": index,
-                    "primary_id": primary_id,
-                    "turns": turns,
-                    "tools": tools,
-                    "tool_results": tool_results,
-                }
+            for queue_item in items:
                 if reasoning_effort_dist is not None:
                     vals = list(reasoning_effort_dist)
                     queue_item["reasoning_effort"] = rng.choices(
@@ -724,7 +458,6 @@ async def _run(  # noqa: C901
                         )[0]
                     )
                 await queue.put(queue_item)
-                processed_count += 1
 
             # Signal workers to stop
             for _ in range(len(workers)):

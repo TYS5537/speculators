@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -208,7 +209,7 @@ def test_connect_checks_the_official_wrapped_tokenizer_class(
 
         def post(self, path, *, cast_to, body):
             assert path == "/tokenize"
-            assert cast_to is dict
+            assert cast_to == dict[str, Any]
             ids = local.encode(body["prompt"], add_special_tokens=False).ids
             return {"tokens": ids, "count": len(ids)}
 

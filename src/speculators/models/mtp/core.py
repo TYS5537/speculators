@@ -9,7 +9,7 @@ from transformers import PretrainedConfig
 from transformers.masking_utils import create_causal_mask
 
 from speculators import SpeculatorModel
-from speculators.config import SpeculatorsConfig, VerifierConfig
+from speculators.config import SpeculatorsConfig
 from speculators.model import DraftVocabMixin
 from speculators.models.mtp.config import MTPSpeculatorConfig
 from speculators.models.mtp.model_definitions import (
@@ -17,7 +17,6 @@ from speculators.models.mtp.model_definitions import (
     resolve_model_type,
 )
 from speculators.models.utils import conditional_torch_compile, flatten_rope_parameters
-from speculators.proposals.greedy import GreedyTokenProposalConfig
 
 logger = logging.getLogger(__name__)
 
@@ -164,6 +163,7 @@ class MTPDraftModel(DraftVocabMixin, SpeculatorModel):
         loss_mask: torch.Tensor | None = None,
         step_weights: list[float] | None = None,
         return_dict: bool = True,  # noqa: ARG002
+        document_ids: torch.Tensor | None = None,
         **kwargs: Any,  # noqa: ARG002
     ) -> tuple:
         """Forward pass for MTP multi-token prediction (teacher-forced).
@@ -187,6 +187,7 @@ class MTPDraftModel(DraftVocabMixin, SpeculatorModel):
             0=ignore.
         :param step_weights: Per-step loss weights (None = uniform). Training only.
         :param return_dict: Unused, kept for interface compatibility.
+        :param document_ids: Optional packed document IDs. Negative IDs denote padding.
         :param kwargs: Absorbs unexpected batch keys
             (lengths, verifier_last_hidden_states)
         :return: Tuple of (logits_list, loss, metrics)
@@ -254,11 +255,18 @@ class MTPDraftModel(DraftVocabMixin, SpeculatorModel):
             logits = self.lm_head(mtp_output)
             all_logits.append(logits)
 
-            step_targets = input_ids[:, step + 2 : step + 2 + valid_len]
+            target_slice = slice(step + 2, step + 2 + valid_len)
+            step_targets = input_ids[:, target_slice]
             if loss_mask is not None:
-                step_mask = loss_mask[:, step + 2 : step + 2 + valid_len]
-                step_targets = step_targets.clone()
-                step_targets[step_mask == 0] = _IGNORE_INDEX
+                step_targets = step_targets.masked_fill(
+                    loss_mask[:, target_slice] == 0, _IGNORE_INDEX
+                )
+            if document_ids is not None:
+                source_docs = document_ids[:, :valid_len]
+                same_doc = (source_docs >= 0) & (
+                    source_docs == document_ids[:, target_slice]
+                )
+                step_targets = step_targets.masked_fill(~same_doc, _IGNORE_INDEX)
             weight = step_weights[step] if step_weights is not None else 1.0
             unreduced = nn.functional.cross_entropy(
                 logits.permute(0, 2, 1),
@@ -296,20 +304,15 @@ class MTPDraftModel(DraftVocabMixin, SpeculatorModel):
 
         config = MTPSpeculatorConfig(
             transformer_layer_config=verifier_config,
-            speculators_config=SpeculatorsConfig(
+            speculators_config=SpeculatorsConfig.greedy_for_verifier(
                 algorithm="mtp",
-                proposal_methods=[
-                    GreedyTokenProposalConfig(
-                        speculative_tokens=num_speculative_steps,
-                    )
-                ],
-                default_proposal_method="greedy",
+                speculative_tokens=num_speculative_steps,
                 # Read architectures from the verifier's published config.json (like
                 # eagle3/dflash/peagle and the MTP converter). from_config would read
                 # them off verifier_config, but that is the unwrapped text_config for
                 # composite verifiers (e.g. Qwen3.5-MoE), which carries no
                 # architectures -- leaving verifier.architectures empty.
-                verifier=VerifierConfig.from_pretrained(verifier_name_or_path),
+                verifier_name_or_path=verifier_name_or_path,
             ),
         )
 

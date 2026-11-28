@@ -101,6 +101,71 @@ def test_per_position_metrics_sum_before_baseline_subtraction(perf_utils):
     assert result["acceptance_length"] == pytest.approx(1 + 27 / 20)
 
 
+def test_per_position_metrics_exclude_created_and_other_series(perf_utils):
+    raw = _engine_metrics(0, 10, [7, 3])
+    raw += '\nvllm:spec_decode_num_accepted_tokens_per_pos_created{position="0"} 1000'
+    raw += '\nvllm:spec_decode_num_proposed_tokens_per_pos_total{position="2"} 500'
+    result = perf_utils.extract_spec_decode_metrics(
+        perf_utils.parse_prometheus_metrics(raw)
+    )
+    assert result["acceptance_at_pos_0"] == pytest.approx(0.7)
+    assert result["acceptance_at_pos_1"] == pytest.approx(0.3)
+    assert "acceptance_at_pos_2" not in result
+
+
+@pytest.mark.parametrize("source", ["file", "directory", "hf"])
+def test_benchmark_cli_dataset_selection(perf_utils, tmp_path, monkeypatch, source):
+    spec = importlib.util.spec_from_file_location(
+        "benchmark_cli", _SCRIPT_DIR / "evaluate.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    dataset = "org/dataset"
+    if source == "file":
+        path = tmp_path / "local.jsonl"
+        path.write_text('{"prompt":"test"}\n')
+        dataset = str(path)
+    elif source == "directory":
+        dataset = str(tmp_path)
+    output = tmp_path / "result"
+    argv = [
+        "evaluate.py",
+        "throughput",
+        "--target",
+        "http://localhost:8000/v1",
+        "--dataset",
+        dataset,
+        "--subsets",
+        "foo,bar,foo",
+        "--output-dir",
+        str(output),
+    ]
+    with (
+        patch.object(module, "check_dependencies"),
+        patch.object(module, "save_eval_provenance"),
+        patch.object(module, "run_guidellm") as benchmark,
+        patch.object(
+            module,
+            "_require_metrics",
+            side_effect=[
+                [],
+                perf_utils.parse_prometheus_metrics(_engine_metrics(0, 2, [1])),
+            ]
+            * 2,
+        ),
+    ):
+        monkeypatch.setattr(sys, "argv", argv)
+        module.main()
+    expected = [None] if source == "file" else ["foo", "bar"]
+    assert [call.kwargs["subset"] for call in benchmark.call_args_list] == expected
+    assert all(call.kwargs["dataset"] == dataset for call in benchmark.call_args_list)
+    labels = [
+        line.split(",")[0]
+        for line in (output / "acceptance.csv").read_text().splitlines()[1:]
+    ]
+    assert labels == (["local"] if source == "file" else expected)
+
+
 # ---------------------------------------------------------------------------
 # parse_gen_kwargs
 # ---------------------------------------------------------------------------
@@ -461,8 +526,9 @@ class TestParseSweepFile:
         strategies = [r["strategy"] for r in rows]
         assert "throughput" not in strategies
 
-    def test_subset_from_filename(self, perf_utils, tmp_path):
-        fp = tmp_path / "sweep_HumanEval.json"
+    @pytest.mark.parametrize("prefix", ["sweep", "run"])
+    def test_subset_from_filename(self, perf_utils, tmp_path, prefix):
+        fp = tmp_path / f"{prefix}_HumanEval.json"
         fp.write_text(json.dumps(_make_sweep_json()))
         rows = perf_utils.parse_sweep_file(fp)
         assert rows[0]["subset"] == "HumanEval"

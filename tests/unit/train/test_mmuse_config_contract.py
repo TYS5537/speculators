@@ -1,6 +1,8 @@
 """MMuse options agree across CLI, model construction and checkpoint overlays."""
 
 import copy
+import json
+import warnings
 from unittest.mock import Mock
 
 import pytest
@@ -23,6 +25,8 @@ from speculators.models.mmuse.config import (
 )
 from speculators.models.mtp import MTPDraftModel, MTPSpeculatorConfig
 from speculators.proposals.greedy import GreedyTokenProposalConfig
+from speculators.train import cli as train_cli
+from speculators.train.config import TrainConfig
 
 _SMALL_OPTIONS = {
     "markov_rank": 4,
@@ -122,6 +126,7 @@ def test_defaults_match_cli_config_and_training_factory(monkeypatch):
     # Golden values protect the existing recipe, not just cross-path agreement.
     for name, expected in {
         "enable_correction_head": False,
+        "correction_logit_feedback": True,
         "correction_hidden_size": 512,
         "correction_rank": 256,
         "correction_num_heads": 8,
@@ -160,6 +165,176 @@ def test_factory_retains_only_documented_none_as_default_options(monkeypatch):
     assert model.config.confidence_head_with_markov is True
     with pytest.raises(ValueError):
         _factory(monkeypatch, correction_rank=None)
+
+
+def test_logit_feedback_ablation_reaches_factory_and_checkpoint_overlay(
+    monkeypatch, tmp_path
+):
+    options = {
+        "enable_correction_head": True,
+        "correction_output_mode": "logits",
+        "correction_logit_feedback": False,
+    }
+    args = _parse(monkeypatch, options)
+    assert args.correction_logit_feedback is False
+    resolved = TrainConfig.resolve(
+        [
+            "--verifier-name-or-path",
+            "local-unused-verifier",
+            "--speculator-type",
+            "mmuse",
+            *_flags(options),
+        ]
+    )
+    assert resolved.mmuse.correction_logit_feedback is False
+    assert resolved.flatten()["correction_logit_feedback"] is False
+    model = _factory(monkeypatch, **options, **_SMALL_OPTIONS)
+    assert model.config.correction_logit_feedback is False
+    assert model.correction_head.enable_logit_feedback is False
+    resumed, config = _checkpoint_overlay(monkeypatch, tmp_path, model.config)
+    _reconcile_pretrained_config_args(resumed, config)
+    assert resumed.correction_logit_feedback is False
+    changed, config = _checkpoint_overlay(
+        monkeypatch, tmp_path, model.config, {"correction_logit_feedback": True}
+    )
+    with pytest.raises(ValueError, match="learned proposal semantics"):
+        _reconcile_pretrained_config_args(changed, config)
+
+
+@pytest.mark.parametrize("weighted", [False, True])
+def test_pretrained_feedback_is_logged_and_replays_from_run_yaml(
+    tmp_path, monkeypatch, weighted
+):
+    source = tmp_path / "source"
+    config = _config(
+        enable_correction_head=True,
+        correction_output_mode="logits",
+        correction_logit_feedback=False,
+        **_SMALL_OPTIONS,
+    )
+    if weighted:
+        MMuseDraftModel(config).save_pretrained(source)
+    else:
+        config.save_pretrained(source)
+    load_config = Mock(wraps=SpeculatorModelConfig.from_pretrained)
+    monkeypatch.setattr(SpeculatorModelConfig, "from_pretrained", load_config)
+    monkeypatch.setattr(
+        train_cli,
+        "get_verifier_config",
+        lambda *a, **kw: config.transformer_layer_config,
+    )
+    monkeypatch.setattr(
+        train_cli, "parse_vocab_mappings", lambda args: (None, None, 32)
+    )
+    monkeypatch.setattr(MMuseDraftModel, "load_verifier_weights", lambda self: None)
+    monkeypatch.setattr(train_cli, "setup_root_logger", lambda: None)
+    monkeypatch.setattr(train_cli, "setup_metric_logger", lambda **kwargs: None)
+    monkeypatch.setattr(
+        "speculators.train.utils.save_train_command", lambda *a, **kw: None
+    )
+    logged = []
+    monkeypatch.setattr(
+        train_cli,
+        "log_run_config",
+        lambda cfg: logged.append(
+            cfg.model_dump()["mmuse"]["correction_logit_feedback"]
+        ),
+    )
+
+    run = tmp_path / "run"
+    cfg = TrainConfig.resolve(
+        [
+            "--verifier-name-or-path",
+            "local",
+            "--from-pretrained",
+            str(source),
+            "--save-path",
+            str(run),
+            "--dry-run",
+            "--draft-attn-impl",
+            "eager",
+        ]
+    )
+    assert cfg.mmuse.correction_logit_feedback is True
+    assert cfg.provenance["correction_logit_feedback"] == "default"
+    train_cli.main(cfg)
+    load_config.assert_called_once_with(str(source))
+    assert logged == [False]
+    replay = TrainConfig.resolve(
+        ["--config", str(run / "run.yaml"), "--save-path", str(tmp_path / "replay")]
+    )
+    assert replay.mmuse.correction_logit_feedback is False
+    assert replay.provenance["correction_logit_feedback"] == "yaml"
+    train_cli.main(replay)
+    assert logged == [False, False]
+    assert load_config.call_count == 2
+    saved = json.loads(
+        (tmp_path / "replay" / "config.json").read_text(encoding="utf-8")
+    )
+    assert saved["correction_logit_feedback"] is False
+
+
+def test_pretrained_feedback_requires_matching_source_resume_and_explicit_flag(
+    tmp_path, monkeypatch
+):
+    source = _config(
+        enable_correction_head=True,
+        correction_output_mode="logits",
+        correction_logit_feedback=False,
+        **_SMALL_OPTIONS,
+    )
+    load_config = Mock(return_value=source)
+    monkeypatch.setattr(SpeculatorModelConfig, "from_pretrained", load_config)
+    output = tmp_path / "training"
+    checkpoint = output / "0"
+    checkpoint.mkdir(parents=True)
+    # A legacy resume checkpoint omitted the flag and used enabled feedback.
+    (checkpoint / "config.json").write_text("{}", encoding="utf-8")
+    flags = [
+        "--verifier-name-or-path",
+        "local",
+        "--from-pretrained",
+        "team/model",
+        "--save-path",
+        str(output),
+    ]
+    with pytest.raises(
+        ValueError, match="Cannot resume .*correction_logit_feedback=False"
+    ):
+        train_cli.main(TrainConfig.resolve(flags))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        conflicting = TrainConfig.resolve([*flags, "--correction-logit-feedback"])
+    with pytest.raises(
+        ValueError, match="--from-pretrained cannot change .*proposal semantics"
+    ):
+        train_cli.main(conflicting)
+    assert not (output / "run.yaml").exists()
+    assert load_config.call_count == 2
+    assert all(call.args == ("team/model",) for call in load_config.call_args_list)
+    (checkpoint / "config.json").write_text(
+        '{"correction_logit_feedback": false}', encoding="utf-8"
+    )
+    matching = TrainConfig.resolve([*flags, "--no-correction-logit-feedback"])
+    train_cli._resolve_mmuse_resume_feedback(matching, source)
+    assert matching.provenance["correction_logit_feedback"] == "flag"
+
+
+def test_non_mmuse_pretrained_config_keeps_feedback_implicit(tmp_path):
+    cfg = TrainConfig.resolve(
+        [
+            "--verifier-name-or-path",
+            "local",
+            "--speculator-type",
+            "mmuse",
+            "--from-pretrained",
+            "dspark",
+            "--save-path",
+            str(tmp_path),
+        ]
+    )
+    train_cli._resolve_mmuse_resume_feedback(cfg, _config(DSparkSpeculatorConfig))
+    assert cfg.provenance["correction_logit_feedback"] == "default"
 
 
 @pytest.mark.parametrize(

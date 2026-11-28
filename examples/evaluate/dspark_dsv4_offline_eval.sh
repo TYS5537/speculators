@@ -35,17 +35,17 @@ export PYTHONPATH="$REPO_ROOT/src:$REPO_ROOT/hs_connectors/src:$REPO_ROOT:${PYTH
 # Local copy of the target checkpoint; its directory may differ from the server's.
 # Preserve shard timestamps when copying: they are part of the checkpoint signature.
 : "${VERIFIER_MODEL:=/mnt/nfs/canada_group_folder/ckpt/DeepSeek-V4-Flash-bf16}"
-: "${DRAFT_MODEL:=output/dspark_dsv4_flash_bestArch/checkpoints/9/}"
+# Match the MMuse trainer's default output and its ten-epoch final checkpoint.
+# For existing runs or save-best, set DRAFT_MODEL to the actual saved directory.
+: "${DRAFT_MODEL:=output/mmuse_dsv4_flash_bestArch_lr4.5e-5/checkpoints/9/}"
 : "${DATASETS_ROOT:=../DeepSpec/eval_datasets}"
 # HTTP mode needs no shared HS mount. HS_PATH then holds temporary local downloads.
 # Set HS_HTTP_ENDPOINT="" explicitly to use shared-file transport instead.
-# Saved deployment token matches the sidecar; override it on both hosts to rotate.
-# Never put the token in CLI arguments.
 HS_HTTP_ENDPOINT="${HS_HTTP_ENDPOINT-http://80.48.17.187:8002}"
 if [[ -n "$HS_HTTP_ENDPOINT" ]]; then
-  : "${DSV4_HS_HTTP_TOKEN:=8d4f1c7a9e2b6f30c5a1d8e74b9c2f61a7e5d3c8b0f2496e1c7a4d8b5f2e9031}"
-  export DSV4_HS_HTTP_TOKEN
-  HS_PATH="${HS_PATH:-${OUTPUT_DIR:-dspark_dsv4_reference_eval}/target-hs-downloads}"
+  source "$REPO_ROOT/examples/train/common/dsv4_hs_transport.sh"
+  configure_dsv4_hs_http_token
+  HS_PATH="${HS_PATH:-${OUTPUT_DIR:-dsv4_offline_eval}/target-hs-downloads}"
 else
   : "${HS_PATH:=/mnt/nfs/dataset/tmp_hs}"
 fi
@@ -68,7 +68,7 @@ cmd=(
   --vllm-endpoint "$VLLM_ENDPOINT"
   --dsv4-max-model-len "${DSV4_MAX_MODEL_LEN:-8192}"
   --target-request-timeout "${TARGET_REQUEST_TIMEOUT:-1200}"
-  --output-dir "${OUTPUT_DIR:-dspark_dsv4_reference_eval}"
+  --output-dir "${OUTPUT_DIR:-dsv4_offline_eval}"
   --max-new-tokens "${MAX_NEW_TOKENS:-2048}"
   --temperature "${TEMPERATURE:-0.0}"
   --seed "${SEED:-980406}"

@@ -76,9 +76,12 @@ def _project_chunk(
         terms, overlap, teacher = shared_terms(
             logits, probabilities, target_ids, loss_config, metrics, candidate
         )
+        draft_ids = teacher.ids if teacher is not None else None
+        if predict and draft_ids is None:
+            draft_ids = logits.argmax(-1)
         return (
             terms,
-            logits.argmax(-1) if predict else None,
+            draft_ids if predict else None,
             target_ids if metrics else None,
             overlap,
             teacher,

@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Source from the DSV4 wrappers; does not launch services or touch shared storage.
 configure_dsv4_hs_http_token() {
-  # Preserve the supplied deployment token; environment overrides it on both ends.
-  : "${DSV4_HS_HTTP_TOKEN:=8d4f1c7a9e2b6f30c5a1d8e74b9c2f61a7e5d3c8b0f2496e1c7a4d8b5f2e9031}"
+  : "${DSV4_HS_HTTP_TOKEN:?Set DSV4_HS_HTTP_TOKEN to the shared secret for this deployment}"
   export DSV4_HS_HTTP_TOKEN
 }
 

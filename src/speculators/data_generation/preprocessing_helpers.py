@@ -1,7 +1,65 @@
-"""Formatting helpers shared by render-based and offline preprocessing."""
+"""Helpers shared by render-based and offline data preparation."""
 
 import json
 from pathlib import Path
+
+from transformers import AutoProcessor, PreTrainedTokenizerBase, ProcessorMixin
+
+ProcessorLike = PreTrainedTokenizerBase | ProcessorMixin
+
+
+def get_tokenizer(processor: ProcessorLike):
+    if isinstance(processor, ProcessorMixin):
+        return processor.tokenizer  # type: ignore[attr-defined]
+    return processor
+
+
+def _resolve_pad_token(processor: ProcessorLike):
+    tokenizer = get_tokenizer(processor)
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+
+
+def load_processor(target_model_path: str, *, trust_remote_code: bool = False):
+    processor = AutoProcessor.from_pretrained(
+        target_model_path, trust_remote_code=trust_remote_code
+    )
+    _resolve_pad_token(processor)
+    return processor
+
+
+def normalize_conversation(
+    conv: list[dict], log, *, warned_roles: set[str] | None = None
+) -> list[dict]:
+    """Normalize turns, skipping unknown roles unless a warning set is supplied."""
+    normalized = []
+    for turn in conv:
+        role = turn.get("from", turn.get("role", ""))
+        if role in ("human", "user"):
+            role = "user"
+        elif role in ("gpt", "assistant"):
+            role = "assistant"
+        elif role not in ("system", "tool"):
+            if warned_roles is None:
+                log.warning(f"Unknown role '{role}', skipping turn")
+                continue
+            if role not in warned_roles:
+                warned_roles.add(role)
+                log.warning(f"Mapping unknown role '{role}' → 'assistant'")
+            role = "assistant"
+
+        message = {
+            "role": role,
+            "content": turn.get("value") or turn.get("content") or "",
+        }
+        for key in ("tool_calls", "tool_call_id"):
+            if turn.get(key):
+                message[key] = turn[key]
+        thinking = turn.get("thinking") or turn.get("reasoning_content")
+        if thinking:
+            message.update(thinking=thinking, reasoning_content=thinking)
+        normalized.append(message)
+    return normalized
 
 
 def _adapt_part_for_vllm(part: str | dict):
@@ -111,3 +169,34 @@ def parse_conv_tools(conv_tools: object, idx: int, log) -> list | None:
             "proceeding without tools"
         )
         return None
+
+
+DATASET_ARTIFACT_NAMES = (
+    "dataset_info.json",
+    "state.json",
+    "token_freq.pt",
+)
+
+
+def check_output_artifacts(
+    output: Path, token_freq_path: Path, allowed_files: set[str], command: str
+) -> None:
+    """Require every output entry to be a recognized preprocessing artifact."""
+    unexpected_paths = []
+    resolved_token_freq_path = token_freq_path.resolve()
+    for path in output.iterdir():
+        if path.is_file() and (
+            path.suffix == ".arrow"
+            or path.name in allowed_files
+            or path.resolve() == resolved_token_freq_path
+        ):
+            continue
+        unexpected_paths.append(path)
+
+    if unexpected_paths:
+        formatted_paths = ", ".join(str(path) for path in unexpected_paths)
+        raise ValueError(
+            f"--overwrite would delete files that do not look like {command} "
+            f"artifacts: {formatted_paths}. Remove them manually or choose a "
+            "different --output directory."
+        )

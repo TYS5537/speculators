@@ -13,6 +13,7 @@ from speculators.models.eagle3.data import shift_batch
 from speculators.models.eagle3.rotary_partial import install_partial_neox_rotary
 from speculators.models.mtp.data import shift_batch_mtp
 from speculators.models.utils import get_verifier_config
+from speculators.train.checkpointer import SingleGPUCheckpointer
 from speculators.train.config import TrainConfig
 from speculators.train.dataloader import create_train_val_loaders
 from speculators.train.ddp_options import apply_runtime_ddp_options
@@ -50,7 +51,10 @@ from speculators.train.logger import (
     setup_metric_logger,
     setup_root_logger,
 )
-from speculators.train.model_config import validate_draft_init_args
+from speculators.train.model_config import (
+    resolve_resume_logit_feedback,
+    validate_draft_init_args,
+)
 from speculators.train.model_init import (
     build_draft_model,
 )
@@ -102,7 +106,9 @@ def set_seed(seed: int, deterministic: bool = False):
         torch.backends.cudnn.benchmark = False
 
 
-def _resolve_checkpoint_recipe(cfg: TrainConfig) -> TrainConfig:
+def _resolve_checkpoint_recipe(
+    cfg: TrainConfig, saved: SpeculatorModelConfig | None = None
+) -> TrainConfig:
     """An implicitly selected recipe must not switch an MMuse checkpoint to upstream."""
     if (
         not cfg.draft.from_pretrained
@@ -111,10 +117,47 @@ def _resolve_checkpoint_recipe(cfg: TrainConfig) -> TrainConfig:
         or cfg.training_recipe == "legacy"
     ):
         return cfg
-    saved = SpeculatorModelConfig.from_pretrained(cfg.draft.from_pretrained)
+    if saved is None:
+        saved = SpeculatorModelConfig.from_pretrained(cfg.draft.from_pretrained)
     if saved.speculators_model_type != "mmuse":
         return cfg
     return cfg.with_checkpoint_recipe("mmuse", "legacy")
+
+
+def _resolve_mmuse_resume_feedback(
+    cfg: TrainConfig, pretrained: SpeculatorModelConfig | None = None
+) -> None:
+    """Resolve an omitted flag before constructing the head and recording run.yaml."""
+    algorithm = (
+        pretrained.speculators_model_type
+        if pretrained is not None
+        else cfg.speculator_type
+    )
+    if algorithm != "mmuse":
+        return
+    name = "correction_logit_feedback"
+    supplied = (
+        cfg.provenance.get(name, "default") != "default"
+        if cfg.provenance
+        else name in cfg.mmuse.model_fields_set
+    )
+    feedback = cfg.mmuse.correction_logit_feedback if supplied else None
+    if pretrained is not None:
+        saved = pretrained.correction_logit_feedback
+        if feedback is not None and feedback != saved:
+            raise ValueError(
+                "--from-pretrained cannot change learned proposal semantics: "
+                f"--correction-logit-feedback={feedback} (checkpoint: {saved})."
+            )
+        feedback = saved
+    if not cfg.dry_run and not cfg.trainer.no_resume_from_checkpoint:
+        checkpoint = SingleGPUCheckpointer(cfg.trainer.save_path).prev_path
+        if checkpoint is not None:
+            feedback = resolve_resume_logit_feedback(checkpoint, feedback)
+    if feedback is not None and feedback != cfg.mmuse.correction_logit_feedback:
+        cfg.mmuse.correction_logit_feedback = feedback
+        if cfg.provenance:
+            cfg._provenance[name] = "checkpoint"  # noqa: SLF001 -- resolved run manifest.
 
 
 def main(cfg: TrainConfig):  # noqa: C901
@@ -122,7 +165,13 @@ def main(cfg: TrainConfig):  # noqa: C901
     # dict via **kwargs, so flatten the typed config back into a namespace here.
     # New code should read cfg.<group>.<field> directly and must NOT add new
     # args.* accesses below this line.
-    cfg = _resolve_checkpoint_recipe(cfg)
+    pretrained = (
+        SpeculatorModelConfig.from_pretrained(cfg.draft.from_pretrained)
+        if cfg.draft.from_pretrained
+        else None
+    )
+    cfg = _resolve_checkpoint_recipe(cfg, pretrained)
+    _resolve_mmuse_resume_feedback(cfg, pretrained)
     if cfg.draft.candidate_head_only:
         from speculators.train.leagle_candidate import (  # noqa: PLC0415
             validate_candidate_destination,
@@ -243,7 +292,9 @@ def main(cfg: TrainConfig):  # noqa: C901
 
     model_class = registry[args.speculator_type]
 
-    draft_model = build_draft_model(args, model_class, t2d, d2t, draft_vocab_size)
+    draft_model = build_draft_model(
+        args, model_class, t2d, d2t, draft_vocab_size, pretrained_config=pretrained
+    )
 
     # Saved configs are authoritative, including enhanced legacy DSpark configs
     # migrated to MMuse. Use the resolved class for preprocessing/trainer policy.

@@ -198,7 +198,9 @@ class DSparkOnlineScriptTests(unittest.TestCase):
         for name in COMMON_FILES:
             shutil.copyfile(TRAIN_EXAMPLES / "common" / name, common / name)
         working = fixture / "unrelated working directory"
-        working.mkdir()
+        helper = working / "examples/train/common/vllm_server.sh"
+        helper.parent.mkdir(parents=True)
+        shutil.copyfile(TRAIN_EXAMPLES / "common/vllm_server.sh", helper)
         captures = fixture / "captures"
         captures.mkdir()
         return recipes, working, captures
@@ -295,6 +297,8 @@ class DSparkOnlineScriptTests(unittest.TestCase):
             [
                 "scripts/launch_vllm.py",
                 values["MODEL"],
+                "--provenance-dir",
+                f"{values['OUTPUT_DIR']}/checkpoints",
                 "--target-layer-ids",
                 *values["TARGET_LAYER_IDS"].split(),
                 "--",

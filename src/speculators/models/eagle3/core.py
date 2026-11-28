@@ -6,7 +6,7 @@ from torch.nn.attention.flex_attention import create_block_mask, create_mask
 from torch.utils.checkpoint import checkpoint
 from transformers import AutoConfig, DynamicCache, PretrainedConfig
 
-from speculators.config import SpeculatorsConfig, VerifierConfig
+from speculators.config import SpeculatorsConfig
 from speculators.losses import LossConfig
 from speculators.model import DraftVocabMixin, SpeculatorModel
 from speculators.models.attention import create_float_mask
@@ -25,7 +25,6 @@ from speculators.models.utils import (
     flatten_rope_parameters,
     resolve_target_layer_ids,
 )
-from speculators.proposals.greedy import GreedyTokenProposalConfig
 
 
 @SpeculatorModel.register("eagle3")
@@ -281,9 +280,8 @@ class Eagle3DraftModel(DraftVocabMixin, SpeculatorModel):
 
         draft_tokens = []
         for ttt_step in range(ttt_steps):
-            with torch.no_grad():
-                input_embeds = self.embed_tokens(input_ids)
-                # shape: [1, total_seq_len, hidden_size]
+            input_embeds = self.embed_tokens(input_ids)
+            # shape: [1, total_seq_len, hidden_size]
             cache_position = torch.arange(
                 ttt_step * total_seq_len,
                 (ttt_step + 1) * total_seq_len,
@@ -358,6 +356,7 @@ class Eagle3DraftModel(DraftVocabMixin, SpeculatorModel):
                     ttt_step,
                     ttt_step_loss_decay,
                     loss_config=loss_config,
+                    document_ids=document_ids,
                 )
                 loss += s_loss
 
@@ -447,17 +446,10 @@ class Eagle3DraftModel(DraftVocabMixin, SpeculatorModel):
             norm_output=kwargs.get("norm_output", False),
             embed_requires_grad=kwargs.get("embed_requires_grad", False),
             eagle_aux_hidden_state_layer_ids=target_layer_ids,
-            speculators_config=SpeculatorsConfig(
+            speculators_config=SpeculatorsConfig.greedy_for_verifier(
                 algorithm="eagle3",
-                proposal_methods=[
-                    GreedyTokenProposalConfig(
-                        speculative_tokens=kwargs["ttt_steps"],
-                    )
-                ],
-                default_proposal_method="greedy",
-                verifier=VerifierConfig.from_pretrained(
-                    kwargs["verifier_name_or_path"]
-                ),
+                speculative_tokens=kwargs["ttt_steps"],
+                verifier_name_or_path=kwargs["verifier_name_or_path"],
             ),
         )
         model = cls(config=config)

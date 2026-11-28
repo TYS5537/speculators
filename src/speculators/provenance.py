@@ -27,7 +27,9 @@ def atomic_write(path: Path, content: str) -> None:
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}_", suffix=".tmp")
     tmp_path = Path(tmp)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
+        with os.fdopen(
+            fd, "w", encoding="utf-8", errors="surrogateescape", newline=""
+        ) as f:
             f.write(content)
         tmp_path.replace(path)
     finally:
@@ -95,16 +97,23 @@ def git_diff(repo_root: Path | None, *, timeout: int = 30) -> str:
         return ""
     try:
         result = subprocess.run(
-            ["git", "diff", "HEAD"],  # noqa: S607
+            [  # noqa: S607
+                "git",
+                "diff",
+                "--binary",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "HEAD",
+            ],
             capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             cwd=repo_root,
             timeout=timeout,
             check=False,
         )
-        return result.stdout.strip() if result.returncode == 0 else ""
+        if result.returncode:
+            return ""
+        return result.stdout.decode("utf-8", errors="surrogateescape")
     except (OSError, subprocess.TimeoutExpired):
         return ""
 

@@ -1,10 +1,23 @@
 # DSV4-Flash Target / BF16 Hidden States Integration (Experimental)
 
-This integration connects a DSV4 target to the current dense DSpark drafter's
+This integration connects a DSV4 target to the dense DSpark/MMuse drafter's
 training pipeline. **It does not switch to the official MoE/mHC drafter or change
 Qwen's default computation path.** It provides training/hidden-state (HS)
 interfaces and an experimental offline acceptance-length backend for A3 hardware
 testing, not validated end-to-end support.
+
+The current `dspark_dsv4_flash_bf16_trainer.sh` recipe selects `mmuse`, including
+its optional convolution, Selector, and Correction modules. Its historical script
+name is retained for compatibility; new checkpoints identify `mmuse` and
+`MMuseDraftModel`. The HS/data manifest filenames (`dspark_dsv4_hs.json` and
+`dspark_dsv4_data.json`) are protocol compatibility names, not model identities.
+
+New runs default to `output/mmuse_dsv4_flash_bestArch_lr4.5e-5`. The offline eval
+script defaults to that run's `checkpoints/9/` (the tenth epoch); set `DRAFT_MODEL`
+for a different epoch or `checkpoint_best`. Existing directories are not renamed:
+set `OUTPUT_DIR` to the old run directory when resuming, and `DRAFT_MODEL` to the
+old checkpoint directory when evaluating. Evaluation output defaults to
+`dsv4_offline_eval` or `dsv4_single_eval` for the single-request script.
 
 ## Implemented Features and Limitations
 
@@ -92,9 +105,11 @@ legacy `HS_PATH=/mnt/nfs/dataset/tmp_hs` for file mode, but HTTP uses a separate
 Both default directories must actually be local filesystems to remove shared HS IO.
 Model and Arrow paths, external Arrow opt-in, recomputation, LR `4.5e-5`, and
 the remaining experiment flags are retained. The output directory is
-`./output/dspark_dsv4_flash_bestArch_lr4.5e-5`.
+`./output/mmuse_dsv4_flash_bestArch_lr4.5e-5`.
 
-Once the current checkout is installed on both hosts, the preserved defaults allow:
+Install the checkout on both hosts and set `DSV4_HS_HTTP_TOKEN` on the HTTP
+sidecar and trainer hosts to the same deployment secret (at least 32 random
+characters). Start the target server first, followed by the sidecar and trainer.
 
 ```bash
 # Target .187, terminal 1; wait for readiness.
@@ -105,8 +120,6 @@ bash examples/train/dspark_dsv4_hs_http_server.sh
 bash examples/train/dspark_dsv4_flash_bf16_trainer.sh
 ```
 
-The sidecar and trainer share the supplied token default through the common
-helper. Set `DSV4_HS_HTTP_TOKEN` on both to override it; it never appears in argv.
 Set `HS_HTTP_TRAINING=0` explicitly when running an evaluation sidecar.
 
 Use local SSD directories on both machines. Serving files that remain on NFS
@@ -827,7 +840,7 @@ Restrict its port to a trusted
 network and keep shared paths consistent.
 
 If `OUTPUT_DIR` is unset, the default is
-`./output/dspark_dsv4_flash_bestArch_lr4.5e-5`.
+`./output/mmuse_dsv4_flash_bestArch_lr4.5e-5`.
 Use a separate output directory when changing checkpoints or quantization
 schemes; do not resume an experiment from another version directly.
 
@@ -1624,9 +1637,9 @@ bash examples/evaluate/dspark_dsv4_offline_eval.sh
 In HTTP mode, `HS_PATH` may be omitted; it defaults beneath `OUTPUT_DIR`.
 The offline script defaults `HS_HTTP_ENDPOINT` to `http://80.48.17.187:8002`;
 set it explicitly to an empty string to select shared-file transport.
-The Python equivalent is `--hs-http-endpoint URL`. Both example scripts contain
-the same deployment-specific default token; override `DSV4_HS_HTTP_TOKEN` on both
-hosts to rotate it, especially before reusing these scripts in another deployment.
+The Python equivalent is `--hs-http-endpoint URL`. Set `DSV4_HS_HTTP_TOKEN` to the same
+secret on the sidecar and evaluator hosts. To rotate the secret, update both
+environments and restart the processes.
 The token is exported to workers, never passed in CLI arguments or runtime metadata.
 `OPENAI_API_KEY`, if needed by vLLM, remains a separate credential.
 

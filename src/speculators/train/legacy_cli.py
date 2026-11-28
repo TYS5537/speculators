@@ -19,6 +19,8 @@ from speculators.train.draft_config import DRAFT_ARCH_CONFIGS
 from speculators.train.leagle_optimizations import (
     GROUP_DEFAULTS,
     resolve_optimization_groups,
+    validate_cache_dependencies,
+    validate_optimization_options,
 )
 from speculators.train.mmuse_args import (
     add_mmuse_backbone_args,
@@ -29,6 +31,7 @@ from speculators.train.model_config import (
     MMUSE_MODEL_CONFIG_FIELDS,
     PRETRAINED_MODEL_CONFIG_FLAGS,
     validate_draft_init_args,
+    validate_leagle_training_options,
 )
 from speculators.utils.argparse_utils import explicitly_provided_dests
 
@@ -251,52 +254,19 @@ def _apply_leagle_defaults(args: argparse.Namespace, provided: set[str]) -> None
         args.ttt_steps = 7
 
 
-def _validate_leagle_loop_args(parser, args) -> None:
-    if args.loop_mode != "full" and args.speculator_type != "leagle":
-        parser.error("--loop-mode is only supported by --speculator-type leagle")
-    if (
-        not math.isfinite(args.leagle_loop_hs_loss_weight)
-        or args.leagle_loop_hs_loss_weight < 0
-    ):
-        parser.error("--leagle-loop-hs-loss-weight must be finite and nonnegative")
-    if args.leagle_loop_hs_loss and (
-        args.speculator_type != "leagle" or args.candidate_head_only
-    ):
-        parser.error(
-            "Loop HS alignment requires --speculator-type leagle and backbone "
-            "training; --candidate-head-only is unsupported"
-        )
-
-
 def _validate_leagle_args(parser, args) -> None:
     _validate_leagle_optimizations(parser, args)
-    _validate_leagle_loop_args(parser, args)
-    if (
-        args.candidate_head
-        or args.candidate_head_only
-        or not args.candidate_rerank
-        or args.candidate_head_train_stride > 1
-    ) and args.speculator_type != "leagle":
-        parser.error("--candidate-head is only supported by --speculator-type leagle")
-    if args.candidate_head_only and (
-        not args.from_pretrained or not args.candidate_rerank
-    ):
-        parser.error(
-            "--candidate-head-only requires --from-pretrained and candidate reranking"
+    try:
+        validate_leagle_training_options(
+            args.speculator_type,
+            draft=args,
+            loss=args,
+            candidate_type_error=(
+                "--candidate-head is only supported by --speculator-type leagle"
+            ),
         )
-    if args.candidate_head_only and any(
-        value is not None
-        for value in (
-            args.draft_vocab_size,
-            args.d2t_path,
-            args.t2d_path,
-            args.token_freq_path,
-        )
-    ):
-        parser.error(
-            "Candidate-only training inherits vocabulary mappings; "
-            "omit vocabulary overrides"
-        )
+    except ValueError as exc:
+        parser.error(str(exc))
     if (
         min(
             args.candidate_head_rank,
@@ -331,58 +301,10 @@ def _validate_leagle_optimizations(parser, args):
     try:
         vars(args).update(resolve_optimization_groups(vars(args)))
         validate_ddp_options(args)
+        validate_optimization_options(args, args.speculator_type, args.draft_attn_impl)
+        validate_cache_dependencies(args)
     except ValueError as exc:
         parser.error(str(exc))
-    enabled = (
-        args.leagle_reuse_training_kv
-        or args.leagle_chunked_loss
-        or args.leagle_sparse_attention
-        or args.leagle_candidate_grad_addmm
-        or args.leagle_candidate_backward_recompute
-        or args.leagle_teacher_cache
-        or args.leagle_cache_frozen_head_weights
-        or args.leagle_cache_teacher_indices
-        or args.leagle_masked_head
-        or args.leagle_teacher_cache_supervised
-        or args.leagle_shared_loss_normalization
-        or args.leagle_stream_main_loss
-        or args.leagle_align_candidate_chunks
-        or args.leagle_selective_checkpoint
-        or args.leagle_cache_attention_masks
-        or args.leagle_fsdp_keep_forward_params
-        or args.leagle_share_output_head
-        or args.leagle_ddp_gradient_as_bucket_view
-        or args.leagle_ddp_batched_grad_copy
-        or args.leagle_ddp_bucket_cap_mb is not None
-    )
-    if enabled and args.speculator_type != "leagle":
-        parser.error("LEAGLE training optimizations require --speculator-type leagle")
-    if (
-        min(
-            args.leagle_loss_chunk_size,
-            args.leagle_attn_chunk_size,
-            args.leagle_teacher_cache_mb,
-            args.leagle_attention_mask_cache_mb,
-        )
-        < 1
-    ):
-        parser.error(
-            "LEAGLE optimization chunk sizes and cache budget must be positive"
-        )
-    if args.leagle_sparse_attention and args.draft_attn_impl != "sdpa":
-        parser.error("LEAGLE sparse attention requires --draft-attn-impl sdpa")
-    if args.leagle_teacher_cache_supervised and not args.leagle_teacher_cache:
-        parser.error("Supervised teacher cache requires --leagle-teacher-cache")
-    if args.leagle_fsdp_keep_forward_params and not args.fsdp_shard:
-        parser.error("LEAGLE parameter retention requires --fsdp-shard")
-    if args.leagle_cache_teacher_indices and not args.leagle_teacher_cache:
-        parser.error("Teacher index plans require --leagle-teacher-cache")
-    if (
-        args.leagle_selective_checkpoint or args.leagle_cache_attention_masks
-    ) and not args.leagle_sparse_attention:
-        parser.error("Selective checkpoint and mask cache require sparse attention")
-    if args.leagle_selective_checkpoint and not args.activation_checkpointing:
-        parser.error("Selective checkpoint requires activation checkpointing")
 
 
 def _validate_dflash2_args(

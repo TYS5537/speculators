@@ -126,7 +126,7 @@ class CausalCorrectionHead(nn.Module):
     added to the DFlash hidden state before the model's full LM-head projection.
     No-grad rollout can equivalently cache ``LMHead @ correction_up`` and add a
     low-rank vocabulary residual to one parallel base projection.
-    ``output_mode="logits"`` additionally encodes the previous position's
+    ``output_mode="logits"`` optionally encodes the previous position's
     target or rollout logits and returns a low-rank vocabulary bias that is added
     to ordinary DFlash base logits, analogous to the Markov head. Optional
     auxiliary hidden output and corrected-hidden feedback let logit mode retain
@@ -150,6 +150,7 @@ class CausalCorrectionHead(nn.Module):
         draft_vocab_size: int | None = None,
         enable_hidden_auxiliary: bool = False,
         enable_hidden_feedback: bool = False,
+        enable_logit_feedback: bool = True,
     ) -> None:
         super().__init__()
         if correction_hidden_size <= 0:
@@ -170,6 +171,7 @@ class CausalCorrectionHead(nn.Module):
         self.output_mode = output_mode
         self.draft_vocab_size = draft_vocab_size
         self.enable_hidden_feedback = enable_hidden_feedback
+        self.enable_logit_feedback = output_mode == "logits" and enable_logit_feedback
         self.hidden_proj = nn.Linear(
             input_hidden_size, correction_hidden_size, bias=False
         )
@@ -204,6 +206,7 @@ class CausalCorrectionHead(nn.Module):
         )
         self.residual_gate = nn.Linear(correction_hidden_size, 1)
         self._initialize_residual_parameters(gate_bias)
+        self.freeze_disabled_logit_feedback()
 
         # Inference-only products of LM-head and Correction hidden up-projection
         # weights. They are deliberately ordinary attributes: checkpoints keep
@@ -257,6 +260,16 @@ class CausalCorrectionHead(nn.Module):
                 correction_rank, input_hidden_size, bias=False
             )
             self.auxiliary_hidden_gate = nn.Linear(correction_hidden_size, 1)
+
+    def freeze_disabled_logit_feedback(self) -> None:
+        """Keep legacy tensor keys while excluding inactive weights from training.
+
+        Also called after HF loading, which can reset parameter requires_grad.
+        """
+        if not self.enable_logit_feedback:
+            for projection in (self.previous_logits_down, self.previous_logits_proj):
+                if projection is not None:
+                    projection.requires_grad_(False)
 
     def _initialize_residual_parameters(self, gate_bias: float) -> None:
         """Set residual/gate initial values after all modules are constructed."""
@@ -451,8 +464,9 @@ class CausalCorrectionHead(nn.Module):
             previous_rank_features,
             output_mode=self.output_mode,
             prefix_shape=prefix_shape,
+            enabled=self.enable_logit_feedback,
         )
-        if self.output_mode != "logits":
+        if not self.enable_logit_feedback:
             return previous_rank_features
 
         assert previous_logits_mask is not None  # noqa: S101
@@ -510,7 +524,7 @@ class CausalCorrectionHead(nn.Module):
                 block_positions.to(device=dflash_hidden.device, dtype=torch.long)
             ).to(dtype)
         )
-        if self.output_mode == "logits":
+        if self.enable_logit_feedback:
             assert self.previous_logits_proj is not None  # noqa: S101
             assert previous_rank_features is not None  # noqa: S101
             hidden_states = hidden_states + self.previous_logits_proj(
@@ -544,8 +558,8 @@ class CausalCorrectionHead(nn.Module):
         """Return ``(delta, causal_states, next_cache)``.
 
         ``delta`` is hidden-sized in hidden mode and draft-vocabulary-sized in
-        logits mode. The latter requires previous logits plus a validity mask so
-        block position zero can use an explicit no-history feature.
+        logits mode. With logit feedback enabled, the latter requires previous
+        logits plus a validity mask for an explicit no-history feature at slot 0.
         """
         validate_correction_embeddings(
             previous_token_embeddings,

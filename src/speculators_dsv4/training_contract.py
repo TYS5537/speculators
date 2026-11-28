@@ -170,5 +170,5 @@ def distributed_validation(check, distributed=None):
     distributed.all_gather_object(errors, error)
     failures = [f"rank {rank}: {item}" for rank, item in enumerate(errors) if item]
     if failures:
-        raise ValueError("DSV4 training preflight failed: " + "; ".join(failures))
+        raise ValueError("Training preflight failed: " + "; ".join(failures))
     return result

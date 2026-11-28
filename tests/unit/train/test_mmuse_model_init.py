@@ -56,13 +56,18 @@ def test_legacy_wrappers_forward_all_arguments_and_dynamic_logger(
     implementation = Mock(return_value=object())
     monkeypatch.setattr(model_init, module_name, implementation)
 
-    for caller_logger in (Mock(), Mock()):
+    config_keyword = (
+        "config" if module_name == "build_from_config_only" else "pretrained_config"
+    )
+    for caller_logger, keywords in ((Mock(), {}), (Mock(), {config_keyword: object()})):
         monkeypatch.setattr(train, "logger", caller_logger)
-        assert wrapper(*arguments) is implementation.return_value
+        assert wrapper(*arguments, **keywords) is implementation.return_value
         bound = implementation_signature.bind(
             *implementation.call_args.args, **implementation.call_args.kwargs
         )
-        expected = wrapper_signature.bind(*arguments)
+        expected = wrapper_signature.bind(*arguments, **keywords)
+        bound.apply_defaults()
+        expected.apply_defaults()
         assert bound.arguments == {**expected.arguments, "logger": caller_logger}
     assert implementation.call_count == 2
 

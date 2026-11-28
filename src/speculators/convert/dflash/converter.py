@@ -127,14 +127,9 @@ class DFlashConverter:
                 i + 1 for i in target_layer_ids if i + 1 != num_verifier_layers
             ]
 
-        speculators_config = SpeculatorsConfig(
+        speculators_config = SpeculatorsConfig.with_proposal(
             algorithm="dflash",
-            proposal_methods=[
-                GreedyTokenProposalConfig(
-                    speculative_tokens=block_size - 1,
-                )
-            ],
-            default_proposal_method="greedy",
+            proposal=GreedyTokenProposalConfig(speculative_tokens=block_size - 1),
             verifier=VerifierConfig(
                 name_or_path=base_model,
                 architectures=verifier_config_dict.get("architectures", []),

@@ -248,12 +248,11 @@ class MTPConverter:
                 f"has hidden_size={target_hidden}. Dimensions must match."
             )
 
-        speculators_config = SpeculatorsConfig(
+        speculators_config = SpeculatorsConfig.with_proposal(
             algorithm="mtp",
-            proposal_methods=[
-                GreedyTokenProposalConfig(speculative_tokens=num_speculative_steps)
-            ],
-            default_proposal_method="greedy",
+            proposal=GreedyTokenProposalConfig(
+                speculative_tokens=num_speculative_steps,
+            ),
             verifier=VerifierConfig(
                 name_or_path=base_model,
                 architectures=verifier_config_dict.get("architectures", []),

@@ -71,6 +71,7 @@ def validate_previous_logit_inputs(
     *,
     output_mode: str,
     prefix_shape: tuple[int, ...],
+    enabled: bool = True,
 ) -> None:
     """Check mode, mask presence, representation exclusivity, then mask shape."""
     has_dense_logits = previous_logits is not None
@@ -78,6 +79,9 @@ def validate_previous_logit_inputs(
     if output_mode != "logits":
         if has_dense_logits or has_compact_features or previous_logits_mask is not None:
             raise ValueError("previous logits require logit-residual Correction mode")
+    elif not enabled:
+        if has_dense_logits or has_compact_features or previous_logits_mask is not None:
+            raise ValueError("previous logits require enabled logit feedback")
     else:
         if previous_logits_mask is None:
             raise ValueError(

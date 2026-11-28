@@ -1,6 +1,4 @@
-"""
-Unit tests for the preprocessing module in the Speculators data generation.
-"""
+"""Shared preprocessing contracts for the render and legacy entrypoints."""
 
 import json
 from typing import Any
@@ -10,34 +8,27 @@ import pytest
 from datasets import Dataset as HFDataset
 from PIL import Image
 
+from speculators.data_generation import legacy_preprocessing, preprocessing
 from speculators.data_generation.configs import (
     DATASET_CONFIGS,
     _normalize_nemotron,
 )
-from speculators.data_generation.preprocessing import (
-    _adapt_conv_for_vllm,
-    _load_hf_dataset,
-    _normalize_conversation,
-    load_raw_dataset,
-)
 
-# Test model from HuggingFace with chat template
-# Using Qwen2-0.5B-Instruct: small (0.5B params), fast model with proper
-# chat template support
-TEXT_MODEL_REPO = "Qwen/Qwen2-0.5B-Instruct"
-# For testing multi-modal support
-MM_MODEL_REPO = "Qwen/Qwen3.5-0.8B"
+
+@pytest.fixture(params=[preprocessing, legacy_preprocessing], ids=["render", "legacy"])
+def pipeline(request):
+    return request.param
 
 
 # Tests for _normalize_conversation
 @pytest.mark.sanity
-def test_normalize_conversation_sharegpt_format():
+def test_normalize_conversation_sharegpt_format(pipeline):
     """Test normalizing conversation from ShareGPT format (from/value keys)."""
     conv = [
         {"from": "human", "value": "What is the capital of France?"},
         {"from": "gpt", "value": "Paris is the capital of France."},
     ]
-    result = _normalize_conversation(conv)
+    result = pipeline._normalize_conversation(conv)
 
     assert len(result) == 2
     assert result[0] == {
@@ -51,14 +42,14 @@ def test_normalize_conversation_sharegpt_format():
 
 
 @pytest.mark.sanity
-def test_normalize_conversation_with_system():
+def test_normalize_conversation_with_system(pipeline):
     """Test normalizing conversation with system messages."""
     conv = [
         {"role": "system", "content": "You are a helpful assistant."},
         {"role": "user", "content": "Hello"},
         {"role": "assistant", "content": "Hi!"},
     ]
-    result = _normalize_conversation(conv)
+    result = pipeline._normalize_conversation(conv)
 
     assert len(result) == 3
     assert result[0]["role"] == "system"
@@ -74,7 +65,7 @@ def test_normalize_conversation_unknown_role():
         {"role": "laguna_s", "content": "On-policy response"},
         {"role": "assistant", "content": "Hi!"},
     ]
-    result = _normalize_conversation(conv)
+    result = preprocessing._normalize_conversation(conv)
 
     assert len(result) == 3
     assert result[0]["role"] == "user"
@@ -84,7 +75,7 @@ def test_normalize_conversation_unknown_role():
 
 
 @pytest.mark.sanity
-def test_normalize_conversation_tool_calls():
+def test_normalize_conversation_tool_calls(pipeline):
     """Test that assistant tool_calls are preserved through normalization."""
     tool_calls: list[dict] = [
         {
@@ -98,9 +89,9 @@ def test_normalize_conversation_tool_calls():
         {"role": "user", "content": "What is the weather in Paris?"},
         {"role": "assistant", "content": None, "tool_calls": tool_calls},
         {"role": "tool", "content": '{"temperature": 20}', "tool_call_id": "call_123"},
-        {"role": "assistant", "content": "The weather in Paris is 20°C."},
+        {"role": "assistant", "content": "The weather in Paris is 20Â°C."},
     ]
-    result = _normalize_conversation(conv)
+    result = pipeline._normalize_conversation(conv)
 
     assert len(result) == 5
     assert result[0]["role"] == "system"
@@ -112,20 +103,20 @@ def test_normalize_conversation_tool_calls():
     assert result[3]["tool_call_id"] == "call_123"
     assert result[3]["content"] == '{"temperature": 20}'
     assert result[4]["role"] == "assistant"
-    assert result[4]["content"] == "The weather in Paris is 20°C."
+    assert result[4]["content"] == "The weather in Paris is 20Â°C."
     assert "tool_calls" not in result[4]
     assert "tool_call_id" not in result[4]
 
 
 @pytest.mark.sanity
-def test_normalize_conversation_tool_role_preserved():
+def test_normalize_conversation_tool_role_preserved(pipeline):
     """Test that tool role messages are preserved and not skipped."""
     conv = [
         {"role": "user", "content": "Run a search"},
         {"role": "tool", "content": "search results", "tool_call_id": "call_456"},
         {"role": "assistant", "content": "Here are the results."},
     ]
-    result = _normalize_conversation(conv)
+    result = pipeline._normalize_conversation(conv)
 
     assert len(result) == 3
     assert result[1]["role"] == "tool"
@@ -133,13 +124,13 @@ def test_normalize_conversation_tool_role_preserved():
 
 
 @pytest.mark.sanity
-def test_normalize_conversation_tool_calls_not_leaked():
+def test_normalize_conversation_tool_calls_not_leaked(pipeline):
     """Test that tool_calls/tool_call_id are not added to turns that don't have them."""
     conv = [
         {"role": "user", "content": "Hello"},
         {"role": "assistant", "content": "Hi!"},
     ]
-    result = _normalize_conversation(conv)
+    result = pipeline._normalize_conversation(conv)
 
     assert len(result) == 2
     assert "tool_calls" not in result[0]
@@ -150,7 +141,7 @@ def test_normalize_conversation_tool_calls_not_leaked():
 
 # Tests for _adapt_conv_for_vllm
 @pytest.mark.sanity
-def test_adapt_conv_for_vllm_all_content_formats(tmp_path):
+def test_adapt_conv_for_vllm_all_content_formats(pipeline, tmp_path):
     """
     Test converting from normalized conversation to vLLM format
     with each supported content format.
@@ -170,7 +161,7 @@ def test_adapt_conv_for_vllm_all_content_formats(tmp_path):
             ],
         },
     ]
-    result = _adapt_conv_for_vllm(conv)
+    result = pipeline._adapt_conv_for_vllm(conv)
 
     assert len(result) == 2
 
@@ -193,13 +184,13 @@ def test_adapt_conv_for_vllm_all_content_formats(tmp_path):
 
 
 @pytest.mark.sanity
-def test_adapt_conv_for_vllm_invalid_content_formats():
+def test_adapt_conv_for_vllm_invalid_content_formats(pipeline):
     """
     Test converting from normalized conversation to vLLM format
     with unsupported content formats.
     """
     with pytest.raises(ValueError, match=r"'image':.* is not supported"):
-        _adapt_conv_for_vllm(
+        pipeline._adapt_conv_for_vllm(
             [
                 {
                     "role": "assistant",
@@ -211,7 +202,7 @@ def test_adapt_conv_for_vllm_invalid_content_formats():
         )
 
     with pytest.raises(ValueError, match=r"'base64':.* is not supported"):
-        _adapt_conv_for_vllm(
+        pipeline._adapt_conv_for_vllm(
             [
                 {
                     "role": "assistant",
@@ -227,7 +218,7 @@ def test_adapt_conv_for_vllm_invalid_content_formats():
 
 
 @pytest.mark.sanity
-def test_normalize_conversation_with_tool_role():
+def test_normalize_conversation_with_tool_role(pipeline):
     """Test that 'tool' role is normalized correctly and not skipped."""
     conv: list[dict[str, Any]] = [
         {"role": "user", "content": "Call the weather API"},
@@ -235,7 +226,7 @@ def test_normalize_conversation_with_tool_role():
         {"role": "tool", "content": '{"temperature": 20}'},
         {"role": "assistant", "content": "It is 20 degrees."},
     ]
-    result = _normalize_conversation(conv)
+    result = pipeline._normalize_conversation(conv)
 
     roles = [t["role"] for t in result]
     assert "tool" in roles, "tool role should be preserved"
@@ -244,7 +235,7 @@ def test_normalize_conversation_with_tool_role():
 
 
 @pytest.mark.sanity
-def test_normalize_conversation_preserves_tool_calls_field():
+def test_normalize_conversation_preserves_tool_calls_field(pipeline):
     """Test that 'tool_calls' field is preserved when present."""
     tool_calls = [
         {"id": "call_1", "type": "function", "function": {"name": "get_weather"}}
@@ -253,7 +244,7 @@ def test_normalize_conversation_preserves_tool_calls_field():
         {"role": "user", "content": "What's the weather?"},
         {"role": "assistant", "content": "", "tool_calls": tool_calls},
     ]
-    result = _normalize_conversation(conv)
+    result = pipeline._normalize_conversation(conv)
 
     assert len(result) == 2
     assistant_turn = result[1]
@@ -262,7 +253,7 @@ def test_normalize_conversation_preserves_tool_calls_field():
 
 
 @pytest.mark.sanity
-def test_normalize_conversation_tool_calls_with_empty_content():
+def test_normalize_conversation_tool_calls_with_empty_content(pipeline):
     """Test that an assistant turn with tool_calls and no text content is normalized."""
     tool_calls = [
         {"id": "call_1", "type": "function", "function": {"name": "get_weather"}}
@@ -273,7 +264,7 @@ def test_normalize_conversation_tool_calls_with_empty_content():
         {"role": "tool", "content": '{"temperature": 22}'},
         {"role": "assistant", "content": "It is 22 degrees outside."},
     ]
-    result = _normalize_conversation(conv)
+    result = pipeline._normalize_conversation(conv)
 
     assert len(result) == 4
     assistant_tool_call_turn = result[1]
@@ -284,7 +275,7 @@ def test_normalize_conversation_tool_calls_with_empty_content():
 
 # Tests for load_raw_dataset resolution chain (issue #661)
 
-PREFIX = "speculators.data_generation.preprocessing"
+PREFIX = "speculators.data_generation.dataset_sources"
 
 
 def _write_jsonl(path, rows):
@@ -303,19 +294,19 @@ def _conv_row(prompt: str) -> dict:
 
 
 @pytest.mark.sanity
-def test_load_raw_dataset_local_file(tmp_path):
+def test_load_raw_dataset_local_file(pipeline, tmp_path):
     """A local .jsonl file loads with no normalize_fn."""
     data_file = tmp_path / "data.jsonl"
     _write_jsonl(data_file, [_conv_row("a"), _conv_row("b")])
 
-    dataset, normalize_fn = load_raw_dataset(str(data_file))
+    dataset, normalize_fn = pipeline.load_raw_dataset(str(data_file))
 
     assert len(dataset) == 2
     assert normalize_fn is None
 
 
 @pytest.mark.sanity
-def test_load_raw_dataset_local_directory(tmp_path):
+def test_load_raw_dataset_local_directory(pipeline, tmp_path):
     """A directory of .json/.jsonl shards loads as one combined dataset."""
     _write_jsonl(tmp_path / "shard1.jsonl", [_conv_row("a"), _conv_row("b")])
     _write_jsonl(tmp_path / "shard2.jsonl", [_conv_row("c")])
@@ -324,28 +315,28 @@ def test_load_raw_dataset_local_directory(tmp_path):
     nested.mkdir()
     _write_jsonl(nested / "shard3.json", [_conv_row("d")])
 
-    dataset, normalize_fn = load_raw_dataset(str(tmp_path))
+    dataset, normalize_fn = pipeline.load_raw_dataset(str(tmp_path))
 
     assert len(dataset) == 4
     assert normalize_fn is None
 
 
 @pytest.mark.sanity
-def test_load_raw_dataset_empty_directory_raises(tmp_path):
+def test_load_raw_dataset_empty_directory_raises(pipeline, tmp_path):
     """A directory with no .json/.jsonl files raises an actionable error."""
     empty_dir = tmp_path / "empty"
     empty_dir.mkdir()
 
     with pytest.raises(ValueError, match="No .json/.jsonl files found"):
-        load_raw_dataset(str(empty_dir))
+        pipeline.load_raw_dataset(str(empty_dir))
 
 
 @pytest.mark.sanity
-def test_load_raw_dataset_named_preset():
+def test_load_raw_dataset_named_preset(pipeline):
     """A named preset resolves through DATASET_CONFIGS to load_dataset."""
     sentinel = HFDataset.from_list([_conv_row("x")])
     with patch(f"{PREFIX}.load_dataset", return_value=sentinel) as mock_load:
-        dataset, normalize_fn = load_raw_dataset("sharegpt")
+        dataset, normalize_fn = pipeline.load_raw_dataset("sharegpt")
 
     config = DATASET_CONFIGS["sharegpt"]
     mock_load.assert_called_once_with(
@@ -356,10 +347,10 @@ def test_load_raw_dataset_named_preset():
 
 
 @pytest.mark.sanity
-def test_load_raw_dataset_unsupported_source_raises():
+def test_load_raw_dataset_unsupported_source_raises(pipeline):
     """An unknown source that is not a file/dir/preset/hf: spec raises."""
     with pytest.raises(ValueError, match="Unsupported dataset"):
-        load_raw_dataset("not_a_real_preset")
+        pipeline.load_raw_dataset("not_a_real_preset")
 
 
 @pytest.mark.sanity
@@ -371,11 +362,13 @@ def test_load_raw_dataset_unsupported_source_raises():
         ("hf:org/name:subset:custom_split", "org/name", "subset", "custom_split"),
     ],
 )
-def test_load_hf_dataset_spec_parsing(spec, expected_id, expected_name, expected_split):
+def test_load_hf_dataset_spec_parsing(
+    pipeline, spec, expected_id, expected_name, expected_split
+):
     """hf: specs parse into (id, subset, split) and call load_dataset."""
     sentinel = HFDataset.from_list([_conv_row("x")])
     with patch(f"{PREFIX}.load_dataset", return_value=sentinel) as mock_load:
-        dataset, normalize_fn = load_raw_dataset(spec)
+        dataset, normalize_fn = pipeline.load_raw_dataset(spec)
 
     mock_load.assert_called_once_with(
         expected_id, name=expected_name, split=expected_split
@@ -390,7 +383,7 @@ HF_CONV_DATASET = "philschmid/guanaco-sharegpt-style"
 
 
 @pytest.mark.sanity
-def test_load_raw_dataset_hf_real_download():
+def test_load_raw_dataset_hf_real_download(pipeline):
     """End-to-end hf: load of a small public conversations dataset.
 
     Skipped when the dataset cannot be fetched, e.g. network-restricted CI
@@ -398,7 +391,7 @@ def test_load_raw_dataset_hf_real_download():
     conversations guard are covered deterministically by the mocked tests above.
     """
     try:
-        dataset, normalize_fn = load_raw_dataset(f"hf:{HF_CONV_DATASET}")
+        dataset, normalize_fn = pipeline.load_raw_dataset(f"hf:{HF_CONV_DATASET}")
     except Exception as exc:  # noqa: BLE001
         pytest.skip(f"Could not fetch {HF_CONV_DATASET}: {exc}")
 
@@ -408,14 +401,14 @@ def test_load_raw_dataset_hf_real_download():
 
 
 @pytest.mark.sanity
-def test_load_hf_dataset_non_conversations_raises():
+def test_load_hf_dataset_non_conversations_raises(pipeline):
     """An hf: dataset without a conversations column fails loudly."""
     non_conv = HFDataset.from_list([{"prompt": "hi", "response": "there"}])
     with (
         patch(f"{PREFIX}.load_dataset", return_value=non_conv),
         pytest.raises(ValueError, match="conversations format"),
     ):
-        _load_hf_dataset("hf:org/name")
+        pipeline._load_hf_dataset("hf:org/name")
 
 
 @pytest.mark.sanity
@@ -429,13 +422,13 @@ def test_load_hf_dataset_non_conversations_raises():
         "hf:org/name::split",  # empty subset
     ],
 )
-def test_load_hf_dataset_malformed_spec_raises(spec):
+def test_load_hf_dataset_malformed_spec_raises(pipeline, spec):
     """Malformed hf: specs raise locally without touching the network."""
     with (
         patch(f"{PREFIX}.load_dataset") as mock_load,
         pytest.raises(ValueError, match="Invalid hf: spec"),
     ):
-        _load_hf_dataset(spec)
+        pipeline._load_hf_dataset(spec)
     mock_load.assert_not_called()
 
 
@@ -461,6 +454,3 @@ def test_normalize_nemotron_builds_conversations():
         {"role": "user", "content": "hi"},
         {"role": "assistant", "content": "hello"},
     ]
-
-
-# Tests for load_and_preprocess_dataset

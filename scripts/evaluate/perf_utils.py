@@ -229,8 +229,8 @@ def pretty_subset(name: str) -> str:
 
 
 def _extract_subset(filepath: Path) -> str:
-    """Extract subset name from gen_len_*.json or sweep(s)_*.json filenames."""
-    match = re.search(r"(?:gen_len|sweeps?)_(.+)\.json$", filepath.name)
+    """Extract the subset from a benchmark output filename."""
+    match = re.match(r"(?:gen_len|run|sweeps?)_(.+)\.json$", filepath.name)
     return match.group(1) if match else filepath.stem
 
 
@@ -286,7 +286,7 @@ def parse_prometheus_metrics(raw_text: str) -> list[Metric]:
             continue
 
         groups = m.groups()
-        name = groups[0].replace("_total", "")
+        name = groups[0].removesuffix("_total")
         value = float(groups[-1])
 
         if "per_pos" not in name:
@@ -313,7 +313,10 @@ def _accumulate(metrics: list[Metric]) -> tuple[float, float, float, list[float]
     for m in metrics:
         if isinstance(m, Counter):
             sums[m.name] += m.value
-        elif isinstance(m, Vector) and "per_pos" in m.name:
+        elif (
+            isinstance(m, Vector)
+            and m.name == "vllm:spec_decode_num_accepted_tokens_per_pos"
+        ):
             counts = [a + b for a, b in zip_longest(counts, m.values, fillvalue=0.0)]
     return (
         sums.get("vllm:spec_decode_num_drafts", 0),

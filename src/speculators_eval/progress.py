@@ -15,7 +15,7 @@ try:
 except ImportError:  # pragma: no cover - optional display dependency
     tqdm = None
 
-logger = logging.getLogger("dspark_offline_eval")
+logger = logging.getLogger("speculators_eval")
 _LOG_INTERVAL = 10.0
 
 

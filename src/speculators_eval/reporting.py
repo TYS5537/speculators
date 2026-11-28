@@ -57,9 +57,7 @@ class EvalStats:
 
     @property
     def acceptance_length(self) -> float:
-        if self.num_proposals == 0:
-            return 1.0
-        return 1.0 + self.num_accepted_draft_tokens / self.num_proposals
+        return 1.0 + self.accepted_draft_length
 
     @property
     def draft_length(self) -> float:
@@ -73,16 +71,15 @@ class EvalStats:
             return 0.0
         return self.num_accepted_draft_tokens / self.num_proposals
 
+    def _means_per_position(self, totals: list[int] | list[float]) -> list[float]:
+        return [
+            total / count if count else 0.0
+            for total, count in zip(totals, self.position_proposed_counts, strict=True)
+        ]
+
     @property
     def position_accept_rates(self) -> list[float]:
-        return [
-            accepted / proposed if proposed else 0.0
-            for accepted, proposed in zip(
-                self.position_accepted_counts,
-                self.position_proposed_counts,
-                strict=True,
-            )
-        ]
+        return self._means_per_position(self.position_accepted_counts)
 
     @property
     def position_accept_rates_per_round(self) -> list[float]:
@@ -96,27 +93,13 @@ class EvalStats:
     def position_accept_prob_means(self) -> list[float]:
         if not self.probability_diagnostics_available:
             return []
-        return [
-            value / proposed if proposed else 0.0
-            for value, proposed in zip(
-                self.position_accept_prob_sums,
-                self.position_proposed_counts,
-                strict=True,
-            )
-        ]
+        return self._means_per_position(self.position_accept_prob_sums)
 
     @property
     def position_support_accept_rate_means(self) -> list[float]:
         if not self.probability_diagnostics_available:
             return []
-        return [
-            value / proposed if proposed else 0.0
-            for value, proposed in zip(
-                self.position_support_accept_rate_sums,
-                self.position_proposed_counts,
-                strict=True,
-            )
-        ]
+        return self._means_per_position(self.position_support_accept_rate_sums)
 
     def add_response(self, response: SimpleNamespace) -> None:
         self.total_output_tokens += int(response.num_output_tokens)
@@ -187,20 +170,11 @@ class EvalStats:
                 )
 
 
-def _parse_count_list(value: Any) -> list[int]:
-    if isinstance(value, str):
-        value = json.loads(value) if value else []
-    if not isinstance(value, list):
-        return []
-    return [int(item) for item in value]
-
-
-def _parse_float_list(value: Any) -> list[float]:
-    if isinstance(value, str):
-        value = json.loads(value) if value else []
-    if not isinstance(value, list):
-        return []
-    return [float(item) for item in value]
+def _position_values(row: dict[str, Any], key: str) -> list[Any]:
+    values = row.get(key)
+    if isinstance(values, str):
+        values = json.loads(values) if values else []
+    return values if isinstance(values, list) else []
 
 
 def dataset_output_path(directory: Path, dataset: str, suffix: str = "") -> Path:
@@ -215,40 +189,6 @@ def dataset_output_path(directory: Path, dataset: str, suffix: str = "") -> Path
 
 
 def aggregate_rows(dataset: str, rows: list[dict[str, Any]]) -> dict[str, Any]:
-    position_proposed_counts: list[int] = []
-    position_accepted_counts: list[int] = []
-    position_accept_prob_sums: list[float] = []
-    position_support_accept_rate_sums: list[float] = []
-    for row in rows:
-        proposed = _parse_count_list(row.get("position_proposed_counts", []))
-        accepted = _parse_count_list(row.get("position_accepted_counts", []))
-        accept_prob_sums = _parse_float_list(row.get("position_accept_prob_sums", []))
-        support_sums = _parse_float_list(
-            row.get("position_support_accept_rate_sums", [])
-        )
-        size = max(len(position_proposed_counts), len(proposed))
-        if len(position_proposed_counts) < size:
-            position_proposed_counts.extend(
-                [0] * (size - len(position_proposed_counts))
-            )
-            position_accepted_counts.extend(
-                [0] * (size - len(position_accepted_counts))
-            )
-            position_accept_prob_sums.extend(
-                [0.0] * (size - len(position_accept_prob_sums))
-            )
-            position_support_accept_rate_sums.extend(
-                [0.0] * (size - len(position_support_accept_rate_sums))
-            )
-        for idx, count in enumerate(proposed):
-            position_proposed_counts[idx] += count
-        for idx, count in enumerate(accepted):
-            position_accepted_counts[idx] += count
-        for idx, value in enumerate(accept_prob_sums):
-            position_accept_prob_sums[idx] += value
-        for idx, value in enumerate(support_sums):
-            position_support_accept_rate_sums[idx] += value
-
     stats = EvalStats(
         probability_diagnostics_available=all(
             row.get("probability_diagnostics_available", True) for row in rows
@@ -262,11 +202,32 @@ def aggregate_rows(dataset: str, rows: list[dict[str, Any]]) -> dict[str, Any]:
         num_accepted_draft_tokens=sum(
             int(row["num_accepted_draft_tokens"]) for row in rows
         ),
-        position_proposed_counts=position_proposed_counts,
-        position_accepted_counts=position_accepted_counts,
-        position_accept_prob_sums=position_accept_prob_sums,
-        position_support_accept_rate_sums=position_support_accept_rate_sums,
     )
+    for row in rows:
+        proposed = _position_values(row, "position_proposed_counts")
+        for totals, values, number in (
+            (stats.position_proposed_counts, proposed, int),
+            (
+                stats.position_accepted_counts,
+                _position_values(row, "position_accepted_counts"),
+                int,
+            ),
+            (
+                stats.position_accept_prob_sums,
+                _position_values(row, "position_accept_prob_sums"),
+                float,
+            ),
+            (
+                stats.position_support_accept_rate_sums,
+                _position_values(row, "position_support_accept_rate_sums"),
+                float,
+            ),
+        ):
+            # Keep all vectors as wide as the longest proposal, including when
+            # reading older workers without per-position probability diagnostics.
+            totals.extend([number(0)] * (len(proposed) - len(totals)))
+            for index, value in enumerate(values):
+                totals[index] += number(value)
     num_requests = sum(int(row["num_requests"]) for row in rows)
     summary = summary_row(dataset, num_requests, stats)
     base_elapsed_s = max(

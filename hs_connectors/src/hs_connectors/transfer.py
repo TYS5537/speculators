@@ -166,6 +166,12 @@ class FileTransfer(HiddenStatesTransfer):
         Path(handle).unlink()
 
 
+def _training_hidden_states_path(args: argparse.Namespace, data_path: str) -> Path:
+    if args.hidden_states_path:
+        return Path(args.hidden_states_path)
+    return Path(data_path) / "hidden_states"
+
+
 @HiddenStatesBackend.register("file")
 class FileBackend(HiddenStatesBackend):
     """Shared-filesystem backend using safetensors files."""
@@ -198,12 +204,7 @@ class FileBackend(HiddenStatesBackend):
         args: argparse.Namespace,
         data_path: str,
     ) -> FileTransfer:
-        hs_path = (
-            Path(args.hidden_states_path)
-            if args.hidden_states_path
-            else Path(data_path) / "hidden_states"
-        )
-        return FileTransfer(hs_path)
+        return FileTransfer(_training_hidden_states_path(args, data_path))
 
     @staticmethod
     def build_kv_transfer_config(args: argparse.Namespace) -> dict[str, Any]:
@@ -268,47 +269,15 @@ def _add_argument_if_absent(
 
 
 @HiddenStatesBackend.register("fp8")
-class FP8Backend(HiddenStatesBackend):
-    """Shared-filesystem backend that quantizes hidden states to FP8.
-
-    Reuses the same ``--hidden-states-path`` flag as ``FileBackend`` since
-    the semantics are identical (a directory for safetensors files).
-    """
-
-    @staticmethod
-    def add_train_args(parser: argparse.ArgumentParser) -> None:
-        _add_argument_if_absent(
-            parser,
-            "--hidden-states-path",
-            type=str,
-            default=None,
-            help=(
-                "The path where cached hidden states files are stored. (Default: "
-                "args.data_path / 'hidden_states')"
-            ),
-        )
-
-    @staticmethod
-    def add_launch_args(parser: argparse.ArgumentParser) -> None:
-        _add_argument_if_absent(
-            parser,
-            "--hidden-states-path",
-            type=str,
-            default="/tmp/hidden_states",  # noqa: S108
-            help="The directory to save hidden states to. Default '/tmp/hidden_states'",
-        )
+class FP8Backend(FileBackend):
+    """Shared-filesystem backend that quantizes hidden states to FP8."""
 
     @staticmethod
     def from_train_args(
         args: argparse.Namespace,
         data_path: str,
     ) -> FP8Transfer:
-        hs_path = (
-            Path(args.hidden_states_path)
-            if args.hidden_states_path
-            else Path(data_path) / "hidden_states"
-        )
-        return FP8Transfer(hs_path)
+        return FP8Transfer(_training_hidden_states_path(args, data_path))
 
     @staticmethod
     def build_kv_transfer_config(args: argparse.Namespace) -> dict[str, Any]:

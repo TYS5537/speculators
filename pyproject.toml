@@ -176,7 +176,7 @@ ignore_missing_imports=true
 required-version = "==0.15.20"
 line-length = 88
 indent-width = 4
-exclude = ["build", "dist", "env", ".venv", "output"]
+exclude = ["build", "dist", "env", ".venv", "output", "tmp/**"]
 
 [tool.ruff.format]
 quote-style = "double"

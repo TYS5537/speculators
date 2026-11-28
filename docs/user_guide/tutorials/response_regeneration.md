@@ -72,9 +72,9 @@ For tool-calling datasets (e.g. `hermes-fc`), pass the model's `--tool-call-pars
   --dataset hermes-fc
 ```
 
-This regenerates all assistant and tool-call tokens on-policy, but does not execute tools. The *i*-th cached tool result from the source data is treated as an environment observation and spliced positionally after the target's *i*-th regenerated call.
+The target generates all assistant and tool-call tokens on-policy. A single tool call can reuse the recorded result from the same position in the same user turn when its function name and JSON arguments match the source call.
 
-**Limitation:** parallel tool calls are under development; the turn is currently truncated to the first call.
+If the generated call has no matching result, or the target emits parallel calls, the script keeps the generated sample and ends the conversation there.
 
 ## Step 2: Verify the Output
 

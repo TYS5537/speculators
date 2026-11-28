@@ -10,23 +10,25 @@ from typing import cast
 
 import torch
 from datasets import Dataset as HFDataset
-from datasets import concatenate_datasets, load_dataset, load_from_disk
 from packaging.version import Version
 from transformers import (
-    AutoProcessor,
     BatchEncoding,
     BatchFeature,
-    PreTrainedTokenizerBase,
     ProcessorMixin,
 )
 from transformers import __version__ as TRANSFORMERS_VERSION  # noqa: N812
 
-from speculators.data_generation.configs import DATASET_CONFIGS
+from speculators.data_generation import dataset_sources
 from speculators.data_generation.logging_utils import PipelineLogger
 from speculators.data_generation.preprocessing_helpers import (  # noqa: F401
+    ProcessorLike,
     _adapt_conv_for_vllm,
     _adapt_part_for_vllm,
     _adapt_turn_for_vllm,
+    _resolve_pad_token,
+    get_tokenizer,
+    load_processor,
+    normalize_conversation,
 )
 from speculators.data_generation.preprocessing_helpers import (
     parse_conv_tools as _parse_tools,
@@ -46,59 +48,12 @@ __all__ = [
 log = PipelineLogger(__name__)
 
 
-ProcessorLike = PreTrainedTokenizerBase | ProcessorMixin
-
-
 def _visualize_sample(preprocessed: HFDataset, processor: ProcessorLike, idx: int = 0):
     _visualize(preprocessed, processor, log, idx)
 
 
-def _normalize_conversation(
-    conv: list[dict],
-) -> list[dict]:
-    """Normalize conversation to standard format with role/content keys.
-
-    Args:
-        conv: Raw conversation turns
-
-    Returns:
-        Normalized conversation
-    """
-    normalized = []
-    for turn in conv:
-        role = turn.get("from", turn.get("role", ""))
-        content = turn.get("value") or turn.get("content") or ""
-
-        # Map various role names to standard user/assistant
-        if role in ("human", "user"):
-            role = "user"
-        elif role in ("gpt", "assistant"):
-            role = "assistant"
-        elif role == "system":
-            role = "system"
-        elif role == "tool":
-            role = "tool"
-        else:
-            log.warning(f"Unknown role '{role}', skipping turn")
-            continue
-
-        # Build normalized turn with role and content
-        normalized_turn = {"role": role, "content": content}
-
-        # Preserve tool_calls and tool_call_id if present
-        if turn.get("tool_calls"):
-            normalized_turn["tool_calls"] = turn["tool_calls"]
-        if turn.get("tool_call_id"):
-            normalized_turn["tool_call_id"] = turn["tool_call_id"]
-
-        thinking = turn.get("thinking") or turn.get("reasoning_content")
-        if thinking:
-            normalized_turn["thinking"] = thinking
-            normalized_turn["reasoning_content"] = thinking
-
-        normalized.append(normalized_turn)
-
-    return normalized
+def _normalize_conversation(conv: list[dict]) -> list[dict]:
+    return normalize_conversation(conv, log)
 
 
 def _adapt_part_for_hf(part: str | dict, processor: ProcessorLike):
@@ -647,146 +602,13 @@ def build_eagle3_dataset(
 
 
 def _load_hf_dataset(spec: str) -> tuple[HFDataset, None]:
-    """Load an arbitrary HuggingFace dataset from an ``hf:`` spec.
-
-    Args:
-        spec: ``hf:<dataset_id>[:<subset>:<split>]``. The split defaults to
-            ``train``. A single suffix (``hf:<id>:<split>``) selects a split
-            without a subset; both can be given as ``hf:<id>:<subset>:<split>``.
-
-    Returns:
-        Tuple of (raw_dataset, None). No normalize_fn is applied: the dataset
-        must already be in conversations format.
-
-    Raises:
-        ValueError: If the spec is malformed or the loaded dataset has no
-            ``conversations`` column.
-    """
-    subset: str | None
-    match spec.removeprefix("hf:").split(":"):
-        case [hf_id]:
-            subset, split = None, "train"
-        case [hf_id, split]:
-            subset = None
-        case [hf_id, subset, split]:
-            pass
-        case _:
-            raise ValueError(
-                f"Invalid hf: spec '{spec}'. "
-                f"Expected hf:<dataset_id>[:<subset>:<split>]."
-            )
-
-    if not hf_id:
-        raise ValueError(f"Invalid hf: spec '{spec}': missing dataset id.")
-    if subset == "":
-        raise ValueError(f"Invalid hf: spec '{spec}': empty subset.")
-    if not split:
-        raise ValueError(f"Invalid hf: spec '{spec}': empty split.")
-
-    raw_dataset = load_dataset(hf_id, name=subset, split=split)
-
-    if not (
-        {"conversations", "messages"} & set(raw_dataset.column_names)
-        or {"input_ids", "loss_mask"} <= set(raw_dataset.column_names)
-    ):
-        raise ValueError(
-            f"HuggingFace dataset '{hf_id}' (split '{split}') is not in "
-            f"conversations format: expected a 'conversations' column but found "
-            f"{raw_dataset.column_names}. Pass a dataset already in conversations "
-            f"format, or add a preset to DATASET_CONFIGS with a normalize_fn."
-        )
-
-    return raw_dataset, None
+    return dataset_sources.load_hf_dataset(spec, legacy=True)
 
 
 def load_raw_dataset(
     train_data_path: str,
 ) -> tuple[HFDataset, Callable[[dict], dict] | None]:
-    """Load a raw dataset from one of several source types.
-
-    Resolution order:
-        1. Local ``.json``/``.jsonl`` file.
-        2. Local directory: recursively load all ``*.json``/``*.jsonl`` files
-           as a single dataset.
-        3. Named preset from ``DATASET_CONFIGS``.
-        4. ``hf:<id>[:<subset>:<split>]`` for an arbitrary HuggingFace dataset.
-
-    Args:
-        train_data_path: File path, directory path, preset name, or ``hf:`` spec.
-
-    Returns:
-        Tuple of (raw_dataset, normalize_fn). normalize_fn is None for sources
-        already in conversations format.
-
-    Raises:
-        ValueError: If the source cannot be resolved or a local directory
-            contains no ``.json``/``.jsonl`` files.
-    """
-    # 1. Local file
-    if train_data_path.endswith((".jsonl", ".json")):
-        return load_dataset("json", data_files=train_data_path, split="train"), None
-
-    # 2. Local directory
-    path = Path(train_data_path)
-    if path.is_dir():
-        if (path / "state.json").is_file() and (path / "dataset_info.json").is_file():
-            dataset = load_from_disk(str(path))
-            if not isinstance(dataset, HFDataset):
-                raise ValueError("Expected one saved Dataset, not a DatasetDict")
-            return dataset.with_format(None), None
-        data_files = sorted(
-            str(p)
-            for p in (*path.rglob("*.json"), *path.rglob("*.jsonl"))
-            if p.name not in {"dspark_dsv4_data.json", "dspark_dsv4_hs.json"}
-        )
-        if not data_files:
-            raise ValueError(
-                f"No .json/.jsonl files found in directory: {train_data_path}"
-            )
-        return load_dataset("json", data_files=data_files, split="train"), None
-
-    # 3. Named preset
-    if train_data_path in DATASET_CONFIGS:
-        config = DATASET_CONFIGS[train_data_path]
-        raw_dataset = load_dataset(
-            config.hf_path, name=config.subset, split=config.split
-        )
-        if config.filter_fn is not None:
-            raw_dataset = raw_dataset.filter(config.filter_fn)
-        return raw_dataset, config.normalize_fn
-
-    # 4. Arbitrary HuggingFace dataset
-    if train_data_path.startswith("hf:"):
-        return _load_hf_dataset(train_data_path)
-
-    raise ValueError(
-        f"Unsupported dataset: {train_data_path}. Supported: local .json/.jsonl "
-        f"file, local directory of .json/.jsonl files, hf:<id>[:<subset>:<split>], "
-        f"or a preset {list(DATASET_CONFIGS.keys())}."
-    )
-
-
-def get_tokenizer(processor: ProcessorLike):
-    if isinstance(processor, ProcessorMixin):
-        return processor.tokenizer  # type: ignore[attr-defined]
-
-    return processor
-
-
-def _resolve_pad_token(processor: ProcessorLike):
-    tokenizer = get_tokenizer(processor)
-    if tokenizer.pad_token is None:
-        tokenizer.pad_token = tokenizer.eos_token
-
-
-def load_processor(target_model_path: str, *, trust_remote_code: bool = False):
-    processor = AutoProcessor.from_pretrained(
-        target_model_path,
-        trust_remote_code=trust_remote_code,
-    )
-    _resolve_pad_token(processor)
-
-    return processor
+    return dataset_sources.load_raw_dataset(train_data_path, legacy=True)
 
 
 def load_and_preprocess_dataset(
@@ -850,20 +672,13 @@ def load_and_preprocess_dataset(
     for train_data_path in train_data_paths:
         log.subsection(f"Processing {train_data_path}")
         raw_dataset, normalize_fn = load_raw_dataset(train_data_path)
-        raw_dataset = raw_dataset.shuffle(seed=seed)
-
-        if max_samples is not None and len(raw_dataset) > 3 * max_samples:
-            # Reduce size to 3 * max_samples to reduce processing
-            # This will then be reduced further to max_samples
-            # after combining datasets and shuffling
-            raw_dataset = raw_dataset.select(range(3 * max_samples))
-
-        if normalize_fn is not None:
-            raw_dataset = raw_dataset.map(
-                normalize_fn,
-                num_proc=build_dataset_num_proc,
-                keep_in_memory=True,  # skip caching
-            )
+        raw_dataset = dataset_sources.prepare_source_rows(
+            raw_dataset,
+            normalize_fn,
+            seed=seed,
+            max_samples=max_samples,
+            num_proc=build_dataset_num_proc,
+        )
 
         log.info(f"Loaded {len(raw_dataset)} samples")
 
@@ -899,17 +714,12 @@ def load_and_preprocess_dataset(
             )
         processed_datasets.append(preprocessed_dataset)
 
-    combined_dataset = concatenate_datasets(processed_datasets)
-    combined_dataset = combined_dataset.shuffle(seed=seed)
-    if max_samples is not None and len(combined_dataset) > max_samples:
-        combined_dataset = combined_dataset.select(range(max_samples))
-
-    if len(combined_dataset) == 0 and not allow_empty_output:
-        raise ValueError(
-            "No samples remain after preprocessing. Check the dataset schema, "
-            "assistant masking, and --minimum-valid-tokens. Pass "
-            "--allow-empty-output if an empty dataset is intentional."
-        )
+    combined_dataset = dataset_sources.combine_processed_datasets(
+        processed_datasets,
+        seed=seed,
+        max_samples=max_samples,
+        allow_empty=allow_empty_output,
+    )
 
     log.subsection("Computing token frequency distribution")
     save_token_frequency_distribution(

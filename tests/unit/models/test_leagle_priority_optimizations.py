@@ -213,6 +213,23 @@ def test_supervised_cache_only_projects_valid_teacher_rows(empty, monkeypatch):
     assert sum(rows) == valid.sum().item()
 
 
+def test_chunk_predictions_reuse_candidate_teacher_ids():
+    hidden = torch.randn(1, 3, 4)
+    weight = torch.randn(7, 4)
+    _, draft_ids, _, _, teacher = chunked_loss._project_chunk(
+        hidden,
+        hidden,
+        weight,
+        -weight,
+        loss_config=resolve_training_loss("kl_div", loss_implementation="eager"),
+        metrics=True,
+        candidate=True,
+        shared_normalization=True,
+    )
+    torch.testing.assert_close(draft_ids, functional.linear(hidden, weight).argmax(-1))
+    assert draft_ids is teacher.ids
+
+
 @pytest.mark.parametrize("scale", [1.0, 1000.0])
 def test_shared_tv_identical_distributions_have_zero_gradient(scale):
     logits = (torch.randn(1, 7, 24) * scale).requires_grad_()

@@ -29,7 +29,24 @@ def rescore_candidates(hidden_states, coarse, full_weight, top_k, *, sparse=Fals
     return logits.scatter_(-1, candidates, exact)
 
 
-class LowRankCandidateHead(nn.Module):
+class CandidateHead(nn.Module):
+    def coarse_logits(self, hidden_states):
+        raise NotImplementedError
+
+    def forward(
+        self, hidden_states, full_weight, top_k: int, *, sparse=False, rerank=True
+    ):
+        if sparse and not rerank:
+            raise ValueError("Sparse candidates require candidate reranking")
+        coarse = self.coarse_logits(hidden_states)
+        if not rerank:
+            return coarse
+        return rescore_candidates(
+            hidden_states, coarse, full_weight, top_k, sparse=sparse
+        )
+
+
+class LowRankCandidateHead(CandidateHead):
     def __init__(
         self, hidden_size: int, vocab_size: int, rank: int, initializer_range=0.02
     ):
@@ -76,18 +93,3 @@ class LowRankCandidateHead(nn.Module):
             hidden_states, full_weight, mask, top_k=top_k, chunk_size=chunk_size
         )
         return accumulator.loss(), recall, count
-
-    def forward(
-        self, hidden_states, full_weight, top_k: int, *, sparse=False, rerank=True
-    ):
-        if not rerank:
-            if sparse:
-                raise ValueError("Sparse candidates require candidate reranking")
-            return self.coarse_logits(hidden_states)
-        return rescore_candidates(
-            hidden_states,
-            self.coarse_logits(hidden_states),
-            full_weight,
-            top_k,
-            sparse=sparse,
-        )

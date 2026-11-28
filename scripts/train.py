@@ -7,6 +7,7 @@ import numpy as np
 import torch
 from transformers import PretrainedConfig
 
+from speculators.config import SpeculatorModelConfig
 from speculators.model import SpeculatorModel
 from speculators.train import cli as _train_cli
 from speculators.train import draft_config as _draft_config
@@ -123,6 +124,8 @@ def _build_from_config_only(
     verifier_name_or_path: str | None = None,
     draft_attn_impl: str | None = None,
     training_args: argparse.Namespace | None = None,
+    *,
+    config: SpeculatorModelConfig | None = None,
 ) -> SpeculatorModel:
     """Initialize from a saved config using the training entrypoint logger."""
     return _model_init.build_from_config_only(
@@ -134,6 +137,7 @@ def _build_from_config_only(
         draft_attn_impl,
         training_args,
         logger=logger,
+        config=config,
     )
 
 
@@ -143,10 +147,18 @@ def build_draft_model(
     t2d: torch.Tensor | None,
     d2t: torch.Tensor | None,
     draft_vocab_size: int | None,
+    *,
+    pretrained_config: SpeculatorModelConfig | None = None,
 ) -> SpeculatorModel:
     """Resolve and initialize the draft using the training entrypoint logger."""
     return _model_init.build_draft_model(
-        args, model_class, t2d, d2t, draft_vocab_size, logger=logger
+        args,
+        model_class,
+        t2d,
+        d2t,
+        draft_vocab_size,
+        logger=logger,
+        pretrained_config=pretrained_config,
     )
 
 

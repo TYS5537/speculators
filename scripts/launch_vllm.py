@@ -396,7 +396,7 @@ def _save_vllm_patch(
     vllm_ver: str,
 ) -> None:
     if vllm_repo:
-        content = f"# repo: {vllm_repo} ({sha})\n{diff}\n"
+        content = f"# repo: {vllm_repo} ({sha})\n{diff}"
     else:
         content = f"# vllm {vllm_ver} (wheel install, no git repo found)\n"
     atomic_write(prov_dir / "vllm.patch", content)

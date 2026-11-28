@@ -14,6 +14,7 @@ import math
 import os
 import uuid
 from pathlib import Path
+from typing import get_origin
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
@@ -124,7 +125,7 @@ class TokenizationClient:
         return result
 
     def post(self, path, *, cast_to, body):
-        if cast_to is not dict:
+        if cast_to is not dict and get_origin(cast_to) is not dict:
             raise TypeError("TokenizationClient only supports dictionary responses")
         return self.request(path, body)
 

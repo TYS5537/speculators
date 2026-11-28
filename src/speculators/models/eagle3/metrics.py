@@ -153,6 +153,7 @@ def compute_metrics(
     loss_config: LossConfig | None = None,
     *,
     collect_metrics: bool = True,
+    document_ids: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict]:
     """Compute metrics for a given ttt_step.
 
@@ -165,6 +166,7 @@ def compute_metrics(
         ttt_step_loss_decay: The loss decay for the current ttt_step.
         loss_config: Mapping of ``{name: (loss_fn, weight)}``.
         collect_metrics: False skips legacy accuracy/diagnostic construction.
+        document_ids: Optional packed document IDs. Negative IDs denote padding.
 
     Effects:
         Modifies prev_correct in place.
@@ -181,6 +183,10 @@ def compute_metrics(
     seq_len = s_logits.shape[1]
     if s_loss_mask is None:
         s_loss_mask = torch.ones(1, seq_len, device=s_logits.device, dtype=torch.bool)
+    if document_ids is not None:
+        target_docs = document_ids[:, ttt_step:]
+        same_doc = (target_docs >= 0) & (target_docs == document_ids[:, :seq_len])
+        s_loss_mask = s_loss_mask.masked_fill(~same_doc, 0)
 
     pos_idx = torch.full(
         (1, seq_len), ttt_step, device=s_logits.device, dtype=torch.long

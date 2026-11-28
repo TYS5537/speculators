@@ -15,6 +15,7 @@ def build_feedback_conditioning(
     previous_target_logits: torch.Tensor | None,
     previous_target_logits_mask: torch.Tensor | None,
     previous_rank_features: torch.Tensor | None,
+    logit_feedback_enabled: bool = True,
 ) -> dict[str, torch.Tensor]:
     """Slice one active slot, preferring compact rank features over dense logits.
 
@@ -26,7 +27,7 @@ def build_feedback_conditioning(
         conditioning["current_token_embeddings"] = current_token_embeddings[
             :, position : position + 1
         ]
-    if output_mode == "logits":
+    if output_mode == "logits" and logit_feedback_enabled:
         if previous_target_logits_mask is None:
             raise RuntimeError("Logit-aware Correction requires previous feature masks")
         conditioning["previous_logits_mask"] = previous_target_logits_mask[

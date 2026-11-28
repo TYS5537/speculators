@@ -31,6 +31,7 @@ from speculators.train.config.schema import (
     nest_flat,
 )
 from speculators.train.leagle_optimizations import resolve_optimization_groups
+from speculators.train.model_config import DECODER_SHAPING_FLAGS, draft_init_conflict
 
 __all__ = [
     "DECODER_SHAPING_FLAGS",
@@ -54,23 +55,6 @@ class ConfigError(ValueError):
 def _dest_to_flag(dest: str) -> str:
     """The argparse flag string for a config dest (``muon_lr`` -> ``--muon-lr``)."""
     return "--" + dest.replace("_", "-")
-
-
-# Decoder-shaping dests -- the flags that synthesize the draft decoder and so
-# conflict with --from-pretrained / --draft-config (each of which fully defines
-# the draft). Derived from the schema so the set stays in one place.
-# dest -> CLI flag; the flag strings are used only for human-readable ConfigError
-# messages.
-DECODER_SHAPING_FLAGS: dict[str, str] = {
-    dest: _dest_to_flag(dest)
-    for dest in (
-        "num_layers",
-        "draft_arch",
-        "draft_hidden_act",
-        "sliding_window",
-        "full_attention_indices",
-    )
-}
 
 
 def _required_flags() -> dict[str, str]:
@@ -192,7 +176,9 @@ def _add_field_argument(
             kwargs["choices"] = choices
         else:
             kwargs.pop("choices", None)
-    parser.add_argument(_dest_to_flag(name), dest=name, **kwargs)
+    # Keep the previously unambiguous spelling after adding --correction-logit-feedback.
+    aliases = ["--correction-l"] if name == "correction_lm_head_fusion" else []
+    parser.add_argument(_dest_to_flag(name), *aliases, dest=name, **kwargs)
     if name == "no_resume_from_checkpoint":
         parser.add_argument(
             "--resume-from-checkpoint",
@@ -286,46 +272,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _validate_draft_init(cfg: TrainConfig, provided: set[str]) -> None:
-    """Enforce the draft-init contract; raise :class:`ConfigError` on conflict.
-
-    The draft model may be defined in exactly one way: ``--from-pretrained`` (a
-    complete checkpoint), ``--draft-config`` (a decoder config, rest built from
-    the other flags), or the decoder-shaping flags (synthesize everything).
-    ``--from-pretrained`` takes precedence over all others; ``--draft-config`` is
-    incompatible with the decoder-shaping flags; and MTP-from-scratch reuses the
-    verifier's own decoder, so ``--draft-config`` and the shaping flags do not
-    apply to it.
-
-    ``provided`` is the set of dests won by a non-default layer, so a shaping flag
-    passed at its default value still counts as a conflict -- preserving the
-    pre-refactor behavior.
-    """
-    shaping = [flag for dest, flag in DECODER_SHAPING_FLAGS.items() if dest in provided]
-    with_draft_config = shaping + (["--draft-config"] if cfg.draft.draft_config else [])
-    if cfg.draft.from_pretrained:
-        _reject_conflicts(
-            with_draft_config,
-            "--from-pretrained loads a complete draft model and takes precedence "
-            "over all other model-definition options, so these conflict with it",
-        )
-        return
-    if cfg.speculator_type == "mtp":
-        _reject_conflicts(
-            with_draft_config,
-            "--speculator-type mtp reuses the verifier's decoder config, so these "
-            "options do not apply",
-        )
-        return
-    if cfg.draft.draft_config:
-        _reject_conflicts(
-            shaping,
-            "--draft-config defines the draft decoder, so these flags conflict with it",
-        )
-
-
-def _reject_conflicts(conflicting: list[str], reason: str) -> None:
-    if conflicting:
-        raise ConfigError(f"{reason} (remove them): {', '.join(conflicting)}")
+    reason = draft_init_conflict(
+        cfg.speculator_type, cfg.draft.from_pretrained, cfg.draft.draft_config, provided
+    )
+    if reason:
+        raise ConfigError(reason)
 
 
 def _warn_mismatched_algorithm_blocks(cfg: TrainConfig, provided: set[str]) -> None:
@@ -341,6 +292,10 @@ def _warn_mismatched_algorithm_blocks(cfg: TrainConfig, provided: set[str]) -> N
     (``provided`` = won by flag or yaml) as the draft-init check, so a mismatched
     block supplied entirely via YAML warns identically to one on the CLI.
     """
+    # The parser's default algorithm is only a placeholder until the checkpoint
+    # selects the model. The model initializer validates its actual options.
+    if cfg.draft.from_pretrained and "speculator_type" not in provided:
+        return
     for group, users in _ALGORITHM_GROUP_USERS.items():
         if cfg.speculator_type in users:
             continue

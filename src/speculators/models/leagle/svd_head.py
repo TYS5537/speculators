@@ -6,10 +6,9 @@ matrix is materialized. No random initialization, training or disk cache is used
 """
 
 import torch
-from torch import nn
 from torch.nn import functional
 
-from speculators.models.leagle.candidate_head import rescore_candidates
+from speculators.models.leagle.candidate_head import CandidateHead
 
 _VOCAB_CHUNK_SIZE = 2048
 
@@ -50,7 +49,7 @@ def svd_factors(weight, rank):
     return up.to(weight.device), basis.T.to(device=weight.device, dtype=weight.dtype)
 
 
-class SVDCandidateHead(nn.Module):
+class SVDCandidateHead(CandidateHead):
     """Ephemeral buffers only: no parameters or checkpoint/config additions."""
 
     def __init__(self, weight, rank):
@@ -68,17 +67,4 @@ class SVDCandidateHead(nn.Module):
     def coarse_logits(self, hidden_states):
         return functional.linear(
             functional.linear(hidden_states, self.down_weight), self.up_weight
-        )
-
-    def forward(self, hidden_states, full_weight, top_k, *, sparse=False, rerank=True):
-        if not rerank:
-            if sparse:
-                raise ValueError("Sparse candidates require candidate reranking")
-            return self.coarse_logits(hidden_states)
-        return rescore_candidates(
-            hidden_states,
-            self.coarse_logits(hidden_states),
-            full_weight,
-            top_k,
-            sparse=sparse,
         )

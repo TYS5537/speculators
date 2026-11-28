@@ -4,7 +4,8 @@ steps:
       - github_commit_status:
           context: "buildkite/speculators/unit-tests"
     steps:
-      - label: ":python: Unit Tests py{{matrix.python}} / transformers {{matrix.transformers}}"
+      - &test-step
+        label: ":python: Unit Tests py{{matrix.python}} / transformers {{matrix.transformers}}"
         agents:
           queue: RedHat-L4-GCP
 
@@ -19,12 +20,13 @@ steps:
 
         plugins:
           - kubernetes:
-              podSpec:
+              podSpec: &test-pod
                 nodeSelector:
                   pool: L4solo
 
                 containers:
-                  - name: tests
+                  - &test-container
+                    name: tests
                     image: buildkite/agent:3-ubuntu
                     command:
                       - chmod +x .buildkite/scripts/run-tests.sh
@@ -65,61 +67,17 @@ steps:
       - github_commit_status:
           context: "buildkite/speculators/integration-tests"
     steps:
-      - label: ":python: Integration Tests py{{matrix.python}} / transformers {{matrix.transformers}}"
-        agents:
-          queue: RedHat-L4-GCP
-
-        retry:
-          automatic:
-            - exit_status: -1
-              limit: 3
-            - exit_status: 255
-              limit: 3
-            - signal_reason: agent_stop
-              limit: 3
-
+      - <<: *test-step
+        label: ":python: Integration Tests py{{matrix.python}} / transformers {{matrix.transformers}}"
         plugins:
           - kubernetes:
               podSpec:
-                nodeSelector:
-                  pool: L4solo
-
+                <<: *test-pod
                 containers:
-                  - name: tests
-                    image: buildkite/agent:3-ubuntu
+                  - <<: *test-container
                     command:
                       - chmod +x .buildkite/scripts/run-tests.sh
                       - .buildkite/scripts/run-tests.sh integration
-
-                    resources:
-                      limits:
-                        nvidia.com/gpu: 1
-
-                    volumeMounts:
-                      - name: model-cache
-                        mountPath: /model-cache
-                        readOnly: false
-                      - name: devshm
-                        mountPath: /dev/shm
-
-                    env:
-                      - name: PYTHON_VERSION
-                        value: "{{matrix.python}}"
-                      - name: TRANSFORMERS_VERSION
-                        value: "{{matrix.transformers}}"
-
-                volumes:
-                  - name: model-cache
-                    persistentVolumeClaim:
-                      claimName: buildkite-podpvc-ssd-blue
-                  - name: devshm
-                    emptyDir:
-                      medium: Memory
-
-        matrix:
-          setup:
-            python: ["3.10", "3.13"]
-            transformers: ["latest"]
 
   - block: ":vertical_traffic_light: Run Smoke Tests (L4)?"
     key: "block-smoke-tests-l4"

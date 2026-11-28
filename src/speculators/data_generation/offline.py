@@ -35,6 +35,22 @@ def check_hidden_states(data: dict, tokens: list[int]):
             f" doesn't match num tokens {len(tokens)}"
         )
 
+    fp8 = hs.dtype == getattr(torch, "float8_e4m3fn", None)
+    if fp8 or "hidden_states_scales" in data:
+        scales = data.get("hidden_states_scales")
+        if (
+            not fp8
+            or not isinstance(scales, torch.Tensor)
+            or scales.shape != (len(tokens), 1, 1)
+            or scales.dtype != torch.float32
+            or not torch.isfinite(scales).all()
+            or not (scales > 0).all()
+        ):
+            raise ValueError(
+                "FP8 hidden states require finite positive float32 scales "
+                "of shape [tokens, 1, 1]"
+            )
+
     nan_count = 0
     inf_count = 0
     affected_layers: set[int] = set()
@@ -42,6 +58,8 @@ def check_hidden_states(data: dict, tokens: list[int]):
     for start in range(0, hs.shape[0], rows_per_chunk):
         # Process hidden states in chunks to avoid OOMs
         chunk = hs[start : start + rows_per_chunk]
+        if fp8:
+            chunk = chunk.float()
         finite = torch.isfinite(chunk)
         if finite.all():
             continue
@@ -73,15 +91,19 @@ def align_hidden_states(data: dict, tokens: list[int], *, allow_prefix: bool = F
     if not allow_prefix:
         check_hidden_states(data, tokens)
         return data
-    if "token_ids" not in data or data["token_ids"].ndim != 1:
+    if (
+        not isinstance(data.get("token_ids"), torch.Tensor)
+        or data["token_ids"].ndim != 1
+    ):
         raise ValueError("Hidden-state token IDs must be one-dimensional")
     actual = data["token_ids"].tolist()
     if len(actual) < len(tokens) or actual[: len(tokens)] != tokens:
         raise ValueError("Hidden-state token IDs do not match the training prefix")
     check_hidden_states(data, actual)
     return data | {
-        "token_ids": data["token_ids"][: len(tokens)],
-        "hidden_states": data["hidden_states"][: len(tokens)],
+        key: data[key][: len(tokens)]
+        for key in ("token_ids", "hidden_states", "hidden_states_scales")
+        if key in data
     }
 
 

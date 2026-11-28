@@ -26,6 +26,7 @@
 # later-position accuracy over plain DFlash).
 
 set -euo pipefail
+source ./examples/train/common/vllm_server.sh
 
 # ============ Configuration ============
 MODEL="Qwen/Qwen3-0.6B"
@@ -63,23 +64,12 @@ NUM_TRAIN_GPUS=1
 # layers via --target-layer-ids.
 echo "=== Step 1: Launching vLLM server ==="
 CUDA_VISIBLE_DEVICES="$VLLM_GPUS" python scripts/launch_vllm.py "$MODEL" \
+    --provenance-dir "$OUTPUT_DIR/checkpoints" \
     --target-layer-ids $TARGET_LAYER_IDS \
     -- --port "$VLLM_PORT" &
 VLLM_PID=$!
-
-# Ensure vLLM is cleaned up on exit
-cleanup() {
-    echo "Stopping vLLM server..."
-    kill "$VLLM_PID" 2>/dev/null || true
-    wait "$VLLM_PID" 2>/dev/null || true
-}
-trap cleanup EXIT
-
-echo "Waiting for vLLM server to be ready..."
-until curl -sf "http://localhost:${VLLM_PORT}/health" > /dev/null 2>&1; do
-    sleep 2
-done
-echo "vLLM server ready."
+trap 'stop_vllm_server "$VLLM_PID"' EXIT
+wait_for_vllm_server "$VLLM_PORT"
 
 # Step 2: Prepare data
 # sharegpt is a natural-language dataset, so prepare-data needs the live server

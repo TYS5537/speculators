@@ -10,7 +10,7 @@ from torch.nn.attention.flex_attention import create_block_mask, create_mask
 from torch.utils.checkpoint import checkpoint
 from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm, Qwen3RotaryEmbedding
 
-from speculators.config import SpeculatorsConfig, VerifierConfig
+from speculators.config import SpeculatorsConfig
 from speculators.model import DraftVocabMixin, SpeculatorModel
 from speculators.models.attention import create_float_mask
 from speculators.models.leagle.attention import rollout_mask, trajectory_mask
@@ -37,7 +37,6 @@ from speculators.models.utils import (
     resolve_target_layer_ids,
     validate_kv_reuse_rope,
 )
-from speculators.proposals.greedy import GreedyTokenProposalConfig
 from speculators.proposals.sampling import sample_from_logits, validate_temperature
 from speculators.train.leagle_optimizations import resolve_optimization_groups
 
@@ -919,17 +918,10 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
             candidate_head_top_k=kwargs.get("candidate_head_top_k", 128),
             candidate_head_loss_weight=kwargs.get("candidate_head_loss_weight", 1.0),
             candidate_head_chunk_size=kwargs.get("candidate_head_chunk_size", 32),
-            speculators_config=SpeculatorsConfig(
+            speculators_config=SpeculatorsConfig.greedy_for_verifier(
                 algorithm="leagle",
-                proposal_methods=[
-                    GreedyTokenProposalConfig(
-                        speculative_tokens=kwargs.get("ttt_steps", 7),
-                    )
-                ],
-                default_proposal_method="greedy",
-                verifier=VerifierConfig.from_pretrained(
-                    kwargs["verifier_name_or_path"]
-                ),
+                speculative_tokens=kwargs.get("ttt_steps", 7),
+                verifier_name_or_path=kwargs["verifier_name_or_path"],
             ),
         )
         model = cls(config)

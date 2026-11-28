@@ -156,6 +156,66 @@ def test_row_tools_override_sampling_options_only_when_present(regen, row_tools)
     assert case.samples[0]["metadata"]["sampling_params"] == params
 
 
+@pytest.mark.parametrize("public_cli", [True, False])
+@pytest.mark.parametrize("mismatch", [None, "arguments", "source_id", "orphan"])
+def test_replay_requires_this_turns_source_call_and_arguments(
+    regen, public_cli, mismatch
+):
+    if public_cli:
+        regen = importlib.import_module("speculators.cli.regenerate_responses")
+
+    source_call = _call(call_id="source-id")
+    source_call["function"]["arguments"] = {"city": "Tokyo", "units": "C"}
+    assistant = {"role": "assistant", "tool_calls": [source_call]}
+    reply = {"role": "tool", "tool_call_id": "source-id", "content": "second result"}
+    if mismatch == "source_id":
+        reply["tool_call_id"] = "unrelated"
+    source = [
+        {"role": "user", "content": "first"},
+        assistant,
+        {**reply, "tool_call_id": "source-id", "content": "first result"},
+        {"role": "user", "content": "second"},
+        *([] if mismatch == "orphan" else [assistant]),
+        reply,
+    ]
+    turns, results = regen.extract_conversation({"messages": source}, None)
+    generated_call = _call(call_id="new-id")
+    generated_call["function"]["arguments"] = (
+        '{"units":"C","city":"Paris"}'
+        if mismatch == "arguments"
+        else '{"units":"C","city":"Tokyo"}'
+    )
+    # The target answers directly in the first turn and requests a tool in the second.
+    responses = [_response(), _response(1, tool_calls=[generated_call]), _response(2)]
+    sent = []
+
+    async def post(payload):
+        sent.append(copy.deepcopy(payload))
+        return responses[len(sent) - 1]
+
+    samples = []
+    truncated = asyncio.run(
+        regen.regenerate_conversation(
+            post,
+            _item(turns=turns, tool_results=results),
+            model="fixture",
+            max_tokens=64,
+            endpoint="fixture",
+            sampling_params={},
+            samples=samples,
+            **({"detokenize": str} if public_cli else {}),
+        )
+    )
+    assert truncated == (mismatch is not None)
+    assert len(samples) == len(sent) == (2 if mismatch else 3)
+    if mismatch is None:
+        assert sent[-1]["messages"][-1] == {
+            "role": "tool",
+            "content": "second result",
+            "tool_call_id": "new-id",
+        }
+
+
 def test_tool_chain_spans_turns_and_preserves_boundary_snapshots(regen):
     turns = _item()["turns"] + [
         {"role": "system", "content": "later-system"},
@@ -163,11 +223,13 @@ def test_tool_chain_spans_turns_and_preserves_boundary_snapshots(regen):
     ]
     item = _item(
         turns=turns,
-        tool_results=[
-            ("first-result", ["lookup"]),
-            ({"raw": "second-result"}, []),
-            (None, ["finish"]),
-        ],
+        tool_results={
+            1: [
+                ("lookup", "{}", "first-result"),
+                ("lookup", "{}", {"raw": "second-result"}),
+            ],
+            3: [("finish", "{}", None)],
+        },
     )
     original = copy.deepcopy(item)
     calls = [_call(), _call(call_id=None), _call("finish", call_id="")]
@@ -223,9 +285,9 @@ def test_tool_chain_spans_turns_and_preserves_boundary_snapshots(regen):
     ("calls", "results"),
     [
         ([_call()], []),
-        ([_call(), _call()], [("unused", [])]),
-        ([_call("different")], [("unused", ["lookup"])]),
-        ([{"function": None}], [("unused", ["lookup"])]),
+        ([_call(), _call()], {0: [("lookup", "{}", "unused")]}),
+        ([_call("different")], {0: [("lookup", "{}", "unused")]}),
+        ([{"function": None}], {0: [("lookup", "{}", "unused")]}),
     ],
 )
 def test_unpairable_calls_commit_the_call_then_truncate_all_remaining_turns(
@@ -274,7 +336,7 @@ def test_failed_generation_preserves_partial_samples_without_conversation_retry(
     failure = failures[failure_kind]
     responses = [_response(tool_calls=[_call()], content=None)] if after_commit else []
     responses.append(failure)
-    case = _run(regen, _item(tool_results=[("cached", ["lookup"])]), responses)
+    case = _run(regen, _item(tool_results={1: [("lookup", "{}", "cached")]}), responses)
     expected = (
         type(failure)
         if isinstance(failure, BaseException)
@@ -353,7 +415,11 @@ def _worker_fixture(regen, monkeypatch, outcomes, *, results=None, retries=2):
     }
     queue = asyncio.Queue()
     queue.put_nowait(
-        _item(tool_results=[("cached", ["lookup"])] if results is None else results)
+        _item(
+            tool_results={1: [("lookup", "{}", "cached")]}
+            if results is None
+            else results
+        )
     )
     output, errors, progress = io.StringIO(), io.StringIO(), Mock()
     args = SimpleNamespace(

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import importlib.util
 import json
 import logging
@@ -12,6 +13,28 @@ from types import SimpleNamespace
 from typing import Any
 
 log = logging.getLogger("dspark_debug")
+
+
+def probe_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser()
+    p.add_argument("--verifier-model", required=True)
+    p.add_argument("--draft-model", required=True)
+    return p
+
+
+def add_runtime_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--device", default="npu:0")
+    p.add_argument("--dtype", default="bfloat16")
+    p.add_argument(
+        "--draft-attn-impl",
+        choices=["auto", "simple_flex_attention", "sdpa", "eager"],
+        default="auto",
+    )
+    p.add_argument("--d2t-path", type=Path, default=None)
+    p.add_argument("--t2d-path", type=Path, default=None)
+    p.add_argument("--sample-from-anchor", choices=["true", "false"], default=None)
+    p.add_argument("--trust-remote-code", action="store_true")
+    p.add_argument("--seed", type=int, default=0)
 
 
 def repo_root() -> Path:
@@ -70,6 +93,45 @@ def load_vocab_maps(torch, args):
                 np.load(t2d_path)
             )
     return None, None
+
+
+def load_probe_runner(torch, eval_impl, args, device, tokenizer, *, temperature: float):
+    """Load the draft and verifier for an offline probe on the selected device."""
+    from transformers import AutoModelForCausalLM  # noqa: PLC0415
+
+    from speculators.model import SpeculatorModel  # noqa: PLC0415
+
+    cfg = eval_impl._load_draft_config(args.draft_model)
+    if args.sample_from_anchor is not None:
+        cfg.sample_from_anchor = args.sample_from_anchor == "true"
+    if args.draft_attn_impl != "auto":
+        cfg.transformer_layer_config._attn_implementation = args.draft_attn_impl
+    d2t, t2d = load_vocab_maps(torch, args)
+    draft = (
+        SpeculatorModel.from_pretrained(
+            args.draft_model,
+            config=cfg,
+            d2t=d2t,
+            t2d=t2d,
+        )
+        .to(device)
+        .eval()
+    )
+    target = (
+        AutoModelForCausalLM.from_pretrained(
+            args.verifier_model,
+            torch_dtype=dtype_of(torch, args.dtype),
+            trust_remote_code=args.trust_remote_code,
+        )
+        .to(device)
+        .eval()
+    )
+    return eval_impl.DSparkOfflineRunner(
+        target,
+        draft,
+        tokenizer,
+        SimpleNamespace(temperature=temperature, max_new_tokens=args.max_new_tokens),
+    )
 
 
 def sample_indices(torch, dataset_len: int, start: int, count: int, randomize: bool):

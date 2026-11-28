@@ -18,9 +18,12 @@ def build_parallel_logit_kwargs(
     start_position: int,
     selector_previous_rank_features: torch.Tensor | None,
     selector_previous_logits_mask: torch.Tensor | None,
+    enabled: bool = True,
 ) -> dict[str, torch.Tensor | None]:
     """Use compact Selector feedback or shift dense teacher logits, without detach."""
     correction_kwargs: dict[str, torch.Tensor | None] = {}
+    if not enabled:
+        return correction_kwargs
     if selector_previous_logits_mask is not None:
         previous_target_logits = None
         previous_target_mask = selector_previous_logits_mask[:, start_position:]

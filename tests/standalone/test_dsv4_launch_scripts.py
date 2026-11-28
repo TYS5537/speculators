@@ -277,6 +277,7 @@ class LaunchScriptTests(unittest.TestCase):
             HS_BACKEND=None,
             HS_PATH=None,
             HS_HTTP_LOCAL_PATH="/fixture/local-downloads",
+            DSV4_HS_HTTP_TOKEN="fixture-secret-01234567890123456789",
             DSV4_EXTERNAL_ARROW=None,
             TARGET_MASTER_IP=None,
             VLLM_ENDPOINT="",
@@ -292,7 +293,7 @@ class LaunchScriptTests(unittest.TestCase):
             ("--hidden-states-path", "/fixture/local-downloads"),
             ("--hs-http-endpoints", "http://80.48.17.187:8002"),
             ("--vllm-endpoint", "http://80.48.17.187:8001/v1"),
-            ("--save-path", "./output/dspark_dsv4_flash_bestArch_lr4.5e-5/checkpoints"),
+            ("--save-path", "./output/mmuse_dsv4_flash_bestArch_lr4.5e-5/checkpoints"),
             ("--lr", "4.5e-5"),
             ("--epochs", "10"),
             ("--optimizer", "muon"),
@@ -308,6 +309,54 @@ class LaunchScriptTests(unittest.TestCase):
         self.assertNotIn("/mnt/nfs/dataset/tmp_hs", args)
         self.assertFalse(any(re.fullmatch(r"[0-9a-f]{64}", arg) for arg in args))
 
+    def test_qwen_trainer_output_follows_model_type_and_preserves_override(self):
+        script = ROOT / "examples/train/dspark_qwen3_8b_trainer.sh"
+        for model_type, override in (
+            ("dspark", None),
+            ("mmuse", None),
+            ("muse", None),
+            ("mmuse", self.output.as_posix()),
+        ):
+            with self.subTest(model_type=model_type, override=override):
+                expected_type = "mmuse" if model_type == "muse" else model_type
+                output = (
+                    override or f"./output/{expected_type}_qwen3_8b_sharegpt_ascend"
+                )
+                (self.root / output / "logs").mkdir(parents=True, exist_ok=True)
+                environment = _shell_environment(
+                    {
+                        "SPECULATOR_TYPE": model_type,
+                        "OUTPUT_DIR": override,
+                        "CAPTURE": self.capture.as_posix(),
+                        "ENV_CAPTURE": self.environment_capture.as_posix(),
+                        "RUNTIME_ENV_CAPTURE": (
+                            self.runtime_environment_capture.as_posix()
+                        ),
+                        "FIXTURE_NO_PROXY_UPPER": "",
+                        "FIXTURE_NO_PROXY_LOWER": "",
+                    }
+                )
+                source = TRAINER_STUBS + f"\nsource {shlex.quote(script.as_posix())}\n"
+                source += 'wait "$!"\n'
+                result = subprocess.run(  # noqa: S603 -- Fake training command only.
+                    [BASH, "--noprofile", "--norc"],
+                    input=source,
+                    cwd=self.root,
+                    env=environment,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                args = self.capture.read_text().splitlines()
+                self.assertEqual(
+                    args[args.index("--speculator-type") + 1], expected_type
+                )
+                self.assertEqual(
+                    args[args.index("--save-path") + 1], f"{output}/checkpoints"
+                )
+
     def test_sidecar_defaults_to_training_and_preserves_endpoint_parameters(self):
         script = ROOT / "examples/train/dspark_dsv4_hs_http_server.sh"
         environment = _shell_environment(
@@ -320,7 +369,7 @@ class LaunchScriptTests(unittest.TestCase):
                 "HS_HTTP_SNAPSHOT_MEMORY_BYTES": None,
                 "HS_HTTP_SNAPSHOT_TOTAL_MEMORY_BYTES": None,
                 "HS_HTTP_SNAPSHOT_TEMP_DIR": None,
-                "DSV4_HS_HTTP_TOKEN": None,
+                "DSV4_HS_HTTP_TOKEN": "fixture-secret-01234567890123456789",
             }
         )
         source = 'exec() { printf "%s\\0" "$@"; }\n'
@@ -527,7 +576,7 @@ class LaunchScriptTests(unittest.TestCase):
             ),
             "DRAFT_MODEL": (
                 "--draft-model",
-                "output/dspark_dsv4_flash_bestArch/checkpoints/9/",
+                "output/mmuse_dsv4_flash_bestArch_lr4.5e-5/checkpoints/9/",
                 "/fixture/other draft",
             ),
             "DATASETS_ROOT": (
@@ -705,9 +754,7 @@ exec() {
                     if use_defaults
                     else "/fixture/spill",
                     "HS_HTTP_TRAINING": "0",
-                    "DSV4_HS_HTTP_TOKEN": None
-                    if use_defaults
-                    else "fixture-secret-01234567890123456789",
+                    "DSV4_HS_HTTP_TOKEN": "fixture-secret-01234567890123456789",
                     "OUTPUT_DIR": "/eval/output",
                     "KEEP_TARGET_HS": "0",
                 }
@@ -726,8 +773,7 @@ exec() {
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             args = result.stdout.split("\0")[:-1]
-            if not use_defaults:
-                self.assertNotIn(environment["DSV4_HS_HTTP_TOKEN"], args)
+            self.assertNotIn(environment["DSV4_HS_HTTP_TOKEN"], args)
             self.assertFalse(any(re.fullmatch(r"[0-9a-f]{64}", arg) for arg in args))
             if sidecar:
                 self.assertIn("speculators_dsv4.hs_http_server", args)
@@ -767,19 +813,37 @@ exec() {
                 )
                 self.assertEqual(args[args.index("--ascend-devices") + 1], "8,9")
 
-    def test_saved_http_tokens_match_without_putting_credentials_in_argv(self):
-        tokens = []
+    def test_http_transport_requires_a_deployment_token(self):
         for relative in (
-            "train/common/dsv4_hs_transport.sh",
+            "train/dspark_dsv4_hs_http_server.sh",
+            "train/dspark_dsv4_flash_bf16_trainer.sh",
             "evaluate/dspark_dsv4_offline_eval.sh",
         ):
-            source = (ROOT / "examples" / relative).read_text(encoding="utf-8")
-            match = re.search(r"DSV4_HS_HTTP_TOKEN:=([0-9a-f]{64})\}", source)
-            self.assertIsNotNone(match)
-            tokens.append(match.group(1))
-            self.assertIn("export DSV4_HS_HTTP_TOKEN", source)
-        # Avoid printing credentials in assertion failures.
-        self.assertTrue(tokens[0] == tokens[1], "Saved client/server tokens differ")
+            script = ROOT / "examples" / relative
+            for token in (None, ""):
+                with self.subTest(script=relative, token=token):
+                    environment = _shell_environment(
+                        {
+                            "DSV4_HS_HTTP_TOKEN": token,
+                            "HS_BACKEND": "http",
+                            "HS_HTTP_ENDPOINT": "http://fixture:8002",
+                        }
+                    )
+                    result = subprocess.run(  # noqa: S603
+                        [BASH, "--noprofile", "--norc"],
+                        input=(
+                            "exec() { return 0; }\n"
+                            f"source {shlex.quote(script.as_posix())}\n"
+                        ),
+                        cwd=self.root,
+                        env=environment,
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                        check=False,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("DSV4_HS_HTTP_TOKEN", result.stderr)
 
     def test_inherited_shell_startup_is_not_executed(self):
         startup, marker = self.root / "startup.sh", self.root / "startup-ran"
@@ -893,6 +957,8 @@ exec() {
     def test_server_preserves_user_paths_and_training_defaults(self):
         result = self.run_script(
             "server",
+            OUTPUT_DIR=None,
+            PROVENANCE_DIR=None,
             MODEL=None,
             HS_PATH=None,
             VLLM_HOST="",
@@ -907,6 +973,10 @@ exec() {
         args = self.capture.read_text().splitlines()
         self.assertIn("/mnt/nfs/canada_group_folder/ckpt/DeepSeek-V4-Flash-bf16", args)
         for flag, expected in (
+            (
+                "--provenance-dir",
+                "./output/mmuse_dsv4_flash_bestArch_lr4.5e-5/target-0",
+            ),
             ("--hidden-states-path", "/home/s00969542/DSV4F/tmp_hs"),
             ("--host", "80.48.17.187"),
             ("--port", "8001"),

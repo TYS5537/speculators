@@ -95,6 +95,7 @@ class MMuseDraftModel(MMuseCheckpointMixin, MMuseBackboneMixin, DSparkDraftModel
                     or config.correction_project_corrected_hidden
                 ),
                 enable_hidden_feedback=config.correction_hidden_feedback,
+                enable_logit_feedback=config.correction_logit_feedback,
             )
             if config.correction_with_markov:
                 self.markov_head = MarkovHead(
@@ -135,6 +136,11 @@ class MMuseDraftModel(MMuseCheckpointMixin, MMuseBackboneMixin, DSparkDraftModel
                 )
             input_dim = hidden_size + sequential_dim
             self.confidence_head = ConfidenceHead(input_dim)
+
+    def _prepare_missing_checkpoint_weights(self, loading_info: dict) -> None:
+        super()._prepare_missing_checkpoint_weights(loading_info)
+        if self.correction_head is not None:
+            self.correction_head.freeze_disabled_logit_feedback()
 
     @classmethod
     def from_training_args(
@@ -249,6 +255,7 @@ class MMuseDraftModel(MMuseCheckpointMixin, MMuseBackboneMixin, DSparkDraftModel
                     start_position=start_position,
                     selector_previous_rank_features=selector_previous_rank_features,
                     selector_previous_logits_mask=selector_previous_logits_mask,
+                    enabled=getattr(self.config, "correction_logit_feedback", True),
                 )
             )
 
@@ -401,6 +408,9 @@ class MMuseDraftModel(MMuseCheckpointMixin, MMuseBackboneMixin, DSparkDraftModel
                         previous_target_logits=previous_target_logits,
                         previous_target_logits_mask=previous_target_logits_mask,
                         previous_rank_features=previous_rank_features,
+                        logit_feedback_enabled=getattr(
+                            self.config, "correction_logit_feedback", True
+                        ),
                     )
                 )
                 if self.correction_head.output_mode == "logits":
@@ -576,7 +586,9 @@ class MMuseDraftModel(MMuseCheckpointMixin, MMuseBackboneMixin, DSparkDraftModel
             # corrected-token feedback is measured by rollout/offline eval.
             selector_current_ids = self._draft_ids_to_verifier(teacher_selected_ids)
             selector_previous_ids = prev_token_ids
-            if correction_output_mode == "logits":
+            if correction_output_mode == "logits" and getattr(
+                self.config, "correction_logit_feedback", True
+            ):
                 teacher_source_mask = torch.ones(
                     num_blocks,
                     max(block - 1, 0),
@@ -661,9 +673,9 @@ class MMuseDraftModel(MMuseCheckpointMixin, MMuseBackboneMixin, DSparkDraftModel
             draft_to_verifier=self._draft_ids_to_verifier,
         )
 
-        needs_logit_features = (
-            getattr(self.correction_head, "output_mode", "hidden") == "logits"
-        )
+        needs_logit_features = getattr(
+            self.correction_head, "output_mode", "hidden"
+        ) == "logits" and getattr(self.config, "correction_logit_feedback", True)
         if not needs_logit_features:
             return token_inputs
 
@@ -789,122 +801,63 @@ class MMuseDraftModel(MMuseCheckpointMixin, MMuseBackboneMixin, DSparkDraftModel
         online_selector: bool,
     ) -> InitialLogitFeedback:
         """Prepare dense or online compact logit feedback before the first slot."""
-        previous_feedback_logits = None
-        previous_feedback_mask = None
-        online_previous_rank = None
-        online_previous_mask = None
-        if (
-            logit_feedback_enabled
-            and not has_conditioning_features
-            and not online_selector
+        if not logit_feedback_enabled or (
+            has_conditioning_features and not online_selector
         ):
-            draft_vocab_size = getattr(
-                self, "draft_vocab_size", self.lm_head.out_features
+            return InitialLogitFeedback(None, None, None, None)
+
+        if self.config.sample_from_anchor and initial_previous_logits is not None:
+            raise ValueError(
+                "initial_previous_logits is only valid when sample_from_anchor=False"
             )
-            expected_initial_shape = (
-                dflash_hidden.shape[0],
-                draft_vocab_size,
+        if not self.config.sample_from_anchor and initial_previous_logits is None:
+            raise ValueError(
+                "Logit-aware Correction with sample_from_anchor=False "
+                "requires verifier logits for the current anchor"
             )
-            if self.config.sample_from_anchor:
-                if initial_previous_logits is not None:
-                    raise ValueError(
-                        "initial_previous_logits is only valid when "
-                        "sample_from_anchor=False"
-                    )
-                previous_feedback_logits = dflash_hidden.new_zeros(
-                    dflash_hidden.shape[0],
-                    1,
-                    draft_vocab_size,
-                    dtype=self.lm_head.weight.dtype,
-                )
-                previous_feedback_mask = torch.zeros(
-                    dflash_hidden.shape[0],
-                    1,
-                    dtype=torch.bool,
-                    device=dflash_hidden.device,
-                )
-            else:
-                if initial_previous_logits is None:
-                    raise ValueError(
-                        "Logit-aware Correction with sample_from_anchor=False "
-                        "requires verifier logits for the current anchor"
-                    )
-                if initial_previous_logits.shape != expected_initial_shape:
-                    raise ValueError(
-                        "Expected initial_previous_logits shape "
-                        f"{expected_initial_shape}, got "
-                        f"{tuple(initial_previous_logits.shape)}"
-                    )
-                previous_feedback_logits = (
-                    initial_previous_logits.detach()
-                    .to(
-                        device=dflash_hidden.device,
-                        dtype=self.lm_head.weight.dtype,
-                    )
-                    .unsqueeze(1)
-                )
-                previous_feedback_mask = torch.ones(
-                    dflash_hidden.shape[0],
-                    1,
-                    dtype=torch.bool,
-                    device=dflash_hidden.device,
-                )
-        elif logit_feedback_enabled and online_selector:
-            if self.config.sample_from_anchor:
-                if initial_previous_logits is not None:
-                    raise ValueError(
-                        "initial_previous_logits is only valid when "
-                        "sample_from_anchor=False"
-                    )
-                online_previous_mask = torch.zeros(
-                    dflash_hidden.shape[0],
-                    1,
-                    dtype=torch.bool,
-                    device=dflash_hidden.device,
-                )
-                assert self.candidate_selector is not None  # noqa: S101
-                dummy_ids = torch.zeros(
-                    dflash_hidden.shape[0],
-                    1,
-                    self.candidate_selector.top_k,
-                    dtype=torch.long,
-                    device=dflash_hidden.device,
-                )
-                dummy_logits = dflash_hidden.new_zeros(
-                    dummy_ids.shape,
-                    dtype=self.lm_head.weight.dtype,
-                )
-                online_previous_rank = (
-                    self.correction_head.encode_previous_distribution(
-                        online_previous_mask,
-                        candidate_ids=dummy_ids,
-                        candidate_logits=dummy_logits,
-                    )
-                )
-            else:
-                if initial_previous_logits is None:
-                    raise ValueError(
-                        "Logit-aware Correction with sample_from_anchor=False "
-                        "requires verifier logits for the current anchor"
-                    )
-                online_previous_mask = torch.ones(
-                    dflash_hidden.shape[0],
-                    1,
-                    dtype=torch.bool,
-                    device=dflash_hidden.device,
-                )
-                online_previous_rank = (
-                    self.correction_head.encode_previous_distribution(
-                        online_previous_mask,
-                        previous_logits=initial_previous_logits.detach().unsqueeze(1),
-                    )
-                )
-        return InitialLogitFeedback(
-            dense_logits=previous_feedback_logits,
-            dense_mask=previous_feedback_mask,
-            online_rank_features=online_previous_rank,
-            online_mask=online_previous_mask,
+
+        batch_size = dflash_hidden.shape[0]
+        mask = torch.full(
+            (batch_size, 1),
+            initial_previous_logits is not None,
+            dtype=torch.bool,
+            device=dflash_hidden.device,
         )
+        if online_selector:
+            if initial_previous_logits is None:
+                assert self.candidate_selector is not None  # noqa: S101
+                shape = (batch_size, 1, self.candidate_selector.top_k)
+                rank = self.correction_head.encode_previous_distribution(
+                    mask,
+                    candidate_ids=dflash_hidden.new_zeros(shape, dtype=torch.long),
+                    candidate_logits=dflash_hidden.new_zeros(
+                        shape, dtype=self.lm_head.weight.dtype
+                    ),
+                )
+            else:
+                rank = self.correction_head.encode_previous_distribution(
+                    mask, previous_logits=initial_previous_logits.detach().unsqueeze(1)
+                )
+            return InitialLogitFeedback(None, None, rank, mask)
+
+        draft_vocab_size = getattr(self, "draft_vocab_size", self.lm_head.out_features)
+        if initial_previous_logits is None:
+            logits = dflash_hidden.new_zeros(
+                (batch_size, 1, draft_vocab_size), dtype=self.lm_head.weight.dtype
+            )
+        else:
+            expected_shape = (batch_size, draft_vocab_size)
+            if initial_previous_logits.shape != expected_shape:
+                raise ValueError(
+                    f"Expected initial_previous_logits shape {expected_shape}, got "
+                    f"{tuple(initial_previous_logits.shape)}"
+                )
+            logits = (
+                initial_previous_logits.detach()
+                .to(device=dflash_hidden.device, dtype=self.lm_head.weight.dtype)
+                .unsqueeze(1)
+            )
+        return InitialLogitFeedback(logits, mask, None, None)
 
     def _rollout_correction_step(
         self,
@@ -1084,7 +1037,9 @@ class MMuseDraftModel(MMuseCheckpointMixin, MMuseBackboneMixin, DSparkDraftModel
         hidden_feedback_enabled = getattr(
             self.config, "correction_hidden_feedback", False
         )
-        logit_feedback_enabled = correction_output_mode == "logits"
+        logit_feedback_enabled = correction_output_mode == "logits" and getattr(
+            self.config, "correction_logit_feedback", True
+        )
         fused_lm_head_enabled = (
             bool(getattr(self.config, "correction_lm_head_fusion", False))
             and not torch.is_grad_enabled()
@@ -1342,7 +1297,9 @@ class MMuseDraftModel(MMuseCheckpointMixin, MMuseBackboneMixin, DSparkDraftModel
             previous_target_logits = None
             previous_target_mask = None
             previous_rank_features = None
-            if correction_output_mode == "logits":
+            if correction_output_mode == "logits" and getattr(
+                self.config, "correction_logit_feedback", True
+            ):
                 if conditioning.previous_logits_mask is not None:
                     previous_rank_features = conditioning.previous_rank_features
                     previous_target_mask = conditioning.previous_logits_mask

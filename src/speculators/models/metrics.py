@@ -5,8 +5,7 @@ from functools import cache
 import torch
 from torch.utils.checkpoint import checkpoint
 
-# Compatibility re-exports: use the unchanged upstream eager primitives only.
-# Keep local JS precision, stable NLA, dispatch and reduction policies below.
+# Keep the legacy JS precision, stable NLA and kernel dispatch below.
 from speculators.losses.eager import (
     ce_loss,
     kl_div_loss,
@@ -15,17 +14,14 @@ from speculators.losses.eager import (
     tv_loss,
 )
 from speculators.losses.utils import (
+    LossConfig,
     _parse_loss_config,
+    compound_loss,  # noqa: F401 -- Preserve the legacy public import path.
     dflash_loss_decay,
     dpace_loss_decay,  # noqa: F401 -- Preserve the legacy public import path.
     exp_loss_decay,  # noqa: F401 -- Preserve the legacy public import path.
+    reduce_masked_loss,
 )
-
-_EPS = 1e-5
-
-LossConfig = dict[
-    str, tuple[Callable[[torch.Tensor, torch.Tensor], torch.Tensor], float]
-]
 
 
 def compute_accuracy_single_step(
@@ -333,42 +329,6 @@ def select_metric_schema(
     return {key: value for key, value in metrics.items() if should_keep(key)}
 
 
-def compound_loss(
-    logits: torch.Tensor,
-    targets: torch.Tensor,
-    loss_mask: torch.Tensor,
-    pos_idx: torch.Tensor,
-    loss_config: LossConfig,
-    decay_fn: Callable[..., torch.Tensor] | None = None,
-) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-    """Compute a weighted sum of loss terms.
-
-    Each entry in *loss_config* maps a name to ``(loss_fn, weight)``; the
-    result is ``sum(weight * loss_function(logits, targets, ..., loss_fn))``
-    over all entries.
-
-    Returns the total loss and a dict of per-term (unweighted) scalar losses
-    keyed as ``"{name}_loss"``.  When the config contains a single term the
-    dict is empty (the overall loss already captures it).
-    """
-    total = torch.tensor(0.0, device=logits.device, dtype=torch.float32)
-    term_losses: dict[str, torch.Tensor] = {}
-    multi = len(loss_config) > 1
-    for name, (fn, weight) in loss_config.items():
-        term = loss_function(
-            logits,
-            targets,
-            loss_mask,
-            pos_idx,
-            loss_fn=fn,
-            decay_fn=decay_fn,
-        )
-        if multi:
-            term_losses[f"{name}_loss"] = term.detach()
-        total = total + weight * term
-    return total, term_losses
-
-
 def loss_function(
     logits: torch.Tensor,  # shape: [1, seq_len, draft_vocab_size]
     targets: torch.Tensor,  # shape: [1, seq_len, draft_vocab_size]
@@ -377,34 +337,8 @@ def loss_function(
     loss_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] = kl_div_loss,
     decay_fn: Callable[..., torch.Tensor] | None = None,
 ):
-    """Compute masked, optionally position-decayed training loss.
-
-    Args:
-        logits: Draft model logits.
-        targets: Target model logits.
-        loss_mask: Boolean mask selecting positions to include in the loss.
-        pos_idx: Position indices within each speculative block.
-        loss_fn: Per-position loss function (default: kl_div_loss).
-        decay_fn: Optional position-dependent decay weighting function.
-
-    Returns:
-        Scalar mean loss across the batch.
-    """
-    elementwise_loss = loss_fn(logits, targets)  # shape: [1, seq_len]
-
-    loss_mask = loss_mask.to(elementwise_loss.dtype)
-    elementwise_loss = elementwise_loss * loss_mask
-
-    if decay_fn is not None:
-        decay_mult = decay_fn(
-            pos_idx.to(elementwise_loss.dtype), elementwise_loss=elementwise_loss
-        )
-        elementwise_loss = elementwise_loss * decay_mult
-
-    denominator = loss_mask.sum(dim=1) + _EPS
-
-    batch_loss = torch.sum(elementwise_loss, dim=1) / denominator  # shape: [1]
-    return batch_loss.mean()  # shape: []
+    """Reduce per-position losses, using the legacy eager KL by default."""
+    return reduce_masked_loss(loss_fn(logits, targets), loss_mask, pos_idx, decay_fn)
 
 
 def compute_accepted_length_counts(

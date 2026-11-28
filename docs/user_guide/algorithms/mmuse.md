@@ -179,6 +179,27 @@ Unrelated checkpoint shape mismatches remain errors.
 
 ## Correction execution boundaries
 
+`correction_logit_feedback` defaults to `true`, including for older configs that
+omit it. For a fresh training ablation, pass `--no-correction-logit-feedback`
+(saved as `"correction_logit_feedback": false`). This skips previous-distribution
+softmax, `previous_logits_down` and `previous_logits_proj` in teacher forcing,
+static/online Selector conditioning and rollout. It also removes the reserved
+anchor's initial-logit requirement in the local offline evaluator. The previous
+token, Selector token feedback, Correction attention cache, output vocabulary
+projection and `correction_hidden_feedback` retain their own behavior. Disable
+hidden feedback separately with `--no-correction-hidden-feedback` if desired.
+
+The two inactive input projections remain in the state dict for strict loading
+of existing weights and consistent seeded initialization; they are frozen when
+logit feedback is disabled and do not get gradients or optimizer state. Existing
+weights can therefore be loaded with a copied config setting the flag to false
+for an inference ablation, but their predictions and acceptance rate may change.
+When training resumes from the same `--save-path` or via `--from-pretrained`,
+omitting the feedback flag inherits the saved value. An explicit conflicting
+value stops training before optimizer restoration. A separately
+implemented vLLM adapter must honor this flag too; changing this repository's
+config alone does not change that external execution path.
+
 `CausalCorrectionHead.forward` validates embeddings/positions and cache length,
 then hidden feedback, then previous-logit inputs. `correction_inputs.py` holds
 shape/presence checks without casting, encoding or mutating tensors. Head helpers
@@ -338,8 +359,16 @@ order. Loading diagnostics keep the same object and are returned only after thos
 hooks succeed. Errors still stop subsequent hooks; checkpoint keys, weight
 ownership and public arguments are unchanged.
 
-The existing `scripts/evaluate/dspark_offline_eval.py` and both debug probes accept
-DSpark and MMuse without renaming the scripts or changing baseline evaluation.
+The existing `scripts/evaluate/dspark_offline_eval.py` accepts DSpark, MMuse, and
+DFlash2; `dflash2_offline_eval.py` is another entry point for the same evaluator.
+The default output directory is `speculators_offline_eval` and shared progress
+labels say `draft`; the startup log reports the actual loaded model type. Script
+names and internal runner names remain compatibility entry points.
+Both debug probes also accept DSpark and MMuse.
+
+The Qwen3-8B trainer derives its default output directory from `SPECULATOR_TYPE`:
+`dspark` and `mmuse` use separate directories, and the legacy `muse` alias uses
+the MMuse directory. `OUTPUT_DIR` overrides that default for an existing run.
 
 Enhanced legacy **DSpark** configs are automatically migrated to the MMuse model
 identity with a warning. Tensor names and architecture settings are preserved;

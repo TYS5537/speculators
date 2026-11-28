@@ -90,6 +90,42 @@ class TestGitSha:
 
 
 class TestGitDiff:
+    def test_saved_patch_recreates_text_and_binary_changes(self, tmp_path: Path):
+        def git(*args: str):
+            subprocess.run(  # noqa: S603
+                ["git", "-c", "core.autocrlf=false", *args],  # noqa: S607
+                cwd=tmp_path,
+                check=True,
+                capture_output=True,
+            )
+
+        git("init", "--quiet")
+        source = tmp_path / "example.txt"
+        binary = tmp_path / "weights.bin"
+        source.write_bytes(b"first\r\nlast\n")
+        binary.write_bytes(b"\x00old")
+        git("add", "example.txt", "weights.bin")
+        git(
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "-qm",
+            "base",
+        )
+
+        updated_text = b"\xfffirst\r\nlast with spaces  \n"
+        updated_binary = b"\x00new"
+        source.write_bytes(updated_text)
+        binary.write_bytes(updated_binary)
+        patch_file = tmp_path / "speculators.patch"
+        atomic_write(patch_file, f"# repo: fixture\n{git_diff(tmp_path)}")
+        git("restore", ".")
+        git("apply", "--whitespace=nowarn", patch_file.name)
+        assert source.read_bytes() == updated_text
+        assert binary.read_bytes() == updated_binary
+
     def test_none_returns_empty(self):
         assert git_diff(None) == ""
 

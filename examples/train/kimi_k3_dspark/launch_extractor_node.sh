@@ -10,6 +10,8 @@ set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "$script_dir/../../.." && pwd)"
+run_name="${RUN_NAME:-kimi-k3-dspark}"
+run_dir="${RUN_DIR:-$repo_root/runs/kimi_k3_dspark/$run_name}"
 model_path="${MODEL_PATH:-moonshotai/Kimi-K3}"
 vllm_python="${VLLM_PYTHON:-python}"
 
@@ -63,6 +65,7 @@ fi
 echo "[$(hostname -s)] extractor rank=$node_rank/2 tp=8 iface=$fabric_iface"
 cd "$repo_root"
 exec "$vllm_python" scripts/launch_vllm.py "$model_path" \
+  --provenance-dir "$run_dir/checkpoints/target-${node_rank}" \
   --hidden-states-backend mooncake \
   --mooncake-master "$mooncake_master" \
   --mooncake-metadata-server P2PHANDSHAKE \

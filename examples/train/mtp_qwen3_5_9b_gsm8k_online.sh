@@ -35,6 +35,7 @@
 #   position 2: 61.70%
 
 set -euo pipefail
+source ./examples/train/common/vllm_server.sh
 
 # ============ Configuration ============
 MODEL="Qwen/Qwen3.5-9B"
@@ -61,23 +62,12 @@ TRAIN_GPU="1"
 # Step 1: Launch vLLM server in the background
 echo "=== Step 1: Launching vLLM server ==="
 CUDA_VISIBLE_DEVICES="$VLLM_GPU" python scripts/launch_vllm.py "$MODEL" \
+    --provenance-dir "$OUTPUT_DIR/checkpoints" \
     --target-layer-ids 32 \
     -- --port "$VLLM_PORT" &
 VLLM_PID=$!
-
-# Ensure vLLM is cleaned up on exit
-cleanup() {
-    echo "Stopping vLLM server..."
-    kill "$VLLM_PID" 2>/dev/null || true
-    wait "$VLLM_PID" 2>/dev/null || true
-}
-trap cleanup EXIT
-
-echo "Waiting for vLLM server to be ready..."
-until curl -sf "http://localhost:${VLLM_PORT}/health" > /dev/null 2>&1; do
-    sleep 2
-done
-echo "vLLM server ready."
+trap 'stop_vllm_server "$VLLM_PID"' EXIT
+wait_for_vllm_server "$VLLM_PORT"
 
 # Step 2: Download regenerated dataset and prepare data
 # The dataset holds natural-language conversations, so prepare-data needs the

@@ -10,10 +10,33 @@ import pytest
 
 from scripts import train
 from speculators.train import legacy_cli as cli
+from speculators.train.config import TrainConfig
 
 
 def _argv(*extra):
     return ["--verifier-name-or-path", "unused-verifier", *extra]
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_historical_boolean_spellings_survive_feedback_option(enabled):
+    prefix = "--" if enabled else "--no-"
+    args = _argv(
+        "--speculator-type",
+        "mmuse",
+        "--enable-correction-head",
+        f"{prefix}correction-l",
+        "--no-save-best",
+        "--no-fsdp-shard",
+    )
+    legacy = cli.parse_train_args(args)
+    typed = TrainConfig.resolve(args)
+    for config in (vars(legacy), typed.flatten()):
+        assert config["correction_lm_head_fusion"] is enabled
+        assert config["correction_logit_feedback"] is True
+        assert config["fsdp_shard"] is False
+        assert config["save_best"] is False
+    assert "correction_lm_head_fusion" in legacy._provided_model_config_dests
+    assert typed.provenance["correction_lm_head_fusion"] == "flag"
 
 
 @pytest.mark.parametrize(

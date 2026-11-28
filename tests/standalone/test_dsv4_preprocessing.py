@@ -6,6 +6,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from speculators_dsv4 import preprocessing as prep
 
@@ -33,6 +34,15 @@ class TextRenderer:
 
 
 class EncoderTests(unittest.TestCase):
+    def test_tokenizer_uses_preprocessing_http_client(self):
+        client = prep.TokenizationClient("http://localhost:8000")
+        tokenizer = prep.DSV4ServerTokenizer(client, "fixture", None)
+        with patch.object(client, "request", return_value={"tokens": [1], "count": 1}):
+            ids = tokenizer.apply_chat_template(
+                [{"role": "user", "content": "test"}], tokenize=True
+            )
+        self.assertEqual(ids, [1])
+
     def test_current_assistant_and_eos_only(self):
         encoder = prep.DSV4TrainingEncoder(TextRenderer())
         row = encoder.encode(

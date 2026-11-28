@@ -5,7 +5,7 @@ from typing import ClassVar
 import torch
 from transformers import PretrainedConfig
 
-from speculators.config import SpeculatorsConfig, VerifierConfig
+from speculators.config import SpeculatorsConfig
 from speculators.losses import LossConfig
 from speculators.model import SpeculatorModel
 from speculators.models.eagle3.core import Eagle3DraftModel
@@ -15,7 +15,6 @@ from speculators.models.peagle.config import PEagleSpeculatorConfig
 from speculators.models.peagle.data import generate_cod_sample_indices
 from speculators.models.peagle.metrics import compute_metrics
 from speculators.models.utils import conditional_torch_compile, resolve_target_layer_ids
-from speculators.proposals.greedy import GreedyTokenProposalConfig
 
 
 @SpeculatorModel.register("peagle")
@@ -251,17 +250,10 @@ class PEagleDraftModel(Eagle3DraftModel):
             norm_output=kwargs.get("norm_output", False),
             eagle_aux_hidden_state_layer_ids=target_layer_ids,
             mask_token_id=kwargs.get("mask_token_id"),
-            speculators_config=SpeculatorsConfig(
+            speculators_config=SpeculatorsConfig.greedy_for_verifier(
                 algorithm="peagle",
-                proposal_methods=[
-                    GreedyTokenProposalConfig(
-                        speculative_tokens=kwargs.get("num_depths", 8),
-                    )
-                ],
-                default_proposal_method="greedy",
-                verifier=VerifierConfig.from_pretrained(
-                    kwargs["verifier_name_or_path"]
-                ),
+                speculative_tokens=kwargs.get("num_depths", 8),
+                verifier_name_or_path=kwargs["verifier_name_or_path"],
             ),
         )
 

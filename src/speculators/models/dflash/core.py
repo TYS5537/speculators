@@ -291,13 +291,7 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         """
         _reject_enhanced_baseline_features(algorithm, kwargs)
 
-        from speculators.config import (  # noqa: PLC0415
-            SpeculatorsConfig,
-            VerifierConfig,
-        )
-        from speculators.proposals.greedy import (  # noqa: PLC0415
-            GreedyTokenProposalConfig,
-        )
+        from speculators.config import SpeculatorsConfig  # noqa: PLC0415
 
         target_layer_ids = resolve_target_layer_ids(
             kwargs.get("target_layer_ids"), kwargs["verifier_name_or_path"]
@@ -332,15 +326,10 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             "mask_token_id": kwargs.get("mask_token_id"),
             "sliding_window_non_causal": kwargs.get("sliding_window_non_causal", False),
             "sample_from_anchor": sample_from_anchor,
-            "speculators_config": SpeculatorsConfig(
+            "speculators_config": SpeculatorsConfig.greedy_for_verifier(
                 algorithm=algorithm,
-                proposal_methods=[
-                    GreedyTokenProposalConfig(speculative_tokens=speculative_tokens)
-                ],
-                default_proposal_method="greedy",
-                verifier=VerifierConfig.from_pretrained(
-                    kwargs["verifier_name_or_path"]
-                ),
+                speculative_tokens=speculative_tokens,
+                verifier_name_or_path=kwargs["verifier_name_or_path"],
             ),
         }
 

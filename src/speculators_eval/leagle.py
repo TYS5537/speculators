@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 
 from speculators_eval import data, parallel, provenance, reporting
+from speculators_eval.cli import LEAGLE_OPTIMIZATIONS
 from speculators_eval.diagnostics import capture_sample_failure
 from speculators_eval.progress import WorkerProgress
 
@@ -81,48 +82,18 @@ def build_parser():
         help="Candidate vocabulary count for exact rescoring; defaults to 128 for "
         "SVD or the trained checkpoint value (not draft length)",
     )
-    parser.add_argument(
-        "--leagle-sparse-candidates",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Experimental compact candidate sampling and exact sparse-q "
-        "rejection correction",
-    )
-    parser.add_argument(
-        "--leagle-static-kv",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Experimental request-local preallocated LEAGLE prefix/rollout KV buffers",
-    )
-    parser.add_argument(
-        "--leagle-reuse-rollout-buffers",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Experimental reuse of rollout buffer storage across rounds; "
-        "requires --leagle-static-kv and verified-prefix KV reuse",
-    )
+    for name, help_text in LEAGLE_OPTIMIZATIONS.items():
+        parser.add_argument(
+            "--leagle-" + name.replace("_", "-"),
+            action=argparse.BooleanOptionalAction,
+            default=False,
+            help=help_text,
+        )
     parser.add_argument(
         "--check-greedy",
         action="store_true",
         help="Audit every output against target-only HF greedy generation (extra work)",
     )
-    for flag, help_text in (
-        ("leagle-static-target-kv", "Preallocated target KV with speculative rollback"),
-        (
-            "leagle-selective-target-hidden-states",
-            "Capture only the required Qwen3 target states",
-        ),
-        (
-            "leagle-share-output-head",
-            "Share identical frozen draft/teacher output weights",
-        ),
-    ):
-        parser.add_argument(
-            "--" + flag,
-            action=argparse.BooleanOptionalAction,
-            default=False,
-            help=help_text,
-        )
     parser.add_argument(
         "--ascend-devices",
         help="Sample-parallel NPU IDs, e.g. 0,1,2,3; each device holds both models",
@@ -288,16 +259,9 @@ def candidate_head_settings(args, config=None):
     }
 
 
-def optimization_settings(args, config=None):
+def optimization_settings(args, config=None, *, head_settings=None):
     settings = {
-        "sparse_candidates": getattr(args, "leagle_sparse_candidates", False),
-        "static_kv": getattr(args, "leagle_static_kv", False),
-        "reuse_rollout_buffers": getattr(args, "leagle_reuse_rollout_buffers", False),
-        "static_target_kv": getattr(args, "leagle_static_target_kv", False),
-        "selective_target_hidden_states": getattr(
-            args, "leagle_selective_target_hidden_states", False
-        ),
-        "share_output_head": getattr(args, "leagle_share_output_head", False),
+        name: getattr(args, f"leagle_{name}", False) for name in LEAGLE_OPTIMIZATIONS
     }
     if settings["reuse_rollout_buffers"] and (
         not settings["static_kv"] or getattr(args, "no_draft_kv_reuse", False)
@@ -311,16 +275,13 @@ def optimization_settings(args, config=None):
             raise ValueError(
                 "LEAGLE inference optimizations cannot be enabled for EAGLE3"
             )
-        if (
-            settings["sparse_candidates"]
-            and not candidate_head_settings(args, config)["enabled"]
-        ):
-            raise ValueError("Sparse candidates require an enabled candidate head")
-        if (
-            settings["sparse_candidates"]
-            and not candidate_head_settings(args, config)["rerank"]
-        ):
-            raise ValueError("Sparse candidates require candidate reranking")
+        if settings["sparse_candidates"]:
+            if head_settings is None:
+                head_settings = candidate_head_settings(args, config)
+            if not head_settings["enabled"]:
+                raise ValueError("Sparse candidates require an enabled candidate head")
+            if not head_settings["rerank"]:
+                raise ValueError("Sparse candidates require candidate reranking")
     return settings
 
 
@@ -358,8 +319,11 @@ def load_models(args):
     config = SpeculatorModelConfig.from_pretrained(args.draft_model)
     if config.speculators_model_type not in ("leagle", "eagle3"):
         raise ValueError("This entrypoint requires an EAGLE3 or LEAGLE checkpoint")
-    head_settings = candidate_head_settings(args, config.to_dict())
-    optimizations = optimization_settings(args, config.to_dict())
+    draft_config = config.to_dict()
+    head_settings = candidate_head_settings(args, draft_config)
+    optimizations = optimization_settings(
+        args, draft_config, head_settings=head_settings
+    )
     config.speculators_config.verifier.name_or_path = args.verifier_model
     config.transformer_layer_config._attn_implementation = args.draft_attn_impl  # noqa: SLF001
     target = (
@@ -448,6 +412,7 @@ def save_provenance(args, draft_config=None, *, argv=None, persistent=False):
     config_path = Path(args.draft_model) / "config.json"
     if config is None and config_path.is_file():
         config = json.loads(config_path.read_text(encoding="utf-8"))
+    head_settings = candidate_head_settings(args, config)
     metadata = {
         "proposal": (
             "single-chain-sampling" if args.temperature > 0 else "single-chain-greedy"
@@ -458,8 +423,10 @@ def save_provenance(args, draft_config=None, *, argv=None, persistent=False):
             else "HF full-attention target with KV rollback"
         ),
         "target_kv_reuse": True,
-        "candidate_head": candidate_head_settings(args, config),
-        "experimental_optimizations": optimization_settings(args, config),
+        "candidate_head": head_settings,
+        "experimental_optimizations": optimization_settings(
+            args, config, head_settings=head_settings
+        ),
         "draft_kv_reuse_between_rounds": not args.no_draft_kv_reuse,
         "draft_cache_policy": (
             "rebuild-each-round" if args.no_draft_kv_reuse else "verified-prefix-only"
@@ -485,7 +452,7 @@ def save_provenance(args, draft_config=None, *, argv=None, persistent=False):
         ),
     }
     if draft_config is not None:
-        metadata["draft_config"] = draft_config.to_dict()
+        metadata["draft_config"] = config
         metadata["algorithm"] = draft_config.speculators_model_type
     if argv is None:
         provenance.write_eval_provenance(args, metadata)
