@@ -6,6 +6,7 @@ import torch
 from torch.utils.checkpoint import checkpoint
 
 from speculators.losses.utils import exp_loss_decay, reduce_masked_loss
+from speculators.models.leagle.training import trajectory_targets
 
 
 class LoopHiddenAlignment:
@@ -18,7 +19,7 @@ class LoopHiddenAlignment:
     main output loss, and are never projected through the vocabulary head here.
     """
 
-    def __init__(self, model, teacher, docs, valid, decay):
+    def __init__(self, model, teacher, docs, valid, decay, anchor_indices=None):
         if teacher.shape[:2] != docs.shape or teacher.shape[-1] != model.hidden_size:
             raise ValueError(
                 "Loop HS teacher states must match sequence and hidden size"
@@ -26,6 +27,7 @@ class LoopHiddenAlignment:
         self.norm = model.norm
         self.teacher = teacher.detach()
         self.docs, self.valid = docs, valid
+        self.anchor_indices = anchor_indices
         self.decay = decay
         self.loop_count = model.config.loop_supervision_count
         self.checkpoint = model.activation_checkpointing
@@ -45,13 +47,15 @@ class LoopHiddenAlignment:
         )
 
     def add(self, hidden, step):
-        width = hidden.shape[1] - step
-        if width <= 0:
+        rows, mask = trajectory_targets(
+            self.docs, self.valid, self.anchor_indices, step
+        )
+        width = mask.shape[1]
+        if not width:
             return
         # Identical alignment to the main TTT objective: shift teacher/mask,
         # retain the draft start, and exclude cross-document/padding positions.
-        mask = self.valid[:, step:] & (self.docs[:, step:] == self.docs[:, :width])
-        arguments = (hidden[:, :width], self.teacher[:, step:], mask, step)
+        arguments = (hidden[:, :width], self.teacher[:, rows], mask, step)
         value = (
             checkpoint(
                 self._loss,

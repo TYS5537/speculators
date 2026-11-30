@@ -78,14 +78,15 @@ class EagleTrainingMetrics:
         self.update_aligned(draft_ids, target_ids, overlap, step)
 
     @torch.no_grad()
-    def update_aligned(self, draft_ids, target_ids, overlap, step):
+    def update_aligned(self, draft_ids, target_ids, overlap, step, *, valid=None):
         """Accept per-position summaries from a streamed output head."""
-        length = self.valid.shape[1] - step
-        valid = (
-            self.valid[:, :length]
-            & self.valid[:, step:]
-            & (self.document_ids[:, :length] == self.document_ids[:, step:])
-        )
+        length = draft_ids.shape[1]
+        if valid is None:
+            valid = (
+                self.valid[:, :length]
+                & self.valid[:, step:]
+                & (self.document_ids[:, :length] == self.document_ids[:, step:])
+            )
         correct = (draft_ids == target_ids) & valid
         correct_count = correct.sum(dtype=torch.float32)
         total = valid.sum(dtype=torch.float32)

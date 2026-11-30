@@ -108,8 +108,8 @@ _LEGACY_HELP = {
     "epochs": "Training epochs (default: 20; DSpark paper default: 10).",
     "num_layers": "Draft decoder layers (default: 1; DSpark paper default: 5).",
     "block_size": "Draft block size (default: 8; DSpark paper default: 7).",
-    "max_anchors": "Maximum anchor positions for DFlash, DSpark, "
-    "and P-EAGLE training (default: 3072).",
+    "max_anchors": "Maximum training anchors per pack. LEAGLE defaults to 0 "
+    "(all positions). DFlash-family and P-EAGLE default to 3072.",
     "loss_fn": "Loss function specification. Pass a name for a single loss "
     "(kl_div, rkl, jsd, ce, tv, nla, lk_hybrid) or a JSON dict for a weighted "
     'combination, e.g. \'{"ce": 0.1, "tv": 0.9}\'. The DSpark default '
@@ -250,8 +250,11 @@ def _apply_training_defaults(args: argparse.Namespace, provided: set[str]) -> No
 
 
 def _apply_leagle_defaults(args: argparse.Namespace, provided: set[str]) -> None:
-    if args.speculator_type == "leagle" and "ttt_steps" not in provided:
-        args.ttt_steps = 7
+    if args.speculator_type == "leagle":
+        if "ttt_steps" not in provided:
+            args.ttt_steps = 7
+        if "max_anchors" not in provided:
+            args.max_anchors = 0
 
 
 def _validate_leagle_args(parser, args) -> None:
@@ -327,6 +330,8 @@ def _validate_training_args(
 ) -> None:
     """Validate initialized arguments in the established CLI error order."""
     validate_draft_init_args(parser, args, provided)
+    if args.max_anchors < 0:
+        parser.error("--max-anchors must be nonnegative")
     _validate_leagle_args(parser, args)
     resolve_loss_config(args.loss_fn)
     if args.speculator_type == "dflash2":
@@ -394,6 +399,7 @@ def finalize_train_args(
     # optional architecture extensions remain explicit opt-ins.
     dspark_default_dests = {
         "ttt_steps",
+        "max_anchors",
         "block_size",
         "dflash_decay_gamma",
         "epochs",

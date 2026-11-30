@@ -106,6 +106,8 @@ torchrun --standalone --nproc_per_node=4 -m speculators.train \
 
 - **`--total-seq-len`** (int, default: `8192`) Maximum total sequence length for training batches. Note: samples will be packed into batches with total combined sequence length `{total-seq-len}`.
 
+- **`--max-anchors`** sets the maximum number of trajectory starts per pack. LEAGLE defaults to `0` (all positions). A positive value samples supervised starts without replacement during training and uses repeatable samples during validation. The Qwen3-4B LEAGLE launcher sets `512`. DFlash-family and P-EAGLE defaults are `512` for the upstream recipe and `3072` for the legacy recipe.
+
 ### Vocabulary Mapping Arguments
 
 - **`--draft-vocab-size`** (int, default: `None`) Vocabulary size for the draft model. If not specified and no vocab mapping files are provided, uses full verifier vocabulary.
@@ -201,8 +203,6 @@ torchrun --standalone --nproc_per_node=4 -m speculators.train \
 - **`--block-size`** (int, default: `16` for dflash, `8` otherwise) Block size for DFlash-family models.
 
 - **`--sample-from-anchor`** / **`--no-sample-from-anchor`** (bool, default: algorithm-specific) Whether to sample from the anchor position. `True`: sample from anchor and all mask positions (default for dspark, produces block_size tokens). `False`: anchor is bonus token (default for dflash/dflash2, produces block_size-1 tokens).
-
-- **`--max-anchors`** (int, default: `512`) Maximum anchor positions for DFlash-family and P-EAGLE training.
 
 - **`--dflash-decay-gamma`** (float, default: `4.0`) Decay gamma for DFlash-family loss weighting.
 

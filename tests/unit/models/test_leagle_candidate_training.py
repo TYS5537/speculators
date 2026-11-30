@@ -62,8 +62,9 @@ def test_initialization_preserves_all_source_weights_and_rng(reduced, initializa
 
 @pytest.mark.parametrize("recompute", [False, True])
 @pytest.mark.parametrize("stride", [1, 3])
+@pytest.mark.parametrize("sampled", [False, True])
 def test_candidate_loss_and_gradients_match_independent_native_reference(
-    recompute, stride
+    recompute, stride, sampled
 ):
     model = stage_two(initialization="random")
     inputs = packed_batch()
@@ -80,16 +81,22 @@ def test_candidate_loss_and_gradients_match_independent_native_reference(
         return_predictions=False,
         candidate_head_train_stride=stride,
         leagle_candidate_backward_recompute=recompute,
+        max_anchors=9 if sampled else None,
     )
     hook.remove()
     head = copy.deepcopy(model.candidate_head)
     valid = (inputs["document_ids"] >= 0) & inputs["loss_mask"].bool()
+    starts = (
+        valid[0].nonzero(as_tuple=True)[0] if sampled else torch.arange(valid.shape[1])
+    )
     expected = torch.zeros(())
     total = 0
     for step, value in enumerate(hidden):
-        width = value.shape[1] - step
-        mask = valid[:, :width] & valid[:, step:]
-        mask &= inputs["document_ids"][:, :width] == inputs["document_ids"][:, step:]
+        selected = starts[starts + step < valid.shape[1]]
+        width = selected.numel()
+        mask = valid[:, selected] & valid[:, selected + step]
+        docs = inputs["document_ids"]
+        mask &= docs[:, selected] == docs[:, selected + step]
         mask = select_candidate_positions(mask, stride, step)
         coarse = head.coarse_logits(value[:, :width])
         teacher = value[:, :width] @ model.lm_head.weight.T

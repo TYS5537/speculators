@@ -37,6 +37,7 @@ TRAIN_NPUS="${TRAIN_NPUS:-2,3,4,5,6,7}"
 
 # Keep the existing 700k data/packing budget, with the requested five epochs.
 SEQ_LENGTH="${SEQ_LENGTH:-3072}"
+MAX_ANCHORS="${MAX_ANCHORS:-}" # Empty: 512 on a new run, saved budget on resume. 0 uses all positions.
 EPOCHS="${EPOCHS:-5}"
 SEED="${SEED:-42}"
 TRAIN_DATA_RATIO="${TRAIN_DATA_RATIO:-0.9}"
@@ -275,6 +276,9 @@ else
     if [[ "$ACTIVATION_CHECKPOINTING" == 1 ]]; then TRAIN_ARGS+=(--activation-checkpointing); fi
 fi
 # Use this checkout and the selected Python environment for every worker.
+if [[ "$RESUME" == 0 || -n "$MAX_ANCHORS" ]]; then
+    TRAIN_ARGS+=(--max-anchors "${MAX_ANCHORS:-512}")
+fi
 if [[ -n "$PROFILE_FREQ" ]]; then
     if [[ ! "$PROFILE_FREQ" =~ ^[0-9]+$ ]]; then
         echo "PROFILE_FREQ must be empty or a nonnegative integer." >&2; exit 2

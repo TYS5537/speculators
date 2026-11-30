@@ -1,9 +1,14 @@
 """Supervision, candidate distillation and metrics for one LEAGLE forward."""
 
+from functools import partial
+
 import torch
 
-from speculators.losses import kl_div_loss
-from speculators.models.eagle3.metrics import EagleTrainingMetrics, compute_metrics
+from speculators.losses import compound_loss, exp_loss_decay, kl_div_loss
+from speculators.models.eagle3.metrics import (
+    EagleTrainingMetrics,
+    _distribution_overlap,
+)
 from speculators.models.leagle.chunked_loss import (
     chunked_training_step,
     predict_chunks,
@@ -15,7 +20,7 @@ from speculators.models.leagle.masked_loss import masked_training_step
 from speculators.models.leagle.output_head import training_output_weights
 from speculators.models.leagle.shared_loss import CandidateTeacher
 from speculators.models.leagle.teacher_cache import TeacherCache, validate_teacher_cache
-from speculators.models.leagle.training import TVOverlapProbe
+from speculators.models.leagle.training import TVOverlapProbe, trajectory_targets
 
 
 def select_candidate_positions(mask, stride, step):
@@ -59,8 +64,10 @@ class TrainingObjective:
         candidate_train_stride=1,
         loop_hs_loss=False,
         loop_hs_loss_weight=0.1,
+        anchor_indices=None,
     ):
         self.model, self.docs, self.decay = model, docs, decay
+        self.anchor_indices = anchor_indices
         # Combining CE/TV adjoints before a low-precision cast changes gradients.
         # Keep native loss kernels in BF16/FP16, including FP32-input autocast.
         self.shared_normalization = shared_normalization and supports_fp32_head(
@@ -96,7 +103,13 @@ class TrainingObjective:
         self.valid = docs >= 0
         if mask is not None:
             self.valid = self.valid & mask.bool()
-        self.metrics = EagleTrainingMetrics(docs, mask, steps) if collect else None
+        starts = slice(None) if anchor_indices is None else anchor_indices
+        self.valid_starts = self.valid[:, starts]
+        self.metrics = (
+            EagleTrainingMetrics(docs[:, starts], self.valid_starts, steps)
+            if collect
+            else None
+        )
         if chunk_size:
             validate_chunked_loss(self.loss_config)
         if shared_normalization or stream_main_loss:
@@ -108,12 +121,21 @@ class TrainingObjective:
             raise ValueError("Streaming main loss requires frozen output matrices")
         self.loop_hs_weight = loop_hs_loss_weight
         self.loop_hs = None
+        self.compact_target_indices = None
+        cache_mask = self.valid
         with torch.no_grad():
             self.targets = model.verifier_norm(teacher_hidden)
             if loop_hs_loss and loop_hs_loss_weight > 0 and model.config.num_loops > 1:
                 self.loop_hs = LoopHiddenAlignment(
-                    model, self.targets, docs, self.valid, decay
+                    model, self.targets, docs, self.valid, decay, anchor_indices
                 )
+            if anchor_indices is not None and (not chunk_size or teacher_cache_mb):
+                # Dense and cached projections only visit the union of sampled spans.
+                offsets = torch.arange(min(steps, docs.shape[1]), device=docs.device)
+                rows = (anchor_indices + offsets[:, None]).clamp(max=docs.shape[1] - 1)
+                unique, self.compact_target_indices = rows.unique(return_inverse=True)
+                self.targets = self.targets[:, unique]
+                cache_mask = self.valid[:, unique]
             if not chunk_size:
                 self.targets = model.verifier_lm_head(self.targets)
         self.teacher_cache = None
@@ -124,7 +146,7 @@ class TrainingObjective:
                 self.teacher_weight,
                 budget_bytes=teacher_cache_mb * 1024 * 1024,
                 chunk_size=chunk_size,
-                priority_mask=self.valid if cache_supervised else None,
+                priority_mask=cache_mask if cache_supervised else None,
                 shared_normalization=self.shared_normalization,
                 cache_indices=cache_teacher_indices,
             )
@@ -138,7 +160,7 @@ class TrainingObjective:
             self.loss_config = self.probe.loss_config
 
     def step(self, logits, hidden, step):
-        if step >= hidden.shape[1]:
+        if step >= self.docs.shape[1]:
             if not self.need_predictions:
                 return None
             return (
@@ -148,19 +170,22 @@ class TrainingObjective:
                 if logits is None
                 else logits.argmax(-1)
             )
-        mask = self.valid.clone()
-        if step:
-            mask[:, step:] &= self.docs[:, step:] == self.docs[:, :-step]
-        width = hidden.shape[1] - step
+        rows, mask = trajectory_targets(
+            self.docs, self.valid, self.anchor_indices, step
+        )
+        if self.compact_target_indices is not None:
+            rows = self.compact_target_indices[step]
+        width = mask.shape[1]
+        self.step_metric_mask = self.valid_starts[:, :width] & mask
         self.step_candidate_mask = select_candidate_positions(
-            self.valid[:, :width] & mask[:, step:], self.candidate_train_stride, step
+            self.step_metric_mask, self.candidate_train_stride, step
         )
         ids, loss = (
-            masked_training_step(self, hidden, step, mask)
+            masked_training_step(self, hidden, step, mask, rows)
             if self.masked_head
-            else chunked_training_step(self, hidden, step, mask)
+            else chunked_training_step(self, hidden, step, mask, rows)
             if self.chunk_size
-            else self._dense_step(logits, hidden, step, mask)
+            else self._dense_step(logits, hidden, step, mask, rows)
         )
         self.loss = self.loss + loss
         if self.candidate_backward_recompute:
@@ -188,30 +213,32 @@ class TrainingObjective:
             self._record_candidate(counts)
         return ids
 
-    def _dense_step(self, logits, hidden, step, mask):
+    def _dense_step(self, logits, hidden, step, mask, rows):
         ids = (
             logits.argmax(-1) if self.need_predictions or self.collect_metrics else None
         )
-        loss, _ = compute_metrics(
-            logits,
-            self.targets,
+        width = mask.shape[1]
+        aligned = logits[:, :width]
+        targets = self.targets[:, rows]
+        loss, _ = compound_loss(
+            aligned,
+            targets,
             mask,
-            None,
-            step,
-            self.decay,
+            torch.full_like(mask, step, dtype=torch.long),
             loss_config=self.loss_config,
-            collect_metrics=False,
+            decay_fn=partial(exp_loss_decay, gamma=self.decay),
         )
         if self.metrics is not None:
-            self.metrics.update(
-                logits,
-                self.targets,
+            overlap = self.probe.overlap
+            if overlap is None:
+                overlap = _distribution_overlap(aligned, targets)
+            self.metrics.update_aligned(
+                ids[:, :width],
+                self.target_ids[:, rows],
+                overlap,
                 step,
-                draft_ids=ids,
-                target_ids=self.target_ids,
-                overlap=self.probe.overlap,
+                valid=self.step_metric_mask,
             )
-        width = hidden.shape[1] - step
         self.add_candidate(
             hidden[:, :width],
             logits[:, :width],

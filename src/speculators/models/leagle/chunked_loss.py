@@ -149,14 +149,17 @@ def predict_chunks(hidden, weight, chunk_size, down_weight=None):
     )
 
 
-def chunked_training_step(objective, hidden, step, step_mask):
-    width = hidden.shape[1] - step
+def chunked_training_step(objective, hidden, step, mask, rows):
+    width = mask.shape[1]
+    indices = None if isinstance(rows, slice) else rows
     plans = (
-        objective.teacher_cache.plan_chunks(width, objective.chunk_size, start=step)
+        objective.teacher_cache.plan_chunks(
+            width, objective.chunk_size, start=step, indices=indices
+        )
         if objective.teacher_cache is not None
         else None
     )
-    gradients = main_head_gradients(objective, hidden, step, step_mask[:, step:])
+    gradients = main_head_gradients(objective, hidden, step, mask)
     parts = [[] for _ in objective.loss_config]
     predictions, target_ids, overlaps = [], [], []
     candidate_mask = objective.step_candidate_mask
@@ -173,11 +176,18 @@ def chunked_training_step(objective, hidden, step, step_mask):
     )
     for start in range(0, width, objective.chunk_size):
         end = min(start + objective.chunk_size, width)
+        target_indices = indices[start:end] if indices is not None else None
+        teacher_rows = (
+            slice(start + step, end + step)
+            if target_indices is None
+            else target_indices
+        )
         project = (
             partial(
                 function,
                 teacher_cache=objective.teacher_cache,
                 target_start=start + step,
+                target_indices=target_indices,
                 teacher_plan=plans[start // objective.chunk_size]
                 if plans is not None
                 else None,
@@ -187,7 +197,7 @@ def chunked_training_step(objective, hidden, step, step_mask):
         )
         arguments = (
             hidden[:, start:end],
-            objective.targets[:, start + step : end + step],
+            objective.targets[:, teacher_rows],
             objective.draft_weight,
             objective.teacher_weight,
             objective.down_weight,
@@ -223,8 +233,9 @@ def chunked_training_step(objective, hidden, step, step_mask):
             torch.cat(target_ids, dim=1),
             torch.cat(overlaps, dim=1),
             step,
+            valid=objective.step_metric_mask,
         )
-    if step and objective.need_predictions:
+    if width < hidden.shape[1] and objective.need_predictions:
         predictions.append(
             predict_chunks(
                 hidden[:, width:],
@@ -233,9 +244,7 @@ def chunked_training_step(objective, hidden, step, step_mask):
                 objective.down_weight,
             )
         )
-    loss = _reduce_terms(
-        parts, objective.loss_config, step_mask[:, step:], step, objective.decay
-    )
+    loss = _reduce_terms(parts, objective.loss_config, mask, step, objective.decay)
     if gradients is not None:
         loss = gradients.attach(loss)
     return (

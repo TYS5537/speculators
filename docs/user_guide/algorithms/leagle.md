@@ -81,6 +81,10 @@ NUM_LAYERS=1 NUM_LOOPS=3 LOOP_MODE=ffn bash examples/train/leagle_qwen3_4b_700k/
 
 Qwen3-4B 预设的所有 draft 层使用 full causal attention。脚本根据 `NUM_LAYERS` 自动生成 `--full-attention-indices 0 ... D-1`，每次 loop 复用相同设置。注意力覆盖完整的可见前缀；未来目标特征、其他文档和其他训练轨迹仍然不可见。
 
+Qwen3-4B 脚本新训练默认 `MAX_ANCHORS=512`。每个 pack 从移位后有监督的非 padding 位置中无放回随机抽取最多 512 个起点，所有 TTT 步复用这些起点。每条轨迹都能读取原有的 target 前缀。文档末尾也可以作为起点，后续步只监督同一文档内且目标位置有监督的预测。验证使用相同上限与独立的固定种子，同一批输入会得到相同的起点。
+
+使用 `MAX_ANCHORS=0` 可恢复全位置训练和验证。直接使用训练 CLI 时，LEAGLE 的 `--max-anchors` 默认值为 `0`，YAML 对应字段为 `train.data.max_anchors`。脚本续训时沿用保存的设置，显式传入 `MAX_ANCHORS` 可以覆盖。
+
 ### 普通 EAGLE-3 与 LEAGLE 的首轮对照
 
 每个实验分别使用一份 `server.sh` 和一份 `train.sh`。先在一个终端启动目标服务，看到 ready 后，在另一个终端启动训练。服务脚本在前台运行；训练脚本内部使用 `nohup` 后台启动训练，并打印 PID 和日志路径。训练退出不会停止目标服务；停止服务时在服务终端按 Ctrl+C。
@@ -94,6 +98,7 @@ Qwen3-4B 预设的所有 draft 层使用 full causal attention。脚本根据 `N
 | Adam betas        | `(0.9, 0.95)` | `(0.9, 0.999)`           |
 | Weight decay      | `0`           | `0`                      |
 | 梯度裁剪 max norm | `0.5`         | `1.0`                    |
+| 每个 pack 的训练起点 | 全位置        | 随机抽取最多 512 个      |
 | Loss              | KL            | `0.1 CE + 0.9 TV`        |
 | Loss 实现         | `eager`       | `legacy`，与 DSpark 相同 |
 | LR scheduler      | linear        | cosine                   |
@@ -730,7 +735,7 @@ YAML 中对应字段放在 `draft` 组。低秩主输出模式沿用原生 autog
 
 需要保留「低秩粗筛 → top-k → 原始 W 行精算」时，可以保留完整头主监督，并减少候选辅助监督的位置数：`CANDIDATE_HEAD=1 CANDIDATE_RERANK=1 CANDIDATE_HEAD_TRAIN_STRIDE=8`。默认 `1` 保留全部位置；`8` 在每个 TTT 步的有效候选位置中每隔 8 个取一个，并随 TTT 步轮换起点。有效位置已排除 padding、跨文档预测和无监督位置；非空的短步至少取一个。抽样不使用随机数，不改变主干的 mask、主 loss 或独立梯度裁剪。辅助 KL 按本步实际抽取的位置数归一化，保留原 loss 权重。流式和反向重算两条候选路径都会跳过未抽取位置的低秩投影，空监督进程保留零参数梯度，支持 DDP/FSDP。
 
-这是改变候选训练数据量的可选实验，不是与全量 KL 等价的数值优化；SAFE / NUMERICAL 不会自动启用或覆盖它。候选召回率和接受长度可能变化。训练日志里的 `candidate_kl` / `candidate_recall` 对应抽取的位置，主干指标仍覆盖全部有效位置；验证始终使用全量候选监督，保持验证 loss 和 `checkpoint_best` 的比较口径。该参数只保存在 `run.yaml` 的 `draft` 组及训练命令中，不写入模型 `config.json`，不影响推理开关。续训可显式设为 `1` 恢复全量，空值继承保存配置；低秩主输出模式没有辅助 KL，不接受大于 1 的候选训练间隔。
+这是改变候选训练数据量的可选实验，不是与全量 KL 等价的数值优化；SAFE / NUMERICAL 不会自动启用或覆盖它。候选召回率和接受长度可能变化。训练日志里的 `candidate_kl` / `candidate_recall` 对应按间隔选中的位置。主干指标覆盖本次起草轨迹中的全部有效位置。验证的候选训练间隔固定为 1，设置 `MAX_ANCHORS` 时，验证 loss 和 `checkpoint_best` 使用固定抽中的轨迹。该参数只保存在 `run.yaml` 的 `draft` 组及训练命令中，不写入模型 `config.json`，不影响推理开关。续训可显式设为 `1` 恢复全量，空值继承保存配置；低秩主输出模式没有辅助 KL，不接受大于 1 的候选训练间隔。
 
 长序列下，间隔 8 将候选投影、KL 和相关梯度的 token 工作量减少到约 1/8；主干、target 输出、主 loss、固定参数梯度缓冲和通信仍保留。实际提速还取决于分块大小和设备利用率，不能据此承诺整步提速 8 倍或达到 MMuse 的耗时。改变 chunk 大小只改变执行方式，改变 train stride 则减少监督，两者独立。
 

@@ -184,7 +184,12 @@ def test_sequence_tail_and_empty_supervision(empty):
 
 @pytest.mark.parametrize("low_rank", [False, True])
 @pytest.mark.parametrize("reduced", [False, True])
-def test_existing_optimized_losses_and_candidate_modes(low_rank, reduced):
+@pytest.mark.parametrize(
+    ("anchor_limit", "masked"), [(None, True), (2, True), (2, False)]
+)
+def test_existing_optimized_losses_and_candidate_modes(
+    low_rank, reduced, anchor_limit, masked
+):
     reference = make_model(
         layers=1,
         loops=3,
@@ -196,14 +201,18 @@ def test_existing_optimized_losses_and_candidate_modes(low_rank, reduced):
     model = copy.deepcopy(reference)
     model.set_activation_checkpointing(True)
     data = inputs()
-    expected = reference(**data, **settings(leagle_loop_hs_loss=True))
+    with torch.random.fork_rng(devices=[]):
+        expected = reference(
+            **data, **settings(leagle_loop_hs_loss=True, max_anchors=anchor_limit)
+        )
     actual = model(
         **data,
         **settings(
             leagle_loop_hs_loss=True,
             leagle_reuse_training_kv=True,
             leagle_chunked_loss=True,
-            leagle_masked_head=True,
+            leagle_masked_head=masked,
+            max_anchors=anchor_limit,
             leagle_teacher_cache=True,
             leagle_teacher_cache_mb=1,
             leagle_loss_chunk_size=2,
@@ -239,6 +248,29 @@ def test_intermediate_alignment_is_averaged_and_does_not_detach_student():
     assert hidden.grad.norm() > 0
     assert model.norm.weight.grad is not None
     assert data["verifier_last_hidden_states"].grad is None
+
+
+def test_sampled_loop_hidden_targets_follow_the_original_documents():
+    model = make_model(layers=1, loops=2)
+    data = inputs(length=8)
+    docs = torch.tensor([[0, 0, 0, 0, 0, 1, 1, -1]])
+    valid = docs >= 0
+    valid[:, 2] = False
+    teacher = model.verifier_norm(data["verifier_last_hidden_states"])
+    objective = LoopHiddenAlignment(
+        model, teacher, docs, valid, decay=0.7, anchor_indices=torch.tensor([1, 5])
+    )
+    # The first trajectory resumes supervision past a masked teacher token.
+    # The second trajectory ends after the second token in its document.
+    expected = torch.zeros(())
+    for step, (lanes, targets) in enumerate(
+        [([0, 1], [1, 5]), ([1], [6]), ([0], [3]), ([0], [4])]
+    ):
+        hidden = torch.randn(1, 2, model.hidden_size, requires_grad=True)
+        objective.add(hidden, step)
+        error = (model.norm(hidden[:, lanes]) - teacher[:, targets].detach()).square()
+        expected = expected + error.mean(-1).sum() / (len(lanes) + 1e-5) * 0.7**step
+    torch.testing.assert_close(objective.loss, expected)
 
 
 def test_metrics_can_be_disabled_without_changing_loss_or_gradients():

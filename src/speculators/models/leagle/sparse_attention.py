@@ -49,18 +49,34 @@ class TrajectoryAttention:
     window: int | None
     chunk_size: int
     mask_cache: TrajectoryMaskCache | None = field(default=None, compare=False)
+    anchor_indices: torch.Tensor | None = None
+
+    def context_end(self, end):
+        # Sampled query indices address compact draft rows, not context rows.
+        # Keep the full context available without synchronizing device indices.
+        return end if self.anchor_indices is None else self.document_ids.numel()
 
 
 def _chunk_mask(layout, start, end):
     length, device = layout.document_ids.numel(), layout.document_ids.device
+    trajectories = (
+        length if layout.anchor_indices is None else layout.anchor_indices.numel()
+    )
     query_ids = torch.arange(start, end, device=device)
     draft_ids = (
-        torch.arange(1, layout.step + 2, device=device)[:, None] * length
+        length
+        + torch.arange(layout.step + 1, device=device)[:, None] * trajectories
         + query_ids[None, :]
     ).reshape(-1)
-    key_ids = torch.cat((torch.arange(end, device=device), draft_ids))
+    key_ids = torch.cat(
+        (torch.arange(layout.context_end(end), device=device), draft_ids)
+    )
     return trajectory_mask(
-        layout.document_ids, layout.position_ids, layout.step, layout.window
+        layout.document_ids,
+        layout.position_ids,
+        layout.step,
+        layout.window,
+        layout.anchor_indices,
     )(None, None, query_ids[:, None], key_ids[None, :])
 
 
@@ -76,7 +92,7 @@ def _attend_chunk(
     ):
         own = draft.reshape(*draft.shape[:2], layout.step + 1, length, -1)
         own = own[..., start:end, :].reshape(*draft.shape[:2], -1, draft.shape[-1])
-        output.extend((context[..., :end, :], own))
+        output.extend((context[..., : layout.context_end(end), :], own))
     mask = (
         _chunk_mask(layout, start, end)
         if layout.mask_cache is None

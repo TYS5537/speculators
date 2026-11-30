@@ -15,6 +15,7 @@ from speculators.models.mtp.data import shift_batch_mtp
 from speculators.models.utils import get_verifier_config
 from speculators.train.checkpointer import SingleGPUCheckpointer
 from speculators.train.config import TrainConfig
+from speculators.train.config.schema import default_max_anchors
 from speculators.train.dataloader import create_train_val_loaders
 from speculators.train.ddp_options import apply_runtime_ddp_options
 from speculators.train.distributed import (
@@ -109,19 +110,24 @@ def set_seed(seed: int, deterministic: bool = False):
 def _resolve_checkpoint_recipe(
     cfg: TrainConfig, saved: SpeculatorModelConfig | None = None
 ) -> TrainConfig:
-    """An implicitly selected recipe must not switch an MMuse checkpoint to upstream."""
-    if (
-        not cfg.draft.from_pretrained
-        or not cfg.provenance
-        or cfg.provenance.get("training_recipe", "default") != "default"
-        or cfg.training_recipe == "legacy"
-    ):
+    """Resolve algorithm-specific defaults after loading a draft checkpoint."""
+    if not cfg.draft.from_pretrained or not cfg.provenance:
         return cfg
     if saved is None:
         saved = SpeculatorModelConfig.from_pretrained(cfg.draft.from_pretrained)
-    if saved.speculators_model_type != "mmuse":
-        return cfg
-    return cfg.with_checkpoint_recipe("mmuse", "legacy")
+    algorithm = saved.speculators_model_type
+    if (
+        algorithm == "mmuse"
+        and cfg.provenance.get("training_recipe", "default") == "default"
+        and cfg.training_recipe != "legacy"
+    ):
+        return cfg.with_checkpoint_recipe("mmuse", "legacy")
+    if (
+        algorithm != cfg.speculator_type
+        and cfg.provenance.get("max_anchors", "default") == "default"
+    ):
+        cfg.data.max_anchors = default_max_anchors(algorithm, cfg.training_recipe)
+    return cfg
 
 
 def _resolve_mmuse_resume_feedback(

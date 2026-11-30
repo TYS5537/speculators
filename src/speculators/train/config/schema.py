@@ -66,6 +66,12 @@ class _Group(BaseModel):
     model_config = ConfigDict(extra="ignore", validate_assignment=False)
 
 
+def default_max_anchors(algorithm: str, recipe: str | None) -> int:
+    if algorithm == "leagle":
+        return 0
+    return 3072 if recipe == "legacy" else 512
+
+
 class VerifierArgs(_Group):
     verifier_name_or_path: str = Field(
         default="",
@@ -299,8 +305,10 @@ class DataArgs(_Group):
     prefetch_factor: int = Field(default=4, description="Dataloader prefetch factor.")
     max_anchors: int = Field(
         default=512,
-        description="Maximum anchor positions for DFlash-family and P-EAGLE training "
-        "(default: 512).",
+        ge=0,
+        description="Maximum training anchors per pack. LEAGLE defaults to 0 "
+        "(all positions). DFlash-family and P-EAGLE default to 512 in the "
+        "upstream recipe or 3072 in the legacy recipe.",
     )
 
     @field_validator("hidden_states_dtype")
@@ -1033,6 +1041,10 @@ class TrainConfig(BaseSettings):
             self.training_recipe = (
                 "legacy" if self.speculator_type == "mmuse" else "upstream"
             )
+        if "max_anchors" not in self.data.model_fields_set:
+            self.data.max_anchors = default_max_anchors(
+                self.speculator_type, self.training_recipe
+            )
         if self.training_recipe == "legacy":
             self._apply_legacy_defaults()
         if self.loss.loss_implementation is None:
@@ -1048,8 +1060,6 @@ class TrainConfig(BaseSettings):
             self.optimizer.lr = 1e-4
         if self.optimizer.muon_lr is None:
             self.optimizer.muon_lr = 10 * self.optimizer.lr
-        if "max_anchors" not in self.data.model_fields_set:
-            self.data.max_anchors = 3072
         if self.dflash.per_position_loss_weight is None:
             self.dflash.per_position_loss_weight = "fixed-exp-decay"
         if self.speculator_type not in {"dspark", "mmuse"}:

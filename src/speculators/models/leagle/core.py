@@ -31,6 +31,7 @@ from speculators.models.leagle.sparse_attention import (
 )
 from speculators.models.leagle.sparse_candidates import SparseCandidateLogits
 from speculators.models.leagle.svd_head import SVDCandidateHead
+from speculators.models.leagle.training import sample_training_anchors
 from speculators.models.metrics import resolve_training_loss
 from speculators.models.utils import (
     flatten_rope_parameters,
@@ -277,6 +278,23 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
             device=device,
         )
 
+    def _position_embeddings(
+        self, hidden, context_positions, query_positions, context_kv, sampled, step
+    ):
+        positions = (
+            torch.cat([context_positions, query_positions], dim=-1)
+            if context_kv is None
+            else query_positions
+        )
+        rope_type = self.rotary_emb.rope_type
+        if sampled and ("dynamic" in rope_type or rope_type == "longrope"):
+            # Match the full batch's frequency scale even when its furthest
+            # query was not sampled. Context rows precede their anchor by one.
+            full_max = context_positions.amax(dim=-1, keepdim=True) + step + 1
+            positions = torch.cat([positions, full_max], dim=-1)
+            return tuple(value[:, :-1] for value in self.rotary_emb(hidden, positions))
+        return self.rotary_emb(hidden, positions)
+
     def _step(
         self,
         token_ids,
@@ -294,6 +312,7 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
         low_rank_output=False,
         loop_hs_loss=None,
         ttt_step=0,
+        sampled=False,
     ):
         embeddings = self.embed_tokens(token_ids)
         hidden = self.input_fc(
@@ -305,12 +324,9 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
                 dim=-1,
             )
         )
-        positions = (
-            torch.cat([context_positions, query_positions], dim=-1)
-            if context_kv is None
-            else query_positions
+        position_embeddings = self._position_embeddings(
+            hidden, context_positions, query_positions, context_kv, sampled, ttt_step
         )
-        position_embeddings = self.rotary_emb(hidden, positions)
         next_caches: list[DraftKV | StaticDraftKV] = []
         full_loop = self.config.loop_mode == "full"
         attention_loops = (
@@ -447,8 +463,10 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
         windows,
         chunk_size,
         mask_cache=None,
+        anchor_indices=None,
     ):
         length = document_ids.shape[1]
+        queries = length if anchor_indices is None else anchor_indices.numel()
         return {
             window: TrajectoryAttention(
                 document_ids[0],
@@ -457,12 +475,15 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
                 window,
                 chunk_size,
                 mask_cache,
+                anchor_indices,
             )
             if chunk_size
             else self._create_mask(
-                trajectory_mask(document_ids[0], positions[0], step, window),
-                length,
-                length * (step + 2),
+                trajectory_mask(
+                    document_ids[0], positions[0], step, window, anchor_indices
+                ),
+                queries,
+                length + (step + 1) * queries,
                 document_ids.device,
             )
             for window in windows
@@ -587,12 +608,14 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
             "leagle_attention_mask_cache_mb"
         ],
         return_predictions=True,
+        max_anchors=None,
         **_kwargs,
     ):
         """Run one shared TTT recurrence with optional training execution paths.
 
         With teacher labels, default to ground-truth-token teacher forcing.
         Without labels, return greedy autoregressive predictions only.
+        A positive max_anchors caps draft trajectories and keeps the full context.
         collect_metrics=False skips diagnostics without changing the objective.
         """
         if ttt_steps < 1:
@@ -648,6 +671,9 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
         positions = self._training_positions(
             hidden_states, input_ids, document_ids, position_ids
         )
+        anchor_indices = sample_training_anchors(
+            document_ids, loss_mask, max_anchors, training=self.training
+        )
         teacher_forcing = return_loss if teacher_forcing is None else teacher_forcing
         with torch.set_grad_enabled(
             torch.is_grad_enabled() and not self.candidate_head_only
@@ -669,6 +695,7 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
                 grad_addmm=leagle_candidate_grad_addmm,
                 backward_recompute=leagle_candidate_backward_recompute,
                 need_predictions=return_predictions or not teacher_forcing,
+                anchor_indices=anchor_indices,
             )
             if self.candidate_head_only
             else TrainingObjective(
@@ -697,11 +724,19 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
                 else 1,
                 loop_hs_loss=leagle_loop_hs_loss,
                 loop_hs_loss_weight=leagle_loop_hs_loss_weight,
+                anchor_indices=anchor_indices,
             )
             if return_loss
             else None
         )
-        state, tokens = context, input_ids
+        starts = slice(None) if anchor_indices is None else anchor_indices
+        state, tokens = context[:, starts], input_ids[:, starts]
+        query_positions = positions[:, starts]
+        teacher_tokens = (
+            nn.functional.pad(input_ids, (0, ttt_steps - 1))
+            if teacher_forcing
+            else None
+        )
         predictions = []
         caches = [None] * self.config.attention_depth
         context_cache = [None] * len(self.layers) if leagle_reuse_training_kv else None
@@ -714,6 +749,7 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
                 windows,
                 leagle_attn_chunk_size if leagle_sparse_attention else 0,
                 mask_cache,
+                anchor_indices,
             )
             with torch.set_grad_enabled(
                 torch.is_grad_enabled() and not self.candidate_head_only
@@ -723,7 +759,7 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
                     state,
                     context,
                     positions - 1,
-                    positions + step,
+                    query_positions + step,
                     masks,
                     caches,
                     training_context_cache=context_cache,
@@ -734,6 +770,7 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
                     if leagle_loop_hs_loss and objective is not None
                     else None,
                     ttt_step=step,
+                    sampled=anchor_indices is not None,
                 )
             draft_ids = (
                 objective.step(logits, normalized, step)
@@ -744,11 +781,11 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
                 tokens = self._target_token_ids(draft_ids)
                 if return_predictions:
                     predictions.append(tokens.detach())
-            if teacher_forcing:
-                offset = min(step + 1, input_ids.shape[1])
-                tokens = torch.cat(
-                    [input_ids[:, offset:], input_ids.new_zeros(1, offset)], dim=-1
-                )
+            if teacher_tokens is not None and step + 1 < ttt_steps:
+                next_tokens = teacher_tokens[
+                    :, step + 1 : step + 1 + input_ids.shape[1]
+                ]
+                tokens = next_tokens[:, starts]
         return objective.finish(predictions) if objective is not None else predictions
 
     def _proposal_caches(self, length, num_tokens, prepared_context, rollout_buffers):
@@ -948,6 +985,7 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
                         label,
                     )
         call_kwargs = {
+            "max_anchors": kwargs.get("max_anchors", 0),
             "ttt_steps": kwargs.get("ttt_steps", 7),
             "ttt_step_loss_decay": kwargs.get("ttt_step_loss_decay", 1.0),
             "loss_config": resolve_training_loss(**kwargs),
@@ -1002,8 +1040,8 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
                 )
             logger.info(
                 "Candidate KL training uses every %d-th eligible position, "
-                "rotating across TTT steps. Main supervision and validation "
-                "remain complete; candidate recall may change.",
+                "rotating across TTT steps. Main loss and validation use all "
+                "eligible positions on the selected trajectories.",
                 call_kwargs["candidate_head_train_stride"],
             )
         return call_kwargs, {**call_kwargs, "candidate_head_train_stride": 1}

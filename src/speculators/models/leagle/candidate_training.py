@@ -6,6 +6,7 @@ from speculators.models.leagle.candidate_head import LowRankCandidateHead
 from speculators.models.leagle.chunked_loss import predict_chunks
 from speculators.models.leagle.objective import select_candidate_positions
 from speculators.models.leagle.svd_head import svd_factors
+from speculators.models.leagle.training import trajectory_targets
 
 
 def prepare_candidate_training(model, *, initialization="svd"):
@@ -62,11 +63,16 @@ class CandidateOnlyObjective:
         grad_addmm=False,
         backward_recompute=False,
         need_predictions=False,
+        anchor_indices=None,
     ):
         self.model, self.docs, self.decay = model, docs, decay
         self.valid = docs >= 0
         if mask is not None:
             self.valid = self.valid & mask.bool()
+        self.anchor_indices = anchor_indices
+        self.valid_starts = (
+            self.valid if anchor_indices is None else self.valid[:, anchor_indices]
+        )
         self.stride, self.collect = stride, collect
         self.need_predictions = need_predictions
         self.accumulator = model.candidate_head.loss_accumulator(
@@ -80,13 +86,10 @@ class CandidateOnlyObjective:
         }
 
     def step(self, _logits, hidden, step):
-        width = hidden.shape[1] - step
+        _, valid = trajectory_targets(self.docs, self.valid, self.anchor_indices, step)
+        width = valid.shape[1]
         if width > 0:
-            valid = (
-                self.valid[:, :width]
-                & self.valid[:, step:]
-                & (self.docs[:, :width] == self.docs[:, step:])
-            )
+            valid = self.valid_starts[:, :width] & valid
             valid = select_candidate_positions(valid, self.stride, step)
             # Compact for both streamed and replay losses. Retain a masked row on
             # empty ranks so autograd/DDP still deliver zero parameter gradients.
@@ -121,7 +124,7 @@ class CandidateOnlyObjective:
         metrics = {
             "loss_sum": loss.detach().clone(),
             "loss_total": loss.new_ones(()),
-            "supervision_total": self.valid.sum(dtype=torch.float32),
+            "supervision_total": self.valid_starts.sum(dtype=torch.float32),
         }
         if self.collect:
             metrics.update(

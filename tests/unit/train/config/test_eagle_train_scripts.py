@@ -38,6 +38,18 @@ def launch_args(algorithm, **overrides):
     return command[command.index("speculators.train") + 1 :]
 
 
+def test_leagle_anchor_budget_reloads_or_overrides_saved_recipe(tmp_path):
+    config = TrainConfig.resolve(launch_args("leagle", MODEL="model", MAX_ANCHORS="32"))
+    assert config.data.max_anchors == 32
+    path = tmp_path / "checkpoints"
+    path.mkdir()
+    (path / "run.yaml").write_text(config.dump_yaml())
+    resume = {"RESUME": "1", "OUTPUT_DIR": tmp_path.as_posix()}
+    assert TrainConfig.resolve(launch_args("leagle", **resume)).data.max_anchors == 32
+    full = TrainConfig.resolve(launch_args("leagle", **resume, MAX_ANCHORS="0"))
+    assert full.data.max_anchors == 0
+
+
 @pytest.mark.parametrize("rerank", ["0", "1"])
 def test_candidate_head_train_switch_reaches_model_config_and_resume(tmp_path, rerank):
     flags = launch_args(
@@ -315,6 +327,7 @@ def test_default_recipes_resolve_without_changing_training_budget(algorithm):
             "noise_std",
             "train_data_ratio",
             "total_seq_len",
+            "max_anchors",
         ):
             assert args[key] == dspark[key], key
         # Explicit legacy CE/TV must reach the model despite upstream data handling.

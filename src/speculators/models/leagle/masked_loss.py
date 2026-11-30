@@ -13,12 +13,11 @@ from speculators.models.leagle.chunked_loss import (
 )
 
 
-def masked_training_step(objective, hidden, step, step_mask):
-    width = hidden.shape[1] - step
-    mask = step_mask[:, step:]
+def masked_training_step(objective, hidden, step, mask, rows):
+    width = mask.shape[1]
     gradients = main_head_gradients(objective, hidden, step, mask)
     indices = mask[0].nonzero(as_tuple=True)[0]
-    all_target_indices = indices + step
+    all_target_indices = indices + step if isinstance(rows, slice) else rows[indices]
     plans = (
         objective.teacher_cache.plan_chunks(
             indices.numel(), objective.chunk_size, indices=all_target_indices
@@ -102,6 +101,7 @@ def masked_training_step(objective, hidden, step, step_mask):
             aligned(labels, torch.long),
             aligned(overlaps, torch.float32),
             step,
+            valid=objective.step_metric_mask,
         )
     predictions = (
         predict_chunks(
