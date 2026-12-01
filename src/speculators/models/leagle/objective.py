@@ -159,6 +159,15 @@ class TrainingObjective:
         if self.probe is not None:
             self.loss_config = self.probe.loss_config
 
+    @property
+    def batch_latent_chunks(self):
+        return not (
+            self.masked_head
+            or self.teacher_cache is not None
+            or self.stream_main_loss
+            or self.candidate_loss is not None
+        )
+
     def step(self, logits, hidden, step):
         if step >= self.docs.shape[1]:
             if not self.need_predictions:

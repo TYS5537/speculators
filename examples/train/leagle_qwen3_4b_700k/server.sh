@@ -27,6 +27,11 @@ case "$LOOP_MODE" in
     attn|ffn) LOOP_SUFFIX="_${LOOP_MODE}" ;;
     *) echo 'LOOP_MODE must be full, attn or ffn.' >&2; exit 2 ;;
 esac
+case "${LEAGLE_LATENT_ROLLOUT:-}" in
+    1) LOOP_SUFFIX="${LOOP_SUFFIX}_latent" ;;
+    ''|0) ;;
+    *) echo 'LEAGLE_LATENT_ROLLOUT must be empty, 0 or 1.' >&2; exit 2 ;;
+esac
 OUTPUT_DIR="${OUTPUT_DIR:-./output/leagle_qwen3_4b_700k_5ep_d${NUM_LAYERS}_r${NUM_LOOPS}${LOOP_SUFFIX}_fullvocab_5hs}"
 VLLM_PORT="${VLLM_PORT:-8003}"
 TARGET_LAYER_IDS=(1 9 17 25 33)  # Auxiliary layers only; the launcher appends teacher slot 36.

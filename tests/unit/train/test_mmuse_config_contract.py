@@ -316,7 +316,7 @@ def test_pretrained_feedback_requires_matching_source_resume_and_explicit_flag(
         '{"correction_logit_feedback": false}', encoding="utf-8"
     )
     matching = TrainConfig.resolve([*flags, "--no-correction-logit-feedback"])
-    train_cli._resolve_mmuse_resume_feedback(matching, source)
+    train_cli._resolve_checkpoint_rollout(matching, source)
     assert matching.provenance["correction_logit_feedback"] == "flag"
 
 
@@ -333,7 +333,7 @@ def test_non_mmuse_pretrained_config_keeps_feedback_implicit(tmp_path):
             str(tmp_path),
         ]
     )
-    train_cli._resolve_mmuse_resume_feedback(cfg, _config(DSparkSpeculatorConfig))
+    train_cli._resolve_checkpoint_rollout(cfg, _config(DSparkSpeculatorConfig))
     assert cfg.provenance["correction_logit_feedback"] == "default"
 
 

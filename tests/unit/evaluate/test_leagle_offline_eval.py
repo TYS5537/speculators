@@ -196,12 +196,16 @@ def make_real_models(
     return target, draft
 
 
-@pytest.mark.parametrize(("layers", "loops"), [(1, 1), (1, 3), (2, 2)])
+@pytest.mark.parametrize(
+    ("layers", "loops", "latent"),
+    [(1, 1, False), (1, 3, False), (2, 2, False), (1, 1, True)],
+)
 @pytest.mark.parametrize("reduced", [False, True])
 def test_real_qwen3_with_leagle_matches_independent_hf_generation(
-    layers, loops, reduced
+    layers, loops, reduced, latent
 ):
     target, draft = make_real_models(layers, loops, reduced)
+    draft.config.latent_rollout = latent
     inputs = torch.tensor([[5, 9, 2]])
     response = generate_greedy(target, draft, inputs, max_new_tokens=23)
     check_greedy_output(target, inputs, response, 23, [])

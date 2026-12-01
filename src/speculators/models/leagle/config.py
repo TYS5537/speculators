@@ -25,6 +25,11 @@ class LEagleSpeculatorConfig(SpeculatorModelConfig):
         description="full repeats the decoder stack; attn/ffn repeat that sublayer "
         "inside each physical layer, running the other sublayer once.",
     )
+    latent_rollout: bool = Field(
+        default=False,
+        description="After the anchor, advance from the previous hidden state alone "
+        "and decode all proposal positions together.",
+    )
     norm_output: bool = Field(
         default=True,
         description="Feed normalized hidden states into the next token step.",

@@ -51,13 +51,19 @@ TRAIN_SETTINGS = {
     "draft-attn-impl": "sdpa",
     "hidden-states-dtype": "bfloat16",
     "noise-std": 0.0,
-    "fsdp-shard": True,
+    "fsdp-shard": False,
     "activation-checkpointing": False,  # Frozen backbone needs no backward pass.
     "logger": "tensorboard",
     "log-freq": 10,
     "checkpoint-freq": 1,
-    "leagle-safe-optimizations": None,  # None: existing defaults; True/False: on/off.
-    "leagle-numerical-optimizations": None,
+    "leagle-safe-optimizations": True,
+    "leagle-numerical-optimizations": True,
+    "leagle-attention-mask-cache-mb": 2048,
+    "leagle-attn-chunk-size": 2048,
+    # Candidate-only training uses candidate-head-chunk-size for its KL loss.
+    # The teacher cache and main-loss chunk budget apply to backbone training.
+    "leagle-teacher-cache-mb": 4096,
+    "leagle-loss-chunk-size": 2048,
 }
 
 ENV_DEFAULTS = {

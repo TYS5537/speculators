@@ -127,6 +127,12 @@ class DraftArgs(_Group):
         description="LEAGLE: repeat the full stack, or only attention/FFN within "
         "each physical layer. Saved as checkpoint architecture.",
     )
+    leagle_latent_rollout: bool = Field(
+        default=False,
+        description="LEAGLE: advance from hidden states after the anchor and decode "
+        "all proposal positions together. Saved as checkpoint architecture.",
+        json_schema_extra=_CLI_BOOL_OPTIONAL,
+    )
     candidate_head: bool = Field(
         default=False,
         description="LEAGLE: jointly train a low-rank candidate output head.",

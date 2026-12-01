@@ -17,6 +17,7 @@ from speculators.models.leagle.attention import rollout_mask, trajectory_mask
 from speculators.models.leagle.cache import ReusableDraftKV, StaticDraftKV
 from speculators.models.leagle.candidate_head import LowRankCandidateHead
 from speculators.models.leagle.candidate_training import CandidateOnlyObjective
+from speculators.models.leagle.chunked_loss import chunked_latent_rollout
 from speculators.models.leagle.config import LEagleSpeculatorConfig
 from speculators.models.leagle.model_definitions import DraftKV, LEagleDecoderLayer
 from speculators.models.leagle.objective import TrainingObjective
@@ -295,6 +296,14 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
             return tuple(value[:, :-1] for value in self.rotary_emb(hidden, positions))
         return self.rotary_emb(hidden, positions)
 
+    def _step_input(self, token_ids, state):
+        previous = self.state_norm(state)
+        if token_ids is None:
+            # Latent steps start at the previous draft state, with no token input.
+            return previous
+        embeddings = self.embed_norm(self.embed_tokens(token_ids))
+        return self.input_fc(torch.cat([embeddings, previous], dim=-1))
+
     def _step(
         self,
         token_ids,
@@ -314,16 +323,7 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
         ttt_step=0,
         sampled=False,
     ):
-        embeddings = self.embed_tokens(token_ids)
-        hidden = self.input_fc(
-            torch.cat(
-                [
-                    self.embed_norm(embeddings),
-                    self.state_norm(state),
-                ],
-                dim=-1,
-            )
-        )
+        hidden = self._step_input(token_ids, state)
         position_embeddings = self._position_embeddings(
             hidden, context_positions, query_positions, context_kv, sampled, ttt_step
         )
@@ -560,6 +560,51 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
                 "training; candidate-head-only is unsupported"
             )
 
+    def _read_latent_rollout(self, states, objective, chunked_head, return_predictions):
+        predictions = []
+        if (
+            chunked_head
+            and isinstance(objective, TrainingObjective)
+            and objective.batch_latent_chunks
+        ):
+            draft_ids = chunked_latent_rollout(objective, states)
+            if return_predictions:
+                predictions = [
+                    self._target_token_ids(ids).detach() for ids in draft_ids
+                ]
+        else:
+            # Specialized objectives own their chunked projections. The dense
+            # path issues one projection over every position and horizon.
+            horizons = (None,) * len(states)
+            if not chunked_head:
+                hidden = torch.cat(states, dim=1)
+                logits = (
+                    self.candidate_head.coarse_logits(hidden)
+                    if self.low_rank_main
+                    else self.lm_head(hidden)
+                )
+                horizons = logits.split(states[0].shape[1], dim=1)
+            for step, (state, scores) in enumerate(zip(states, horizons, strict=True)):
+                self._read_training_step(
+                    scores, state, step, objective, predictions, return_predictions
+                )
+        return objective.finish(predictions) if objective is not None else predictions
+
+    def _read_training_step(
+        self, logits, normalized, step, objective, predictions, return_predictions
+    ):
+        draft_ids = (
+            objective.step(logits, normalized, step)
+            if objective is not None
+            else logits.argmax(-1)
+        )
+        if draft_ids is None:
+            return None
+        tokens = self._target_token_ids(draft_ids)
+        if return_predictions:
+            predictions.append(tokens.detach())
+        return tokens
+
     def forward(
         self,
         hidden_states,
@@ -613,7 +658,8 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
     ):
         """Run one shared TTT recurrence with optional training execution paths.
 
-        With teacher labels, default to ground-truth-token teacher forcing.
+        Token-feedback models default to teacher forcing when labels are provided.
+        Latent rollout consumes only the anchor token and decodes the final state stack.
         Without labels, return greedy autoregressive predictions only.
         A positive max_anchors caps draft trajectories and keeps the full context.
         collect_metrics=False skips diagnostics without changing the objective.
@@ -675,6 +721,10 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
             document_ids, loss_mask, max_anchors, training=self.training
         )
         teacher_forcing = return_loss if teacher_forcing is None else teacher_forcing
+        latent_rollout = self.config.latent_rollout
+        need_predictions = return_predictions or (
+            not latent_rollout and not teacher_forcing
+        )
         with torch.set_grad_enabled(
             torch.is_grad_enabled() and not self.candidate_head_only
         ):
@@ -694,7 +744,7 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
                 stride=candidate_head_train_stride if self.training else 1,
                 grad_addmm=leagle_candidate_grad_addmm,
                 backward_recompute=leagle_candidate_backward_recompute,
-                need_predictions=return_predictions or not teacher_forcing,
+                need_predictions=need_predictions,
                 anchor_indices=anchor_indices,
             )
             if self.candidate_head_only
@@ -715,7 +765,7 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
                 cache_frozen_head_weights=leagle_cache_frozen_head_weights,
                 cache_teacher_indices=leagle_cache_teacher_indices,
                 masked_head=leagle_masked_head,
-                need_predictions=return_predictions or not teacher_forcing,
+                need_predictions=need_predictions,
                 cache_supervised=leagle_teacher_cache_supervised,
                 shared_normalization=leagle_shared_loss_normalization,
                 stream_main_loss=leagle_stream_main_loss,
@@ -734,10 +784,11 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
         query_positions = positions[:, starts]
         teacher_tokens = (
             nn.functional.pad(input_ids, (0, ttt_steps - 1))
-            if teacher_forcing
+            if teacher_forcing and not latent_rollout
             else None
         )
         predictions = []
+        latent_states = []
         caches = [None] * self.config.attention_depth
         context_cache = [None] * len(self.layers) if leagle_reuse_training_kv else None
         windows = {layer.self_attn.sliding_window for layer in self.layers}
@@ -763,7 +814,7 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
                     masks,
                     caches,
                     training_context_cache=context_cache,
-                    compute_logits=not chunked_head,
+                    compute_logits=not (chunked_head or latent_rollout),
                     selective_checkpoint=leagle_selective_checkpoint,
                     low_rank_output=self.low_rank_main,
                     loop_hs_loss=objective.loop_hs
@@ -772,20 +823,22 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
                     ttt_step=step,
                     sampled=anchor_indices is not None,
                 )
-            draft_ids = (
-                objective.step(logits, normalized, step)
-                if objective is not None
-                else logits.argmax(-1)
+            if latent_rollout:
+                latent_states.append(normalized)
+                tokens = None
+                continue
+            tokens = self._read_training_step(
+                logits, normalized, step, objective, predictions, return_predictions
             )
-            if draft_ids is not None:
-                tokens = self._target_token_ids(draft_ids)
-                if return_predictions:
-                    predictions.append(tokens.detach())
             if teacher_tokens is not None and step + 1 < ttt_steps:
                 next_tokens = teacher_tokens[
                     :, step + 1 : step + 1 + input_ids.shape[1]
                 ]
                 tokens = next_tokens[:, starts]
+        if latent_rollout:
+            return self._read_latent_rollout(
+                latent_states, objective, chunked_head, return_predictions
+            )
         return objective.finish(predictions) if objective is not None else predictions
 
     def _proposal_caches(self, length, num_tokens, prepared_context, rollout_buffers):
@@ -852,6 +905,9 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
     ):
         """Greedy or sampled proposals for one prefix, without teacher forcing.
 
+        Latent rollout consumes the anchor once and reads all draft states
+        through the output head together after the final recurrence.
+
         hidden_states: [1, context_length, auxiliary_count * hidden_size], up to
         the last verified token. anchor_token: [1, 1], the next known/bonus token.
         Returns verifier-vocabulary IDs [1, num_tokens] and draft-vocabulary
@@ -881,6 +937,7 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
         windows = {layer.self_attn.sliding_window for layer in self.layers}
         tokens = anchor_token
         proposals, all_logits = [], []
+        latent_states = [] if self.config.latent_rollout else None
         skip_full_mask = self.static_kv and bool(
             (position_ids <= position_ids[:, -1:] + 1).all()
         )
@@ -897,7 +954,7 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
                 )
                 for window in windows
             }
-            logits, state, caches, _ = self._step(
+            logits, state, caches, normalized = self._step(
                 tokens,
                 state,
                 context,
@@ -907,11 +964,22 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
                 caches,
                 context_kv=context_kv,
                 use_candidate_head=self.candidate_head_enabled,
+                compute_logits=latent_states is None,
             )
+            if latent_states is not None:
+                latent_states.append(normalized)
+                tokens = None
+                continue
             tokens, logits = self._sample_proposal(logits, temperature)
             proposals.append(tokens)
             if return_logits:
                 all_logits.append(logits)
+        if latent_states is not None:
+            logits = self._output_logits(
+                torch.cat(latent_states, dim=1), self.candidate_head_enabled
+            )
+            tokens, scores = self._sample_proposal(logits, temperature)
+            return tokens, scores if return_logits else None
         scores = (
             None
             if not return_logits
@@ -948,6 +1016,7 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
             aux_hidden_state_layer_ids=target_layers,
             num_loops=kwargs.get("num_loops", 1),
             loop_mode=kwargs.get("loop_mode", "full"),
+            latent_rollout=kwargs.get("leagle_latent_rollout", False),
             norm_output=kwargs.get("norm_output", True),
             candidate_head=kwargs.get("candidate_head", False),
             candidate_rerank=kwargs.get("candidate_rerank", True),

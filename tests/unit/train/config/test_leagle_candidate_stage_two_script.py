@@ -56,6 +56,13 @@ def test_standalone_defaults_match_e2e_paths_and_training_budget(tmp_path):
         "scheduler_warmup_ratio",
         "draft_attn_impl",
         "fsdp_shard",
+        "activation_checkpointing",
+        "leagle_safe_optimizations",
+        "leagle_numerical_optimizations",
+        "leagle_loss_chunk_size",
+        "leagle_attn_chunk_size",
+        "leagle_teacher_cache_mb",
+        "leagle_attention_mask_cache_mb",
     ):
         assert actual[name] == e2e[name], name
     assert actual["from_pretrained"] == "draft with spaces"
@@ -63,6 +70,8 @@ def test_standalone_defaults_match_e2e_paths_and_training_budget(tmp_path):
     assert actual["candidate_rerank"]
     assert actual["candidate_head_rank"] == 640
     assert actual["candidate_head_top_k"] == 512
+    assert actual["candidate_head_chunk_size"] == 32
+    assert not actual["leagle_loop_hs_loss"]
     assert actual["loss_fn"] == "kl_div"
     assert actual["save_path"] == "./output/leagle_candidate_r640/checkpoints"
     assert (
@@ -128,7 +137,19 @@ def test_source_head_settings_and_main_stage_defaults(initialization):
 
 
 def test_resume_inherits_source_policy_and_optimizer(tmp_path):
-    result = launch(CANDIDATE_HEAD_INIT="random", CANDIDATE_HEAD_RANK="64", LR="0.0002")
+    result = launch(
+        CANDIDATE_HEAD_INIT="random",
+        CANDIDATE_HEAD_RANK="64",
+        LR="0.0002",
+        FSDP_SHARD="1",
+        ACTIVATION_CHECKPOINTING="1",
+        LEAGLE_SAFE_OPTIMIZATIONS="0",
+        LEAGLE_NUMERICAL_OPTIMIZATIONS="0",
+        LEAGLE_LOSS_CHUNK_SIZE="128",
+        LEAGLE_ATTN_CHUNK_SIZE="128",
+        LEAGLE_TEACHER_CACHE_MB="1024",
+        LEAGLE_ATTENTION_MASK_CACHE_MB="64",
+    )
     assert result.returncode == 0, result.stderr
     cmd = shlex.split(result.stdout)
     cfg = TrainConfig.resolve(cmd[cmd.index("speculators.train") + 1 :])
@@ -150,6 +171,14 @@ def test_resume_inherits_source_policy_and_optimizer(tmp_path):
     assert loaded.draft.candidate_head_init == "random"
     assert loaded.draft.candidate_head_rank == 64
     assert loaded.optimizer.lr == 0.0002
+    assert loaded.trainer.fsdp_shard
+    assert loaded.trainer.activation_checkpointing
+    assert loaded.trainer.leagle_safe_optimizations
+    assert loaded.trainer.leagle_numerical_optimizations
+    assert loaded.trainer.leagle_loss_chunk_size == 2048
+    assert loaded.trainer.leagle_attn_chunk_size == 2048
+    assert loaded.trainer.leagle_teacher_cache_mb == 4096
+    assert loaded.trainer.leagle_attention_mask_cache_mb == 2048
 
 
 @pytest.mark.parametrize(

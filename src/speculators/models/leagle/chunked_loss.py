@@ -22,7 +22,7 @@ from speculators.models.leagle.head_gradients import (
 from speculators.models.leagle.output_head import project_output
 from speculators.models.leagle.shared_loss import normalized_distribution, shared_terms
 from speculators.models.leagle.teacher_cache import cached_terms
-from speculators.models.leagle.training import TVOverlapProbe
+from speculators.models.leagle.training import TVOverlapProbe, trajectory_targets
 from speculators.models.metrics import tv_loss_fused_or_eager
 
 
@@ -128,7 +128,7 @@ def _reduce_terms(parts, loss_config, mask, step, decay):
     total = torch.zeros((), dtype=torch.float32, device=mask.device)
     positions = torch.full(mask.shape, step, dtype=torch.long, device=mask.device)
     for vectors, (_, weight) in zip(parts, loss_config.values(), strict=True):
-        vector = torch.cat(vectors, dim=1)
+        vector = vectors[0] if len(vectors) == 1 else torch.cat(vectors, dim=1)
         mean = reduce_masked_loss(
             vector, mask, positions, partial(exp_loss_decay, gamma=decay)
         )
@@ -147,6 +147,92 @@ def predict_chunks(hidden, weight, chunk_size, down_weight=None):
         ],
         dim=1,
     )
+
+
+def _project_latent_chunk(hidden, teacher, indices, *weights, **options):
+    # Gather inside the checkpoint to avoid retaining repeated teacher states.
+    return _project_chunk(hidden, teacher[:, indices], *weights, **options)
+
+
+def chunked_latent_rollout(objective, states):
+    """Project anchor-major horizon rows in bounded chunks, then reduce by step.
+
+    Only per-row loss/diagnostic vectors outlive a chunk. The original packed
+    indices identify teacher targets even when the anchors have been sampled.
+    """
+    steps = len(states)
+    width, device = states[0].shape[1], states[0].device
+    hidden = torch.stack(states, dim=2).flatten(1, 2)
+    anchors = objective.anchor_indices
+    if anchors is None:
+        anchors = torch.arange(width, device=device)
+    teacher_rows = (
+        (anchors[:, None] + torch.arange(steps, device=device))
+        .clamp(max=objective.docs.shape[1] - 1)
+        .flatten()
+    )
+
+    project = partial(
+        _project_latent_chunk,
+        loss_config=objective.loss_config,
+        metrics=objective.collect_metrics,
+        candidate=False,
+        predict=objective.need_predictions or objective.collect_metrics,
+        shared_normalization=objective.shared_normalization,
+    )
+    chunks = []
+    for start in range(0, hidden.shape[1], objective.chunk_size):
+        rows = slice(start, start + objective.chunk_size)
+        args = (
+            hidden[:, rows],
+            objective.targets,
+            teacher_rows[rows],
+            objective.draft_weight,
+            objective.teacher_weight,
+            objective.down_weight,
+        )
+        chunks.append(
+            checkpoint(project, *args, use_reentrant=False, preserve_rng_state=True)
+            if torch.is_grad_enabled()
+            else project(*args)
+        )
+
+    def unpack(vectors):
+        return torch.cat(vectors, dim=1).reshape(1, width, steps)
+
+    terms = [
+        unpack([result[0][i] for result in chunks])
+        for i in range(len(objective.loss_config))
+    ]
+    predictions = (
+        unpack([result[1] for result in chunks])
+        if objective.need_predictions or objective.collect_metrics
+        else None
+    )
+    if objective.collect_metrics:
+        target_ids = unpack([result[2] for result in chunks])
+        overlaps = unpack([result[3] for result in chunks])
+    for step in range(min(steps, objective.docs.shape[1])):
+        _, mask = trajectory_targets(
+            objective.docs, objective.valid, objective.anchor_indices, step
+        )
+        aligned = slice(0, mask.shape[1])
+        objective.loss = objective.loss + _reduce_terms(
+            [[term[:, aligned, step]] for term in terms],
+            objective.loss_config,
+            mask,
+            step,
+            objective.decay,
+        )
+        if objective.collect_metrics:
+            objective.metrics.update_aligned(
+                predictions[:, aligned, step],
+                target_ids[:, aligned, step],
+                overlaps[:, aligned, step],
+                step,
+                valid=objective.valid_starts[:, aligned] & mask,
+            )
+    return predictions.unbind(-1) if objective.need_predictions else ()
 
 
 def chunked_training_step(objective, hidden, step, mask, rows):

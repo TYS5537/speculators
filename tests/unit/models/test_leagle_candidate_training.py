@@ -63,10 +63,12 @@ def test_initialization_preserves_all_source_weights_and_rng(reduced, initializa
 @pytest.mark.parametrize("recompute", [False, True])
 @pytest.mark.parametrize("stride", [1, 3])
 @pytest.mark.parametrize("sampled", [False, True])
+@pytest.mark.parametrize("latent", [False, True])
 def test_candidate_loss_and_gradients_match_independent_native_reference(
-    recompute, stride, sampled
+    recompute, stride, sampled, latent
 ):
     model = stage_two(initialization="random")
+    model.config.latent_rollout = latent
     inputs = packed_batch()
     # Stage two does not depend on target final hidden states, even when supplied.
     inputs["verifier_last_hidden_states"].fill_(float("nan"))

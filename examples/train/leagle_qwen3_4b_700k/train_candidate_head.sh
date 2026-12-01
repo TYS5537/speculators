@@ -66,17 +66,13 @@ CANDIDATE_HEAD_LOSS_WEIGHT="${CANDIDATE_HEAD_LOSS_WEIGHT:-1.0}"
 CANDIDATE_HEAD_CHUNK_SIZE="${CANDIDATE_HEAD_CHUNK_SIZE:-32}"  # Positions per candidate KL chunk.
 CANDIDATE_HEAD_TRAIN_STRIDE="${CANDIDATE_HEAD_TRAIN_STRIDE:-}"  # Empty: 1 on a new run, inherit on resume. 8 trains about 1/8 of candidate positions.
 
-# Same optimization controls as E2E. Unused main-loss/backward options are
-# automatically disabled in candidate-only training.
-# Two optional masters: 0=off, 1=on, empty=use individual/saved settings.
-# A nonempty master overrides its members, including individual CLI flags.
-# Safe alone never enables chunking or sparse attention. Numerical=0 also
-# disables their dependent caches and uses native candidate backward replay.
-LEAGLE_SAFE_OPTIMIZATIONS="${LEAGLE_SAFE_OPTIMIZATIONS:-}"
-LEAGLE_NUMERICAL_OPTIMIZATIONS="${LEAGLE_NUMERICAL_OPTIMIZATIONS:-}"
-# Individual switches: empty means off for a new run and inherit on resume.
-# To control members individually, the resolved master must be null/unset;
-# on resume an empty environment value still inherits a saved master.
+# Both groups default to on for new and resumed runs. The trainer enables their
+# candidate-only members and skips the main-loss and backbone-backward options.
+# NUMERICAL=0 selects native candidate backward replay.
+LEAGLE_SAFE_OPTIMIZATIONS="${LEAGLE_SAFE_OPTIMIZATIONS:-1}"
+LEAGLE_NUMERICAL_OPTIMIZATIONS="${LEAGLE_NUMERICAL_OPTIMIZATIONS:-1}"
+# Each group takes precedence over its member switches. For individual control,
+# run the training CLI with the corresponding group unset.
 LEAGLE_REUSE_TRAINING_KV="${LEAGLE_REUSE_TRAINING_KV:-}"
 LEAGLE_CHUNKED_LOSS="${LEAGLE_CHUNKED_LOSS:-}"
 LEAGLE_SPARSE_ATTENTION="${LEAGLE_SPARSE_ATTENTION:-}"
@@ -95,7 +91,7 @@ LEAGLE_STREAM_MAIN_LOSS="${LEAGLE_STREAM_MAIN_LOSS:-}"  # FP32 only; BF16 uses r
 LEAGLE_ALIGN_CANDIDATE_CHUNKS="${LEAGLE_ALIGN_CANDIDATE_CHUNKS:-}"
 LEAGLE_SELECTIVE_CHECKPOINT="${LEAGLE_SELECTIVE_CHECKPOINT:-}"
 LEAGLE_CACHE_ATTENTION_MASKS="${LEAGLE_CACHE_ATTENTION_MASKS:-}"
-LEAGLE_ATTENTION_MASK_CACHE_MB="${LEAGLE_ATTENTION_MASK_CACHE_MB:-}"  # New run: 64 MiB/rank.
+LEAGLE_ATTENTION_MASK_CACHE_MB="${LEAGLE_ATTENTION_MASK_CACHE_MB:-2048}"  # MiB/rank.
 LEAGLE_FSDP_KEEP_FORWARD_PARAMS="${LEAGLE_FSDP_KEEP_FORWARD_PARAMS:-}"
 LEAGLE_SHARE_OUTPUT_HEAD="${LEAGLE_SHARE_OUTPUT_HEAD:-}"
 # DDP only: bucket views are SAFE; batched copies are NUMERICAL and version-gated.
@@ -104,13 +100,12 @@ LEAGLE_DDP_BATCHED_GRAD_COPY="${LEAGLE_DDP_BATCHED_GRAD_COPY:-}"
 # Empty preserves PyTorch's bucket policy, or the saved value on resume.
 # NUMERICAL=0 resets this to the PyTorch default too.
 LEAGLE_DDP_BUCKET_CAP_MB="${LEAGLE_DDP_BUCKET_CAP_MB:-}"
-# Persistent teacher probabilities/IDs only; temporary chunk workspace is extra.
-LEAGLE_TEACHER_CACHE_MB="${LEAGLE_TEACHER_CACHE_MB:-}"  # New run: 1024 MiB/rank.
-# Empty uses 128 on a new run, or the saved size on resume.
-LEAGLE_LOSS_CHUNK_SIZE="${LEAGLE_LOSS_CHUNK_SIZE:-}"
-LEAGLE_ATTN_CHUNK_SIZE="${LEAGLE_ATTN_CHUNK_SIZE:-}"
+# These match the E2E recipe. Candidate KL uses CANDIDATE_HEAD_CHUNK_SIZE.
+LEAGLE_TEACHER_CACHE_MB="${LEAGLE_TEACHER_CACHE_MB:-4096}"  # Main-loss cache budget in MiB/rank.
+LEAGLE_LOSS_CHUNK_SIZE="${LEAGLE_LOSS_CHUNK_SIZE:-2048}"
+LEAGLE_ATTN_CHUNK_SIZE="${LEAGLE_ATTN_CHUNK_SIZE:-2048}"
 
-FSDP_SHARD="${FSDP_SHARD:-1}"
+FSDP_SHARD="${FSDP_SHARD:-0}"
 ACTIVATION_CHECKPOINTING="${ACTIVATION_CHECKPOINTING:-0}"  # Frozen backbone has no backward pass.
 RESUME="${RESUME:-0}"
 DRY_RUN="${DRY_RUN:-0}"  # Print the resolved launch command without loading models.
@@ -226,8 +221,8 @@ TRAIN_ARGS=(
     --loss-fn "$LOSS_FN" --on-missing generate --on-generate delete \
 )
 if [[ "$RESUME" == 1 ]]; then
-    # Architecture, optimizer, loss, schedule and memory settings come from the
-    # original run. Endpoint and output paths may change when restarting.
+    # Restore the original source, candidate head, optimizer, schedule, FSDP and
+    # activation checkpointing. Apply the current groups and size arguments below.
     TRAIN_ARGS=(--config "$OUTPUT_DIR/checkpoints/run.yaml" --resume-from-checkpoint
         --log-freq "$LOG_FREQ"
         --no-save-best --checkpoint-freq 1

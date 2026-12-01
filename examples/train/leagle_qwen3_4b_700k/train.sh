@@ -27,6 +27,10 @@ case "$LOOP_MODE" in
     attn|ffn) LOOP_SUFFIX="_${LOOP_MODE}" ;;
     *) echo 'LOOP_MODE must be full, attn or ffn.' >&2; exit 2 ;;
 esac
+LEAGLE_LATENT_ROLLOUT="${LEAGLE_LATENT_ROLLOUT:-}"  # Empty inherits the checkpoint, or defaults to 0.
+if [[ "$LEAGLE_LATENT_ROLLOUT" == 1 ]]; then
+    LOOP_SUFFIX="${LOOP_SUFFIX}_latent"
+fi
 DATA_PATH="${DATA_PATH:-../../datasets/open_perfectblend_qwen3_4b_700k}"
 OUTPUT_DIR="${OUTPUT_DIR:-./output/leagle_qwen3_4b_700k_5ep_d${NUM_LAYERS}_r${NUM_LOOPS}${LOOP_SUFFIX}_fullvocab_5hs}"
 RUN_NAME="${RUN_NAME:-leagle_qwen3_4b_700k_5ep_d${NUM_LAYERS}_r${NUM_LOOPS}${LOOP_SUFFIX}_fullvocab_5hs}"
@@ -72,10 +76,10 @@ LOSS_FN="${LOSS_FN:-$DEFAULT_LOSS_FN}"
 LOSS_IMPLEMENTATION="${LOSS_IMPLEMENTATION:-legacy}"
 
 # Optional intermediate-loop hidden alignment; separate from SAFE/NUMERICAL.
-# Empty: disabled / weight 0.1 on a new run, inherit saved settings on resume.
+# This recipe passes the switch and weight on both new and resumed runs.
 # Requires backbone training; NUM_LOOPS=1 has no intermediate-loop loss.
-LEAGLE_LOOP_HS_LOSS="${LEAGLE_LOOP_HS_LOSS:-}"
-LEAGLE_LOOP_HS_LOSS_WEIGHT="${LEAGLE_LOOP_HS_LOSS_WEIGHT:-}"
+LEAGLE_LOOP_HS_LOSS="${LEAGLE_LOOP_HS_LOSS:-0}"
+LEAGLE_LOOP_HS_LOSS_WEIGHT="${LEAGLE_LOOP_HS_LOSS_WEIGHT:-0.1}"
 
 # Optional candidate head, created and trained from scratch with the draft.
 # RERANK=0 trains it directly through the main loss; RERANK=1 adds detached KL.
@@ -90,15 +94,14 @@ CANDIDATE_HEAD_LOSS_WEIGHT="${CANDIDATE_HEAD_LOSS_WEIGHT:-1.0}"
 CANDIDATE_HEAD_CHUNK_SIZE="${CANDIDATE_HEAD_CHUNK_SIZE:-32}"  # Auxiliary KL only; main loss uses LEAGLE_LOSS_CHUNK_SIZE.
 CANDIDATE_HEAD_TRAIN_STRIDE="${CANDIDATE_HEAD_TRAIN_STRIDE:-}"  # Empty: 1 on a new run, inherit on resume. 8 trains about 1/8 of candidate positions.
 
-# Two optional masters: 0=off, 1=on, empty=use individual/saved settings.
-# A nonempty master overrides its members, including individual CLI flags.
+# Both optimization groups default to on for new and resumed runs.
+# Each group overrides its member flags according to the model and training setup.
 # Safe alone never enables chunking or sparse attention. Numerical=0 also
 # disables their dependent caches and uses native candidate backward replay.
-LEAGLE_SAFE_OPTIMIZATIONS="${LEAGLE_SAFE_OPTIMIZATIONS:-}"
-LEAGLE_NUMERICAL_OPTIMIZATIONS="${LEAGLE_NUMERICAL_OPTIMIZATIONS:-}"
-# Individual switches: empty means off for a new run and inherit on resume.
-# To control members individually, the resolved master must be null/unset;
-# on resume an empty environment value still inherits a saved master.
+LEAGLE_SAFE_OPTIMIZATIONS="${LEAGLE_SAFE_OPTIMIZATIONS:-1}"
+LEAGLE_NUMERICAL_OPTIMIZATIONS="${LEAGLE_NUMERICAL_OPTIMIZATIONS:-1}"
+# Empty individual switches omit their CLI flags. For individual control,
+# run the training CLI with the corresponding group unset.
 LEAGLE_REUSE_TRAINING_KV="${LEAGLE_REUSE_TRAINING_KV:-}"
 LEAGLE_CHUNKED_LOSS="${LEAGLE_CHUNKED_LOSS:-}"
 LEAGLE_SPARSE_ATTENTION="${LEAGLE_SPARSE_ATTENTION:-}"
@@ -117,7 +120,7 @@ LEAGLE_STREAM_MAIN_LOSS="${LEAGLE_STREAM_MAIN_LOSS:-}"  # FP32 only; BF16 uses r
 LEAGLE_ALIGN_CANDIDATE_CHUNKS="${LEAGLE_ALIGN_CANDIDATE_CHUNKS:-}"
 LEAGLE_SELECTIVE_CHECKPOINT="${LEAGLE_SELECTIVE_CHECKPOINT:-}"
 LEAGLE_CACHE_ATTENTION_MASKS="${LEAGLE_CACHE_ATTENTION_MASKS:-}"
-LEAGLE_ATTENTION_MASK_CACHE_MB="${LEAGLE_ATTENTION_MASK_CACHE_MB:-}"  # New run: 64 MiB/rank.
+LEAGLE_ATTENTION_MASK_CACHE_MB="${LEAGLE_ATTENTION_MASK_CACHE_MB:-2048}"  # MiB/rank.
 LEAGLE_FSDP_KEEP_FORWARD_PARAMS="${LEAGLE_FSDP_KEEP_FORWARD_PARAMS:-}"
 LEAGLE_SHARE_OUTPUT_HEAD="${LEAGLE_SHARE_OUTPUT_HEAD:-}"
 # DDP only: bucket views are SAFE; batched copies are NUMERICAL and version-gated.
@@ -127,13 +130,12 @@ LEAGLE_DDP_BATCHED_GRAD_COPY="${LEAGLE_DDP_BATCHED_GRAD_COPY:-}"
 # NUMERICAL=0 resets this to the PyTorch default too.
 LEAGLE_DDP_BUCKET_CAP_MB="${LEAGLE_DDP_BUCKET_CAP_MB:-}"
 # Persistent teacher probabilities/IDs only; temporary chunk workspace is extra.
-LEAGLE_TEACHER_CACHE_MB="${LEAGLE_TEACHER_CACHE_MB:-}"  # New run: 1024 MiB/rank.
-# Empty uses 128 on a new run, or the saved size on resume.
-LEAGLE_LOSS_CHUNK_SIZE="${LEAGLE_LOSS_CHUNK_SIZE:-}"
-LEAGLE_ATTN_CHUNK_SIZE="${LEAGLE_ATTN_CHUNK_SIZE:-}"
+LEAGLE_TEACHER_CACHE_MB="${LEAGLE_TEACHER_CACHE_MB:-4096}"  # MiB/rank.
+LEAGLE_LOSS_CHUNK_SIZE="${LEAGLE_LOSS_CHUNK_SIZE:-2048}"
+LEAGLE_ATTN_CHUNK_SIZE="${LEAGLE_ATTN_CHUNK_SIZE:-2048}"
 
-FSDP_SHARD="${FSDP_SHARD:-1}"
-ACTIVATION_CHECKPOINTING="${ACTIVATION_CHECKPOINTING:-1}"
+FSDP_SHARD="${FSDP_SHARD:-0}"
+ACTIVATION_CHECKPOINTING="${ACTIVATION_CHECKPOINTING:-0}"
 RESUME="${RESUME:-0}"
 DRY_RUN="${DRY_RUN:-0}"  # Print the resolved launch command without loading models.
 
@@ -241,8 +243,9 @@ TRAIN_ARGS=(
     --loss-fn "$LOSS_FN" --on-missing generate --on-generate delete \
 )
 if [[ "$RESUME" == 1 ]]; then
-    # Architecture, optimizer, loss, schedule and memory settings come from the
-    # original run. Endpoint and output paths may change when restarting.
+    # Start from the saved run. The loop loss, optimization groups, cache budgets
+    # and chunk sizes below also apply on resume. FSDP and activation checkpointing
+    # come from run.yaml.
     TRAIN_ARGS=(--config "$OUTPUT_DIR/checkpoints/run.yaml" --resume-from-checkpoint
         --log-freq "$LOG_FREQ"
         --no-save-best --checkpoint-freq 1
@@ -285,7 +288,7 @@ if [[ -n "$PROFILE_FREQ" ]]; then
     fi
     TRAIN_ARGS+=(--profile-freq "$PROFILE_FREQ")
 fi
-for setting in LEAGLE_LOOP_HS_LOSS LEAGLE_SAFE_OPTIMIZATIONS LEAGLE_NUMERICAL_OPTIMIZATIONS \
+for setting in LEAGLE_LATENT_ROLLOUT LEAGLE_LOOP_HS_LOSS LEAGLE_SAFE_OPTIMIZATIONS LEAGLE_NUMERICAL_OPTIMIZATIONS \
     LEAGLE_REUSE_TRAINING_KV LEAGLE_CHUNKED_LOSS LEAGLE_SPARSE_ATTENTION \
     LEAGLE_CANDIDATE_GRAD_ADDMM LEAGLE_TEACHER_CACHE LEAGLE_CACHE_FROZEN_HEAD_WEIGHTS \
     LEAGLE_CACHE_TEACHER_INDICES \

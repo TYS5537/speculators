@@ -40,7 +40,7 @@ from speculators.train.graceful_shutdown import (
     TrainingInterruptedError,
     with_graceful_shutdown,
 )
-from speculators.train.model_config import resolve_resume_logit_feedback
+from speculators.train.model_config import RESUME_ROLLOUT_FIELDS, resolve_resume_rollout
 from speculators.train.optimizers import build_optimizers
 from speculators.train.recovery import BatchRecoveryCoordinator
 from speculators.train.rng import capture_rng_states, restore_rng_states
@@ -323,11 +323,11 @@ class Trainer:
             getattr(model_config, "target_hidden_state_format", None)
             == "deepseek_v4_mean_hc_head"
         )
-        mmuse_resume = (
-            self.resume_from_checkpoint
-            and getattr(model_config, "speculators_model_type", None) == "mmuse"
+        algorithm = getattr(model_config, "speculators_model_type", None)
+        check_rollout = (
+            self.resume_from_checkpoint and algorithm in RESUME_ROLLOUT_FIELDS
         )
-        if not (dsv4 or mmuse_resume):
+        if not (dsv4 or check_rollout):
             return
         from speculators_dsv4.training_contract import (  # noqa: PLC0415
             distributed_validation,
@@ -341,9 +341,10 @@ class Trainer:
         def validate():
             if dsv4:
                 validate_resume_contract(model_config.to_dict(), checkpoint_path)
-            if mmuse_resume and checkpoint_path is not None:
-                resolve_resume_logit_feedback(
-                    checkpoint_path, model_config.correction_logit_feedback
+            if check_rollout and checkpoint_path is not None:
+                field, default = RESUME_ROLLOUT_FIELDS[algorithm]
+                resolve_resume_rollout(
+                    checkpoint_path, algorithm, getattr(model_config, field, default)
                 )
 
         distributed_validation(validate, dist if self.is_distributed else None)

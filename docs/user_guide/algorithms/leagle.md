@@ -16,7 +16,7 @@ LEAGLE 是用于深度 / loop 对照实验的自回归 drafter：保留 DFlash /
 
 给定已经验证的目标上下文，先拼接选定的目标层特征，再做一次 FC + RMSNorm，得到固定上下文 `C`。每个 draft decoder layer 都使用自己的 K/V 投影读取 `C`。
 
-每生成一个候选 token：
+默认模式下，每生成一个候选 token：
 
 1. 将当前已知 token 的 embedding 与上一 token 的 draft hidden state 分别归一化，拼接后用 `input_fc` 映射回 hidden size。第一步的 state 来自最后一个目标位置的融合特征。
 2. 默认 `loop_mode=full` 对同一组 `num_layers` 层执行 `num_loops` 次；也可在每个物理层内只重复 attention 或 FFN。每轮继续更新同一个位置的 hidden state，同类子层的各轮共享权重和 Norm。
@@ -24,7 +24,24 @@ LEAGLE 是用于深度 / loop 对照实验的自回归 drafter：保留 DFlash /
 
 这里的 token/state 融合层位于共享 decoder stack 外部；这是一种新的 KV-conditioned EAGLE 变体，并非原版 EAGLE-3 checkpoint 的兼容加载器。当前 decoder 支持 Qwen3，draft 与 target 使用相同 hidden size。
 
-LEAGLE 没有并行 mask-token backbone、Markov/RNN correction head、confidence head 或 confidence scheduling。它直接按顺序生成候选 token。
+### 先递推 hidden state，再解码整段候选
+
+新训练可加 `--leagle-latent-rollout --ttt-steps 7`。第一步照常融合已知 anchor token 的 embedding 和目标上下文末位的 state，得到 `h1`。随后六步分别将上一步的 `state_norm(h)` 直接送入同一 decoder，每步前进一个位置，保留草稿 KV 历史和可见的目标前缀。后六步跳过 token embedding 和输入融合，整条路径复用已有参数。
+
+推理时，把七个 hidden state 沿位置维拼在一起，一次批量调用输出头，得到七个位置各自的候选分布。正温度时各位置从自己的分布采样，段内已采样的 token 不参与后续 state 计算。target 照常验证这批候选。
+
+训练使用相同的递推，每个位置仍与对应的目标 token 或教师分布计算 loss。完整词表投影会同时保留多个位置的 logits。可用 `--leagle-chunked-loss --leagle-loss-chunk-size 128` 将主损失投影限制为每块最多 128 行。普通分块模式把多个步数合在块内计算，启用教师缓存、按监督位置筛选或候选头辅助损失时，则在收集完 hidden state 后沿用原有的逐步分块路径。
+
+训练 YAML 的字段为 `train.draft.leagle_latent_rollout`，模型保存在 `config.json` 的 `latent_rollout` 字段。新训练和缺少该字段的旧 checkpoint 默认使用逐 token 反馈。`--from-pretrained`、自动续训和原生离线评估都读取已保存的模式。显式提供冲突开关会使训练启动报错。加载 latent 模型继续训练时，默认沿用 checkpoint 中的候选步数，显式设置 `--ttt-steps` 可调整训练展开长度。
+
+Qwen3-4B 脚本默认展开七步。在两个终端都设置 `LEAGLE_LATENT_ROLLOUT=1`，服务和训练会使用带 `_latent` 的实验目录。续训时沿用相同设置，或在两个终端显式指定已有的 `OUTPUT_DIR`。
+
+```bash
+# 在目标服务终端运行
+LEAGLE_LATENT_ROLLOUT=1 bash examples/train/leagle_qwen3_4b_700k/server.sh
+# 在训练终端运行，续训时另加 RESUME=1
+LEAGLE_LATENT_ROLLOUT=1 TTT_STEPS=7 bash examples/train/leagle_qwen3_4b_700k/train.sh
+```
 
 ## 三个独立维度
 
@@ -108,7 +125,7 @@ Qwen3-4B 脚本新训练默认 `MAX_ANCHORS=512`。每个 pack 从移位后有�
 
 LEAGLE 的优化器、loss 与调度参数取自仓库的 [`train_dspark.sh`](../../../examples/train/qwen3_4b_bestarch/train_dspark.sh)。保留 LEAGLE 的层数 / loop、完整词表、目标特征层和 5 epochs，不引入 DSpark 的 Markov / confidence head 及其辅助损失。`training-recipe=upstream` 保留按词表大小命名的缓存和 hidden-state 恢复流程；loss 显式指定 `legacy`，因此使用与 DSpark 相同的 CE / TV 数值实现。两组 attention 均为 SDPA，loss 的实现选项不改变 attention backend。
 
-EAGLE3 训练脚本默认 `FSDP_SHARD=0`、`ACTIVATION_CHECKPOINTING=0`；LEAGLE 仍默认两项均为 `1`。两项均可通过同名环境变量设为 `0` 或 `1`。开启重算时，EAGLE3 使用独立缓存，避免反向传播重复追加 TTT KV；LEAGLE 按物理层重算全部共享 loop。FSDP 分片按物理层执行。这里的默认配置尚需在实际 NPU 集群验证显存和速度。
+EAGLE3 和 LEAGLE 的 Qwen3-4B 训练脚本新开多卡训练时均默认使用 DDP，`FSDP_SHARD=0`、`ACTIVATION_CHECKPOINTING=0`。新运行可通过同名环境变量开启分片或激活重算，续训从原 `run.yaml` 读取这两项。开启重算时，EAGLE3 使用独立缓存，避免反向传播重复追加 TTT KV；LEAGLE 按物理层重算全部共享 loop。FSDP 分片按物理层执行。这里的默认配置尚需在实际 NPU 集群验证显存和速度。
 
 新运行可用环境变量覆盖 `LR`、`WEIGHT_DECAY`、`ADAM_BETA1`、`ADAM_BETA2`、`MAX_GRAD_NORM`、`LOSS_FN`、`LOSS_IMPLEMENTATION`、`EPOCHS`、`SEQ_LENGTH`、`SEED`、`TTT_STEPS`、`TTT_STEP_LOSS_DECAY` 和 scheduler 参数。`LOSS_FN` 也接受仓库已有的加权 JSON，例如 `'{"ce":0.1,"tv":0.9}'`。修改配方时为实验指定新的 `OUTPUT_DIR`，服务端也使用该目录。
 
@@ -193,8 +210,8 @@ bash examples/train/leagle_qwen3_4b_700k/train.sh
 ```
 
 两项设置属于训练 YAML 的 `loss` 组，只写入 `run.yaml` 和启动记录，不加入模型
-`config.json` 或权重；不受 SAFE / NUMERICAL 总开关控制。环境变量留空时续训继承原值，
-`LEAGLE_LOOP_HS_LOSS=0` 显式关闭。新旧 checkpoint 的推理结构和输出路径不变。
+`config.json` 或权重。SAFE / NUMERICAL 总开关独立于这两项。4B 脚本在新训练和续训时都显式传入开关和权重，
+默认关闭、权重为 `0.1`。恢复已开启此监督的实验时，需再次设置 `LEAGLE_LOOP_HS_LOSS=1` 和原权重。
 此功能用于训练 draft 主干，不能与 `--candidate-head-only` 同时启用。
 
 验证集使用相同辅助目标，`loss` 包含加权辅助项，`draft_loss` 保留原主损失，
@@ -228,7 +245,7 @@ LEAGLE 使用已知的 TV 损失实现时，直接从其逐位置结果提取 `1
 
 ### 两个训练优化总开关
 
-训练脚本提供两个独立的可选总开关，默认均留空，不改变现有运行配置：
+Qwen3-4B 的 `train.sh` 默认开启两个总开关。新训练和续训都会传入这两项、两项缓存预算和两项分块大小，环境变量未设置或为空时均采用脚本默认值。
 
 | 环境变量 | CLI | 管理范围 |
 | --- | --- | --- |
@@ -238,7 +255,7 @@ LEAGLE 使用已知的 TV 损失实现时，直接从其逐位置结果提取 `1
 `SAFE` 指在已有 CPU 对照中，相对同一前置计算路径没有发现额外梯度差异，不保证所有 NPU 内核逐元素一致。共享归一化与主 loss 流式梯度放在数值组，是因为其 FP32 优化仍改变运算顺序；BF16 下两项仍按原有规则回退。
 
 - `1`：启用本组满足前置条件的成员；`0`：停用本组。总开关优先于单项设置，无关参数顺序，包括命令行单项覆盖与旧 YAML 中的成员值。
-- 留空：新训练使用已有单项配置；续训继承 `run.yaml` 中的总开关及成员。若要从已启用总开关的运行切回单项控制，将对应 YAML 总开关设为 `null`，而非 `false`。数值组的 `false` 是主动关闭，不是释放控制权。
+- 如需单独控制组内成员，可直接运行训练 CLI，在 YAML 中将对应总开关设为 `null`，再设置所需成员。4B 脚本中，空的总开关环境变量取默认值 `1`。
 - 安全组不主动启用数值前置条件：未使用分块头时不启用 teacher 缓存和冻结输出权重转换复用；未启用稀疏注意力时不启用选择性 checkpoint / mask 缓存；未启用 activation checkpointing 或 FSDP 时，相应优化自动跳过。
 - 数值组明确关闭时，也关闭会隐式引入分块的 teacher 缓存以及依赖稀疏注意力的两项优化。分块 loss 关闭可能显著增加显存。即使安全组开启，也不会绕过此限制。
 - 已有候选头时，数值组 `0` 选择 `LEAGLE_CANDIDATE_BACKWARD_RECOMPUTE=1`，用较慢的原生反向重算代替原有流式候选梯度；数值组 `1` 选择流式路径并开启候选 addmm / 块对齐。未启用候选头时跳过这些成员。两组均不创建候选头或修改层数、loop、LR、loss 配方。
@@ -255,9 +272,9 @@ LEAGLE_SAFE_OPTIMIZATIONS=1 LEAGLE_NUMERICAL_OPTIMIZATIONS=1 \
 bash examples/train/leagle_qwen3_4b_700k/train.sh
 ```
 
-### 实验优化开关（默认关闭）
+### 训练与评估的单项优化
 
-下列开关独立于层数、loop 次数和 TTT 长度。普通训练和优化训练共用同一套 TTT 递推、监督与指标逻辑，关闭开关时保持原有计算行为。对应总开关未设置时，训练脚本中的空值表示新训练默认关闭、续训沿用 `run.yaml`；明确设置 `0` 或 `1` 可覆盖续训配置。总开关非空时按上方规则统一解析成员。推理开关每次评估默认关闭。
+下列开关独立于层数、loop 次数和 TTT 长度。普通训练和优化训练共用同一套 TTT 递推、监督与指标逻辑，关闭开关时保持原有计算行为。以下单项默认值指直接使用训练 CLI 且未配置总开关的情况。4B 脚本按上方总开关和运行条件解析各成员。推理开关每次评估默认关闭。
 
 | 阶段 | 脚本环境变量（设为 `1` 开启）  | CLI 参数                         | 实际行为                                                                                                          |
 | ---- | ------------------------------ | -------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
@@ -277,13 +294,13 @@ bash examples/train/leagle_qwen3_4b_700k/train.sh
 
 每个 CLI 布尔参数均支持对应的 `--no-leagle-…`。训练开关保存在 `run.yaml`，通过模型调用或训练器初始化生效，不增加 checkpoint 权重；评估开关写入 `eval_config.json` 的 `experimental_optimizations`，并传递到每个评估 worker。
 
-`LEAGLE_LOSS_CHUNK_SIZE` / `--leagle-loss-chunk-size` 控制主输出头每块 token 数，`LEAGLE_ATTN_CHUNK_SIZE` / `--leagle-attn-chunk-size` 控制注意力每块 query 数，两者默认 **128**。它们与辅助候选 KL 的 `CANDIDATE_HEAD_CHUNK_SIZE`（默认 32）不同；增大块大小会改变峰值显存和调度开销。主 loss 分块目前支持仓库内置 CE、TV、forward KL 及其加权组合，不接受自定义 callable。分块会在 backward 重算，因此主要用于降低显存，不保证更快。
+`LEAGLE_LOSS_CHUNK_SIZE` / `--leagle-loss-chunk-size` 控制主输出头每块 token 数，`LEAGLE_ATTN_CHUNK_SIZE` / `--leagle-attn-chunk-size` 控制注意力每块 query 数，两者在 4B 脚本中均为 **2048**，训练 CLI 默认均为 **128**。它们与辅助候选 KL 的 `CANDIDATE_HEAD_CHUNK_SIZE`（默认 32）不同；增大块大小会改变峰值显存和调度开销。主 loss 分块目前支持仓库内置 CE、TV、forward KL 及其加权组合，不接受自定义 callable。分块会在 backward 重算，因此主要用于降低显存，不保证更快。
 
 稀疏训练注意力要求 `sdpa` 和零 attention dropout。KV 复用要求不随序列长度变化的 RoPE。稀疏候选要求 checkpoint 已训练候选头且该头已启用；它不改变候选数。静态 KV 容量按请求长度预留，可能增加常驻显存；每轮的合成草稿缓存仍全部丢弃，跨轮只保留 verifier 确认的前缀。非规则位置或滑动窗口仍构造显式 mask。
 
-新增的输出头优化保持默认关闭，也保存在 `trainer` 配置组。`LEAGLE_TEACHER_CACHE` 和 `LEAGLE_MASKED_HEAD` 自动采用分块输出头，共用 `LEAGLE_LOSS_CHUNK_SIZE`；无需同时开启 `LEAGLE_CHUNKED_LOSS`。teacher 缓存仅支持 eager 的 CE、TV、forward KL 及其组合，CPU/NPU 上也兼容脚本默认的 `legacy`；CUDA 使用缓存时应明确设置 `LOSS_IMPLEMENTATION=eager`。不支持 fused/custom loss 时明确报错，不静默切换损失实现。
+输出头优化保存在 `trainer` 配置组。`LEAGLE_TEACHER_CACHE` 和 `LEAGLE_MASKED_HEAD` 自动采用分块输出头，共用 `LEAGLE_LOSS_CHUNK_SIZE`；无需同时开启 `LEAGLE_CHUNKED_LOSS`。teacher 缓存仅支持 eager 的 CE、TV、forward KL 及其组合，CPU/NPU 上也兼容脚本默认的 `legacy`；CUDA 使用缓存时应明确设置 `LOSS_IMPLEMENTATION=eager`。不支持 fused/custom loss 时明确报错，不静默切换损失实现。
 
-`LEAGLE_TEACHER_CACHE_MB` / `--leagle-teacher-cache-mb` 默认 **1024 MiB/卡**，限制常驻 FP32 teacher 概率与 int64 标签的合计容量，临时投影、softmax 和 loss 工作区另计。缓存只覆盖当前 batch 能放下的固定前缀，其余位置仍分块计算，避免有限容量 LRU 在每轮完整遍历中反复失效。缓存不跨 batch、优化器更新或 checkpoint 持久化。全词表 3072 长度的一份完整 FP32 概率约为 1.74 GiB，调大预算前应留出工作区显存。
+`LEAGLE_TEACHER_CACHE_MB` / `--leagle-teacher-cache-mb` 在 4B 脚本中为 **4096 MiB/卡**，训练 CLI 默认 **1024 MiB/卡**，限制常驻 FP32 teacher 概率与 int64 标签的合计容量，临时投影、softmax 和 loss 工作区另计。缓存只覆盖当前 batch 能放下的固定前缀，其余位置仍分块计算，避免有限容量 LRU 在每轮完整遍历中反复失效。缓存不跨 batch、优化器更新或 checkpoint 持久化。全词表 3072 长度的一份完整 FP32 概率约为 1.74 GiB，调大预算前应留出工作区显存。
 
 `LEAGLE_CACHE_FROZEN_HEAD_WEIGHTS` 仅在已启用分块输出头、权重冻结且为 FP32、并使用 BF16/FP16 autocast 时生效。DDP 保留 FP32 参数，而 autocast 不缓存冻结参数，原先每个小块及其反向重算都可能重新转换整张词表矩阵；此选项在当前 loss 图内每份权重只转换一次。共享 draft/teacher 参数时只保留一份转换结果；权重已是 BF16、没有低精度 autocast 或参数可训练时直接使用原权重。它不主动启用分块，也不跨批次缓存。代价是每份不同输出矩阵额外保留低精度副本：Qwen3-4B 全词表约 **742 MiB**，未共享的两份约 **1.45 GiB**，不计入 teacher 概率缓存预算。FSDP 使用 BF16 计算权重时不增加这份副本。
 
@@ -306,7 +323,7 @@ bash examples/train/leagle_qwen3_4b_700k/train.sh
 
 rollout 存储复用要求 `LEAGLE_STATIC_KV=1`，不能搭配 `--no-draft-kv-reuse` 或自定义 proposer。每轮先丢弃整个合成后缀，再写入新增的真实 target-conditioned KV；被接受的合成状态也不会直接保留。容量按请求上限、每个逻辑深度预留，整个请求结束后释放，不在不同请求之间共享。
 
-以下进一步优化同样默认关闭，不要求增加磁盘存储。训练仍使用 `--on-generate delete`，隐藏状态文件用完即删，不保存跨 epoch 的数据缓存。
+以下训练优化由 4B 脚本的总开关按条件启用。训练仍使用 `--on-generate delete`，隐藏状态文件用完即删，不保存跨 epoch 的数据缓存。
 
 | 阶段       | 脚本环境变量（设为 `1` 开启）           | CLI 参数                                  | 实际行为                                                                     |
 | ---------- | --------------------------------------- | ----------------------------------------- | ---------------------------------------------------------------------------- |
@@ -332,10 +349,6 @@ FSDP 参数保留要求 `FSDP_SHARD=1`，以额外设备内存换取较少通信
 LEAGLE_TEACHER_CACHE=1 LEAGLE_TEACHER_CACHE_SUPERVISED=1 LEAGLE_MASKED_HEAD=1 \
 bash examples/train/leagle_qwen3_4b_700k/train.sh
 
-# 先单独对照这两个训练优化，再考虑组合。
-LEAGLE_SHARE_OUTPUT_HEAD=1 bash examples/train/leagle_qwen3_4b_700k/train.sh
-LEAGLE_SHARED_LOSS_NORMALIZATION=1 bash examples/train/leagle_qwen3_4b_700k/train.sh
-
 # 参数保留需要足够的设备内存；默认关闭。
 FSDP_SHARD=1 LEAGLE_FSDP_KEEP_FORWARD_PARAMS=1 \
 bash examples/train/leagle_qwen3_4b_700k/train.sh
@@ -346,17 +359,14 @@ LEAGLE_SELECTIVE_TARGET_HIDDEN_STATES=1 LEAGLE_SHARE_OUTPUT_HEAD=1 \
 bash examples/evaluate/leagle_qwen3_4b_700k.sh
 ```
 
-建议每次只开启一项进行对比，例如：
+以下示例调整 4B 训练配方的块大小或缓存预算，以及评估脚本的推理设置：
 
 ```bash
-LEAGLE_REUSE_TRAINING_KV=1 bash examples/train/leagle_qwen3_4b_700k/train.sh
-LEAGLE_CHUNKED_LOSS=1 LEAGLE_LOSS_CHUNK_SIZE=128 bash examples/train/leagle_qwen3_4b_700k/train.sh
-LEAGLE_SPARSE_ATTENTION=1 LEAGLE_ATTN_CHUNK_SIZE=128 bash examples/train/leagle_qwen3_4b_700k/train.sh
+LEAGLE_LOSS_CHUNK_SIZE=128 bash examples/train/leagle_qwen3_4b_700k/train.sh
+LEAGLE_ATTN_CHUNK_SIZE=128 bash examples/train/leagle_qwen3_4b_700k/train.sh
 LEAGLE_SPARSE_CANDIDATES=1 DRAFT_MODEL=/path/to/candidate-checkpoint bash examples/evaluate/leagle_qwen3_4b_700k.sh
 LEAGLE_STATIC_KV=1 DRAFT_MODEL=/path/to/checkpoint bash examples/evaluate/leagle_qwen3_4b_700k.sh
-LEAGLE_CANDIDATE_GRAD_ADDMM=1 CANDIDATE_HEAD=1 bash examples/train/leagle_qwen3_4b_700k/train.sh
-LEAGLE_TEACHER_CACHE=1 LEAGLE_TEACHER_CACHE_MB=1024 bash examples/train/leagle_qwen3_4b_700k/train.sh
-LEAGLE_MASKED_HEAD=1 bash examples/train/leagle_qwen3_4b_700k/train.sh
+LEAGLE_TEACHER_CACHE_MB=1024 bash examples/train/leagle_qwen3_4b_700k/train.sh
 LEAGLE_STATIC_KV=1 LEAGLE_REUSE_ROLLOUT_BUFFERS=1 DRAFT_MODEL=/path/to/checkpoint bash examples/evaluate/leagle_qwen3_4b_700k.sh
 ```
 
@@ -364,7 +374,7 @@ LEAGLE_STATIC_KV=1 LEAGLE_REUSE_ROLLOUT_BUFFERS=1 DRAFT_MODEL=/path/to/checkpoin
 
 ### 分块、重算与 mask 复用
 
-以下开关默认关闭，支持对应的 `--no-…`，并写入 `run.yaml`。它们不增加模型参数或磁盘数据缓存。
+以下开关支持对应的 `--no-…`，并写入 `run.yaml`。它们不增加模型参数或磁盘数据缓存。
 
 | 脚本环境变量                    | CLI 参数                          | 行为                                                                                                                          |
 | ------------------------------- | --------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
@@ -376,17 +386,17 @@ LEAGLE_STATIC_KV=1 LEAGLE_REUSE_ROLLOUT_BUFFERS=1 DRAFT_MODEL=/path/to/checkpoin
 
 选择性 checkpoint 仍遵循 `ACTIVATION_CHECKPOINTING` 和 `--activation-checkpoint-layers`；未选中的层保持原来的执行方式。注意力的 Q/K/V 及部分层内激活保留到 backward，因此峰值显存可能增加。不要把整个 decoder 的重算开关关闭后仍期待该选项生效。FSDP 参数保留是独立选项。
 
-`LEAGLE_ATTENTION_MASK_CACHE_MB` / `--leagle-attention-mask-cache-mb` 默认 **64 MiB/卡**，只限制缓存持有的 mask 张量字节数；临时工作区和 attention 自身所需的存储另计。缓存满后，其余块按原方式构造，不影响可见性。不同文档、窗口、TTT 步不能混用 mask；缓存不跨 batch，也不会进入 checkpoint。
+`LEAGLE_ATTENTION_MASK_CACHE_MB` / `--leagle-attention-mask-cache-mb` 在 4B 脚本中为 **2048 MiB/卡**，训练 CLI 默认 **64 MiB/卡**，只限制缓存持有的 mask 张量字节数；临时工作区和 attention 自身所需的存储另计。缓存满后，其余块按原方式构造，不影响可见性。不同文档、窗口、TTT 步不能混用 mask；缓存不跨 batch，也不会进入 checkpoint。
 
 ```bash
-# 允许主 loss 块扩大到 512；先确认显存余量。
-CANDIDATE_HEAD=1 CANDIDATE_HEAD_CHUNK_SIZE=512 LEAGLE_ALIGN_CANDIDATE_CHUNKS=1 \
+# 主 loss 设置为 128 时，候选块对齐将实际主块扩大到 512。
+CANDIDATE_HEAD=1 CANDIDATE_HEAD_CHUNK_SIZE=512 LEAGLE_LOSS_CHUNK_SIZE=128 \
 bash examples/train/leagle_qwen3_4b_700k/train.sh
 
-# 单独检查重算粒度和 mask 缓存的收益，再决定是否组合。
-LEAGLE_SPARSE_ATTENTION=1 ACTIVATION_CHECKPOINTING=1 LEAGLE_SELECTIVE_CHECKPOINT=1 \
+# 在配方上分别启用选择性重算、调整 mask 缓存预算。
+ACTIVATION_CHECKPOINTING=1 \
 bash examples/train/leagle_qwen3_4b_700k/train.sh
-LEAGLE_SPARSE_ATTENTION=1 LEAGLE_CACHE_ATTENTION_MASKS=1 LEAGLE_ATTENTION_MASK_CACHE_MB=64 \
+LEAGLE_ATTENTION_MASK_CACHE_MB=64 \
 bash examples/train/leagle_qwen3_4b_700k/train.sh
 ```
 
@@ -394,7 +404,7 @@ bash examples/train/leagle_qwen3_4b_700k/train.sh
 
 ### 主 loss 流式梯度与常驻评估 worker
 
-以下两项默认关闭，可单独启用，不改变模型参数结构或已有 checkpoint 的加载方式。
+训练端的主 loss 流式梯度由数值组控制，评估端的常驻 worker 默认关闭。
 
 | 脚本环境变量                | CLI 参数                    | 行为                                                                                                 |
 | --------------------------- | --------------------------- | ---------------------------------------------------------------------------------------------------- |
@@ -444,7 +454,7 @@ FP32 的本轮逐项及组合测试，整体相对梯度误差最高约 `2.66e-7
 
 ### 可选候选头反向重算
 
-`LEAGLE_CANDIDATE_BACKWARD_RECOMPUTE=1` / `--leagle-candidate-backward-recompute` 默认关闭，要求模型有候选头。脚本空值在新训练中保持关闭，续训继承 `run.yaml`；显式 `0` / `1` 可覆盖保存配置。它不改变参数名、权重形状、辅助 KL 定义或推理逻辑。
+`LEAGLE_CANDIDATE_BACKWARD_RECOMPUTE=1` / `--leagle-candidate-backward-recompute` 默认关闭，要求模型有候选头。4B 脚本启用候选头时，数值组为 `0` 会选择反向重算，为 `1` 会选择流式路径。它不改变参数名、权重形状、辅助 KL 定义或推理逻辑。
 
 原流式实现先在 forward 计算候选参数梯度，最后乘外层 loss 缩放。这个次序在 BF16 下不同于原生 autograd。新路径把梯度留到 backward，包含实际的外层缩放，再使用原生 `log_softmax` 反向。每个完整 TTT step 的输出矩阵梯度在 FP32 中跨块累积，完成后才转换一次参数精度；中间 activation 梯度仍保留原生低精度转换位置。AMP 的候选权重转换在各 step 间共享，避免改变原生权重梯度的累加精度。
 
@@ -453,7 +463,7 @@ FP32 的本轮逐项及组合测试，整体相对梯度误差最高约 `2.66e-7
 代价是额外计算：不复用主 loss 的 dense logits，候选 teacher `W h` 在本路径 forward 和 backward 各计算一次，backward 也重算候选 logits。因此**这是精度对照选项，不能当作提速开关**。保留 detached hidden states、mask 和已有权重引用，不保存整序列 `[L,V]` 激活、不新增磁盘缓存；词表工作区仍受候选块大小限制，backward 使用一组 FP32 `[V,R]` / `[R,H]` 梯度缓冲。
 
 ```bash
-CANDIDATE_HEAD=1 LEAGLE_CANDIDATE_BACKWARD_RECOMPUTE=1 \
+CANDIDATE_HEAD=1 LEAGLE_NUMERICAL_OPTIMIZATIONS=0 \
 bash examples/train/leagle_qwen3_4b_700k/train.sh
 ```
 
@@ -621,8 +631,13 @@ SVD 不保证候选召回率或接受长度与完整头相同，应在相同模�
 对应脚本为 `examples/train/leagle_qwen3_4b_700k/train_candidate_head.sh`，与 E2E 的
 `train.sh` 同目录、同 Bash 格式，环境、路径和参数均集中在文件中，可直接编辑。
 它独立启动共享训练入口，沿用 E2E 的模型/数据路径、NPU 2–7、DDP/FSDP、后台日志、
-PID、TensorBoard、checkpoint 和续训方式。默认 LR=6e-4、5 epochs、rank=640、
-top-k=512、候选 chunk=32；第二阶段默认关闭主干 activation checkpointing，输入噪声为 0。
+PID、TensorBoard、checkpoint 和续训方式。Bash 和 Python 入口新开第二阶段训练时，
+均默认使用多卡 DDP，关闭 activation checkpointing，输入噪声为 0。学习率为 6e-4，
+训练 5 个 epoch，候选头 rank=640、top-k=512，候选 KL 每块计算 32 个位置。
+两个入口默认开启 `LEAGLE_SAFE_OPTIMIZATIONS` 和 `LEAGLE_NUMERICAL_OPTIMIZATIONS`。
+稀疏注意力每块 2048 个位置，每卡 attention mask 缓存预算为 2048 MiB。
+配方也记录了主 loss 分块 2048 和每卡 teacher 缓存预算 4096 MiB。第二阶段只计算候选 KL，
+调节这一步的显存占用可修改 `CANDIDATE_HEAD_CHUNK_SIZE`，主 loss 和 teacher 缓存设置在此阶段不生效。
 层数、loop、词表映射和辅助层取自源 checkpoint；不要通过训练参数覆盖。
 服务的模型和辅助层必须与源 checkpoint 匹配；下面示例使用已有 Qwen3-4B 五辅助层配方：
 
@@ -637,14 +652,16 @@ OUTPUT_DIR=./output/leagle_candidate_r640 \
 CANDIDATE_HEAD_INIT=svd CANDIDATE_HEAD_RANK=640 CANDIDATE_TOP_K=512 \
 bash examples/train/leagle_qwen3_4b_700k/train_candidate_head.sh
 
-# 续训读取第二阶段目录里的 run.yaml 和进度，不改变原始训练任务。
+# 续训读取第二阶段的 run.yaml 和进度。
 RESUME=1 OUTPUT_DIR=./output/leagle_candidate_r640 \
 bash examples/train/leagle_qwen3_4b_700k/train_candidate_head.sh
 ```
 
 设置 `DRY_RUN=1` 只打印完整启动命令。正式启动前会拒绝复用源 checkpoint 目录，
 续训也会检查保存的任务确实为候选头第二阶段。运行记录保存在独立输出目录的
-`logs/`、`tensorboard/` 和 `checkpoints/`；优化开关仍沿用 E2E 的环境变量名。
+`logs/`、`tensorboard/` 和 `checkpoints/`。Bash 续训继承已保存的候选头、FSDP 和
+activation checkpointing 设置，包括候选 KL 分块。两个优化总开关、缓存预算，以及注意力和
+主 loss 的分块大小取当前脚本值。
 
 保存的 checkpoint 可直接交给原有 LEAGLE 评估脚本。`CANDIDATE_HEAD=auto`
 自动使用训练好的候选矩阵；`CANDIDATE_HEAD=0` 进行原完整头对照。评估训练成果时
@@ -653,8 +670,8 @@ bash examples/train/leagle_qwen3_4b_700k/train_candidate_head.sh
 KV/attention、候选梯度及分布式选项。候选训练的加速幅度和召回改善需在目标设备实测。
 
 也可使用参数集中在单个文件中的 Python 启动脚本
-`examples/train/leagle_candidate_head/train.py`。此脚本默认 rank=640、top-k=512，
-其余训练配方保持 LR=6e-4、5 epochs、FSDP、SDPA、TTT=7 和 700k 已预处理数据。
+`examples/train/leagle_candidate_head/train.py`。它使用相同的二阶段默认参数，
+配合 SDPA、7 步 TTT 和 700k 已预处理数据。
 在文件顶部填写 `DRAFT_MODEL` 并调整 `TRAIN_SETTINGS`，或使用同名 CLI 参数覆盖。
 相对路径以仓库根目录为基准；脚本自动启动 torchrun，使用当前 Python 环境，训练在前台运行。
 层数、loop 和词表从源 checkpoint 继承，输出头蒸馏和 provenance 复用现有训练入口。
@@ -727,7 +744,7 @@ Python 脚本的 `--resume` 只允许启动路径、设备与 endpoint 使用当
 | `CANDIDATE_HEAD_CHUNK_SIZE`  | `32`   | `--candidate-head-chunk-size`              |
 | `CANDIDATE_HEAD_TRAIN_STRIDE` | 空（新训练为 `1`，续训继承） | `--candidate-head-train-stride` |
 
-YAML 中对应字段放在 `draft` 组。低秩主输出模式沿用原生 autograd，支持现有分块主 loss、有效位置投影和 teacher 缓存；分块尺寸由 `LEAGLE_LOSS_CHUNK_SIZE` 控制，新训练默认 128。`CANDIDATE_HEAD_LOSS_WEIGHT` 和 `CANDIDATE_HEAD_CHUNK_SIZE` 只控制辅助 KL，对低秩主输出模式无效；`CANDIDATE_TOP_K` 只用于可选的推理精算。两组优化总开关会自动停用辅助候选梯度、候选块对齐和要求输出矩阵冻结的 `stream_main_loss`；单独强制启用这些不适用的路径会报错。
+YAML 中对应字段放在 `draft` 组。低秩主输出模式沿用原生 autograd，支持现有分块主 loss、有效位置投影和 teacher 缓存；分块尺寸由 `LEAGLE_LOSS_CHUNK_SIZE` 控制，4B 脚本默认 2048。`CANDIDATE_HEAD_LOSS_WEIGHT` 和 `CANDIDATE_HEAD_CHUNK_SIZE` 只控制辅助 KL，对低秩主输出模式无效；`CANDIDATE_TOP_K` 只用于可选的推理精算。两组优化总开关会自动停用辅助候选梯度、候选块对齐和要求输出矩阵冻结的 `stream_main_loss`；单独强制启用这些不适用的路径会报错。
 
 以下梯度缓冲说明仅适用于原辅助模式的默认前向累积路径：候选 KL 复用同一 TTT 步中主干已经算出的 dense logits，不再为辅助 teacher 重算完整输出投影。每个 token 分块只执行一次低秩前向，并根据 `q-p` 计算两个矩阵的一阶梯度；所有 TTT 步累加到同一组 FP32 缓冲，最终通过一个 autograd 节点传给参数，保留普通梯度同步、loss 权重和裁剪流程。反向不再重算候选头或完整 teacher，不额外保存全序列词表激活，也不在 forward 中调用 backward。该辅助实现仅支持一阶训练梯度；选择 `leagle_candidate_backward_recompute` 则改为原生反向重算路径。
 

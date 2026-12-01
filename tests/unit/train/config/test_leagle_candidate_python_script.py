@@ -58,8 +58,23 @@ def test_real_dry_run_resolves_stage_two_from_any_working_directory(tmp_path):
     assert cfg.draft.candidate_head_init == "svd"
     assert cfg.draft.candidate_head_rank == 640
     assert cfg.draft.candidate_head_top_k == 512
-    assert cfg.trainer.fsdp_shard
+    assert cfg.draft.candidate_head_chunk_size == 32
+    assert not cfg.trainer.fsdp_shard
     assert not cfg.trainer.activation_checkpointing
+    assert cfg.trainer.leagle_safe_optimizations
+    assert cfg.trainer.leagle_numerical_optimizations
+    assert cfg.trainer.leagle_sparse_attention
+    assert cfg.trainer.leagle_cache_attention_masks
+    assert cfg.trainer.leagle_reuse_training_kv
+    assert cfg.trainer.leagle_candidate_grad_addmm
+    assert cfg.trainer.leagle_ddp_gradient_as_bucket_view
+    assert cfg.trainer.leagle_ddp_batched_grad_copy
+    assert cfg.trainer.leagle_attention_mask_cache_mb == 2048
+    assert cfg.trainer.leagle_attn_chunk_size == 2048
+    assert cfg.trainer.leagle_teacher_cache_mb == 4096
+    assert cfg.trainer.leagle_loss_chunk_size == 2048
+    assert not cfg.trainer.leagle_teacher_cache
+    assert not cfg.trainer.leagle_chunked_loss
     assert cfg.draft.draft_attn_impl == "sdpa"
     assert cfg.optimizer.lr == 6e-4
     assert cfg.data.noise_std == 0
@@ -90,8 +105,17 @@ def test_resume_keeps_saved_training_settings(launcher, tmp_path):
             "320",
             "--lr",
             "0.0002",
-            "--no-fsdp-shard",
-            "--leagle-safe-optimizations",
+            "--fsdp-shard",
+            "--no-leagle-safe-optimizations",
+            "--no-leagle-numerical-optimizations",
+            "--leagle-attention-mask-cache-mb",
+            "64",
+            "--leagle-attn-chunk-size",
+            "128",
+            "--leagle-teacher-cache-mb",
+            "512",
+            "--leagle-loss-chunk-size",
+            "256",
         ]
     )
     cfg = TrainConfig.resolve(launcher.training_arguments(original))
@@ -123,8 +147,15 @@ def test_resume_keeps_saved_training_settings(launcher, tmp_path):
     assert restored.draft.candidate_head_rank == 320
     assert restored.draft.candidate_head_init == "random"
     assert restored.optimizer.lr == 0.0002
-    assert not restored.trainer.fsdp_shard
-    assert restored.trainer.leagle_safe_optimizations
+    assert restored.trainer.fsdp_shard
+    assert not restored.trainer.leagle_safe_optimizations
+    assert not restored.trainer.leagle_numerical_optimizations
+    assert not restored.trainer.leagle_sparse_attention
+    assert restored.trainer.leagle_candidate_backward_recompute
+    assert restored.trainer.leagle_attention_mask_cache_mb == 64
+    assert restored.trainer.leagle_attn_chunk_size == 128
+    assert restored.trainer.leagle_teacher_cache_mb == 512
+    assert restored.trainer.leagle_loss_chunk_size == 256
     assert not restored.trainer.no_resume_from_checkpoint
     assert restored.generation.vllm_endpoint == "http://localhost:9999/v1"
 

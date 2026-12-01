@@ -106,8 +106,8 @@ def test_script_new_run_and_resume_overrides(tmp_path):
     saved.mkdir()
     (saved / "run.yaml").write_text(config.dump_yaml())
     for switch, weight, enabled, expected_weight in (
-        ("", "", True, 0.03),
-        ("0", "", False, 0.03),
+        ("", "", False, 0.1),
+        ("1", "", True, 0.1),
         ("1", "0.02", True, 0.02),
     ):
         resumed = TrainConfig.resolve(

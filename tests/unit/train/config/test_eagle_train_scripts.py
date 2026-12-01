@@ -12,7 +12,7 @@ import pytest
 from speculators.models.dspark.core import DSparkDraftModel
 from speculators.models.leagle import LEagleDraftModel
 from speculators.train.config import TrainConfig
-from tests.standalone.test_qwen4b_bestarch_scripts import training_arguments
+from tests.standalone.test_qwen4b_bestarch_scripts import run_shell, training_arguments
 
 ROOT = Path(__file__).resolve().parents[4]
 BASH = shutil.which("bash") or "C:/Program Files/Git/bin/bash.exe"
@@ -48,6 +48,26 @@ def test_leagle_anchor_budget_reloads_or_overrides_saved_recipe(tmp_path):
     assert TrainConfig.resolve(launch_args("leagle", **resume)).data.max_anchors == 32
     full = TrainConfig.resolve(launch_args("leagle", **resume, MAX_ANCHORS="0"))
     assert full.data.max_anchors == 0
+
+
+def test_leagle_latent_rollout_launcher_inherits_saved_recipe(tmp_path):
+    flags = launch_args("leagle", MODEL="model", LEAGLE_LATENT_ROLLOUT="1")
+    cfg = TrainConfig.resolve(flags)
+    assert cfg.draft.leagle_latent_rollout
+    assert cfg.loss.ttt_steps == 7
+    assert "_r1_latent_fullvocab" in str(cfg.trainer.save_path)
+    server = ROOT / "examples/train/leagle_qwen3_4b_700k/server.sh"
+    settings = server.read_text().split("# ============ Launch ============")[0]
+    result = run_shell(
+        f'LEAGLE_LATENT_ROLLOUT=1\n{settings}\nprintf "%s" "$HIDDEN_STATES_PATH"\n'
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == cfg.flatten()["hidden_states_path"]
+    path = tmp_path / "checkpoints"
+    path.mkdir()
+    (path / "run.yaml").write_text(cfg.dump_yaml())
+    flags = launch_args("leagle", RESUME="1", OUTPUT_DIR=tmp_path.as_posix())
+    assert TrainConfig.resolve(flags).draft.leagle_latent_rollout
 
 
 @pytest.mark.parametrize("rerank", ["0", "1"])
@@ -210,74 +230,52 @@ def test_ddp_script_options_and_resume(tmp_path):
         )
     )
     assert overridden.trainer.leagle_ddp_bucket_cap_mb == 32
-    assert not overridden.trainer.leagle_cache_teacher_indices
-    assert not any(overridden.flatten()[name.lower()] for name in flags)
+    # The masters enable their eligible members even with individual switches off.
+    assert overridden.trainer.leagle_cache_teacher_indices
+    assert all(overridden.flatten()[name.lower()] for name in flags)
 
 
-def test_leagle_optimization_script_resume_inherits_or_explicitly_overrides(tmp_path):
-    names = (
-        "LEAGLE_REUSE_TRAINING_KV",
-        "LEAGLE_CHUNKED_LOSS",
-        "LEAGLE_SPARSE_ATTENTION",
-        "LEAGLE_CANDIDATE_GRAD_ADDMM",
-        "LEAGLE_CANDIDATE_BACKWARD_RECOMPUTE",
-        "LEAGLE_TEACHER_CACHE",
-        "LEAGLE_MASKED_HEAD",
-        "LEAGLE_ALIGN_CANDIDATE_CHUNKS",
-        "LEAGLE_SELECTIVE_CHECKPOINT",
-        "LEAGLE_CACHE_ATTENTION_MASKS",
-    )
-    defaults = TrainConfig.resolve(launch_args("leagle", MODEL="model")).flatten()
-    assert all(defaults[name.lower()] is False for name in names)
+def test_leagle_script_reapplies_optimization_defaults_on_resume(tmp_path):
+    sizes = {
+        "LEAGLE_LOSS_CHUNK_SIZE": "2048",
+        "LEAGLE_ATTN_CHUNK_SIZE": "2048",
+        "LEAGLE_TEACHER_CACHE_MB": "4096",
+        "LEAGLE_ATTENTION_MASK_CACHE_MB": "2048",
+    }
+    original_sizes = {
+        "LEAGLE_LOSS_CHUNK_SIZE": "256",
+        "LEAGLE_ATTN_CHUNK_SIZE": "64",
+        "LEAGLE_TEACHER_CACHE_MB": "512",
+        "LEAGLE_ATTENTION_MASK_CACHE_MB": "7",
+    }
     original = TrainConfig.resolve(
         launch_args(
             "leagle",
             MODEL="model",
-            **dict.fromkeys(names, "1"),
-            CANDIDATE_HEAD="1",
-            LEAGLE_LOSS_CHUNK_SIZE="256",
-            LEAGLE_ATTN_CHUNK_SIZE="64",
-            LEAGLE_TEACHER_CACHE_MB="512",
-            LEAGLE_ATTENTION_MASK_CACHE_MB="7",
+            LEAGLE_SAFE_OPTIMIZATIONS="0",
+            LEAGLE_NUMERICAL_OPTIMIZATIONS="0",
+            **original_sizes,
         )
     )
+    assert not original.trainer.leagle_safe_optimizations
+    assert not original.trainer.leagle_numerical_optimizations
+    for name, value in original_sizes.items():
+        assert getattr(original.trainer, name.lower()) == int(value)
     path = tmp_path / "checkpoints"
     path.mkdir()
     (path / "run.yaml").write_text(original.dump_yaml())
-    resumed = TrainConfig.resolve(
-        launch_args("leagle", RESUME="1", OUTPUT_DIR=tmp_path.as_posix())
-    ).flatten()
-    assert all(resumed[name.lower()] is True for name in names)
-    assert resumed["leagle_loss_chunk_size"] == 256
-    assert resumed["leagle_teacher_cache_mb"] == 512
-    assert resumed["leagle_attention_mask_cache_mb"] == 7
-    overridden = TrainConfig.resolve(
-        launch_args(
-            "leagle",
-            RESUME="1",
-            OUTPUT_DIR=tmp_path.as_posix(),
-            LEAGLE_CHUNKED_LOSS="0",
-            LEAGLE_CANDIDATE_BACKWARD_RECOMPUTE="0",
-            LEAGLE_ATTN_CHUNK_SIZE="32",
-            LEAGLE_MASKED_HEAD="0",
-            LEAGLE_TEACHER_CACHE_MB="256",
-            LEAGLE_ALIGN_CANDIDATE_CHUNKS="0",
-            LEAGLE_SELECTIVE_CHECKPOINT="0",
-            LEAGLE_CACHE_ATTENTION_MASKS="0",
-            LEAGLE_ATTENTION_MASK_CACHE_MB="3",
-        )
-    ).flatten()
-    assert not overridden["leagle_chunked_loss"]
-    assert not overridden["leagle_candidate_backward_recompute"]
-    assert overridden["leagle_reuse_training_kv"]
-    assert overridden["leagle_sparse_attention"]
-    assert overridden["leagle_attn_chunk_size"] == 32
-    assert not overridden["leagle_masked_head"]
-    assert overridden["leagle_teacher_cache_mb"] == 256
-    assert overridden["leagle_attention_mask_cache_mb"] == 3
-    assert not overridden["leagle_align_candidate_chunks"]
-    assert not overridden["leagle_selective_checkpoint"]
-    assert not overridden["leagle_cache_attention_masks"]
+    for env in ({"MODEL": "model"}, {"RESUME": "1", "OUTPUT_DIR": tmp_path.as_posix()}):
+        trainer = TrainConfig.resolve(launch_args("leagle", **env)).trainer
+        assert trainer.leagle_safe_optimizations
+        assert trainer.leagle_numerical_optimizations
+        assert trainer.leagle_chunked_loss
+        assert trainer.leagle_sparse_attention
+        assert trainer.leagle_teacher_cache
+        assert trainer.leagle_cache_attention_masks
+        assert not trainer.leagle_selective_checkpoint
+        assert not trainer.leagle_candidate_grad_addmm
+        for name, value in sizes.items():
+            assert getattr(trainer, name.lower()) == int(value)
 
 
 @pytest.mark.parametrize("algorithm", ["eagle3", "leagle"])
@@ -299,8 +297,8 @@ def test_default_recipes_resolve_without_changing_training_budget(algorithm):
     )
     assert args["full_attention_indices"] == [0]
     assert args["training_recipe"] == "upstream"  # Retain size-keyed vocab caches.
-    assert args["fsdp_shard"] is (algorithm == "leagle")
-    assert args["activation_checkpointing"] is (algorithm == "leagle")
+    assert not args["fsdp_shard"]
+    assert not args["activation_checkpointing"]
     if algorithm == "eagle3":
         assert args["adam_beta2"] == 0.95
         assert args["max_grad_norm"] == 0.5
@@ -409,6 +407,7 @@ def test_resume_old_muon_yaml_keeps_historical_optimizer_and_clipping(
     (path / "run.yaml").write_text(
         f"train:\n  speculator_type: {algorithm}\n  training_recipe: upstream\n"
         "  verifier:\n    verifier_name_or_path: model\n"
+        "  draft:\n    draft_attn_impl: sdpa\n"
         "  optimizer:\n    optimizer: muon\n    lr: 0.0001\n    muon_lr: 0.0001\n"
         "  loss:\n    loss_fn: kl_div\n    loss_implementation: eager\n"
     )
@@ -455,7 +454,13 @@ def test_priority_switches_keep_delete_policy_and_resume_overrides(tmp_path):
     path = tmp_path / "checkpoints"
     path.mkdir()
     (path / "run.yaml").write_text(config.dump_yaml())
-    for overrides, enabled in (({}, True), (dict.fromkeys(flags, "0"), False)):
+    for overrides, enabled in (
+        ({}, True),
+        (
+            {"LEAGLE_SAFE_OPTIMIZATIONS": "0", "LEAGLE_NUMERICAL_OPTIMIZATIONS": "0"},
+            False,
+        ),
+    ):
         resumed = TrainConfig.resolve(
             launch_args(
                 "leagle", RESUME="1", OUTPUT_DIR=tmp_path.as_posix(), **overrides
