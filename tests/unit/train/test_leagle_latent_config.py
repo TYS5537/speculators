@@ -3,12 +3,14 @@
 import json
 
 import pytest
+import torch
 
 from speculators import SpeculatorModelConfig
 from speculators.train import cli
 from speculators.train.config import TrainConfig
 from speculators.train.legacy_cli import parse_train_args
 from speculators.train.model_config import plan_pretrained_config_overrides
+from speculators.train.model_init import build_draft_model
 from tests.unit.models.test_leagle import make_model
 
 _BASE = ["--verifier-name-or-path", "local", "--speculator-type", "leagle"]
@@ -126,3 +128,151 @@ def test_pretrained_latent_horizon_replays_from_manifest(tmp_path, override):
 def test_fresh_latent_rollout_requires_leagle(parse):
     with pytest.raises(SystemExit):
         parse(["--verifier-name-or-path", "local", "--leagle-latent-rollout"])
+
+
+@pytest.mark.parametrize("mode", ["state_projection", "distilled"])
+def test_feedback_training_flags_and_source_conversion(tmp_path, mode):
+    flags = [
+        *_BASE,
+        "--from-pretrained",
+        "ar-source",
+        "--leagle-latent-feedback",
+        mode,
+        "--leagle-feedback-rank",
+        "8",
+        "--leagle-feedback-top-k",
+        "3",
+        "--leagle-feedback-loss-weight",
+        "0.25",
+    ]
+    cfg = TrainConfig.resolve(flags)
+    args = parse_train_args(flags)
+    assert args.leagle_latent_rollout
+    assert cfg.draft.leagle_latent_rollout
+    assert cfg.loss.leagle_feedback_top_k == args.leagle_feedback_top_k == 3
+    assert (
+        cfg.loss.leagle_feedback_loss_weight == args.leagle_feedback_loss_weight == 0.25
+    )
+    source = make_model().config
+    inherited, overrides = plan_pretrained_config_overrides(
+        args, source, args._provided_model_config_dests
+    )
+    assert overrides == {
+        "latent_feedback": mode,
+        "latent_rollout": True,
+        "feedback_rank": 8,
+    }
+    assert inherited["leagle_latent_rollout"]
+    cli._resolve_checkpoint_rollout(cfg, source)
+    assert source.latent_rollout is False
+    manifest = tmp_path / "run.yaml"
+    manifest.write_text(cfg.dump_yaml())
+    replay = TrainConfig.resolve(["--config", str(manifest)])
+    assert replay.draft == cfg.draft
+    assert replay.loss == cfg.loss
+
+
+def test_feedback_auto_resume_inherits_or_rejects_destination(tmp_path):
+    checkpoint = tmp_path / "0"
+    checkpoint.mkdir()
+    (checkpoint / "config.json").write_text(
+        '{"latent_rollout": true, "latent_feedback": "distilled", "feedback_rank": 12}'
+    )
+    flags = [*_BASE, "--save-path", str(tmp_path)]
+    cfg = TrainConfig.resolve(flags)
+    cli._resolve_checkpoint_rollout(cfg)
+    assert cfg.draft.leagle_latent_feedback == "distilled"
+    assert cfg.draft.leagle_feedback_rank == 12
+    for flag, value in (
+        ("--leagle-latent-feedback", "identity"),
+        ("--leagle-feedback-rank", "8"),
+    ):
+        with pytest.raises(ValueError, match="Cannot resume"):
+            cli._resolve_checkpoint_rollout(TrainConfig.resolve([*flags, flag, value]))
+
+
+def test_converted_run_yaml_resumes_against_destination_and_original_ar_source(
+    tmp_path,
+):
+    checkpoint = tmp_path / "0"
+    checkpoint.mkdir()
+    (checkpoint / "config.json").write_text(
+        '{"latent_rollout": true, "latent_feedback": "distilled", "feedback_rank": 8}'
+    )
+    source = make_model().config
+    cfg = TrainConfig.resolve(
+        [
+            *_BASE,
+            "--from-pretrained",
+            "ar-source",
+            "--no-resume-from-checkpoint",
+            "--save-path",
+            str(tmp_path),
+            "--leagle-latent-feedback",
+            "distilled",
+            "--leagle-feedback-rank",
+            "8",
+            "--leagle-feedback-top-k",
+            "3",
+        ]
+    )
+    cli._resolve_checkpoint_rollout(cfg, source)
+    manifest = tmp_path / "run.yaml"
+    manifest.write_text(cfg.dump_yaml())
+    flags = ["--config", str(manifest), "--resume-from-checkpoint"]
+    resumed = TrainConfig.resolve(flags)
+    cli._resolve_checkpoint_rollout(resumed, source)
+    assert resumed.draft.leagle_latent_feedback == "distilled"
+    assert resumed.draft.leagle_feedback_rank == 8
+    assert resumed.loss.leagle_feedback_top_k == 3
+    assert not source.latent_rollout
+    with pytest.raises(ValueError, match="Cannot resume .*feedback_rank=4"):
+        cli._resolve_checkpoint_rollout(
+            TrainConfig.resolve([*flags, "--leagle-feedback-rank", "4"]), source
+        )
+
+
+@pytest.mark.parametrize("source_mode", ["identity", "state_projection"])
+def test_weighted_checkpoint_converts_after_loading_original_weights(
+    tmp_path, monkeypatch, source_mode
+):
+    original = make_model()
+    if source_mode == "state_projection":
+        original.configure_latent_feedback("state_projection", 4)
+    original.save_pretrained(tmp_path)
+    model_type = type(original)
+    # Source draft weights are real; avoid resolving an external target model.
+    monkeypatch.setattr(model_type, "load_verifier_weights", lambda self: None)
+    args = parse_train_args(
+        [
+            *_BASE,
+            "--from-pretrained",
+            str(tmp_path),
+            "--leagle-latent-feedback",
+            "distilled",
+            "--leagle-feedback-rank",
+            "4",
+            "--draft-attn-impl",
+            "eager",
+        ]
+    )
+    converted = build_draft_model(args, model_type, None, None, None)
+    assert converted.config.latent_feedback == "distilled"
+    assert converted.config.feedback_rank == 4
+    assert converted.feedback_mlp is not None
+    torch.testing.assert_close(converted.input_fc.weight, original.input_fc.weight)
+    saved_source = SpeculatorModelConfig.from_pretrained(tmp_path)
+    assert saved_source.latent_feedback == source_mode
+
+
+@pytest.mark.parametrize("parse", [parse_train_args, TrainConfig.resolve])
+def test_explicit_ar_and_feedback_conflict(parse):
+    with pytest.raises(SystemExit):
+        parse(
+            [
+                *_BASE,
+                "--leagle-latent-feedback",
+                "distilled",
+                "--no-leagle-latent-rollout",
+            ]
+        )

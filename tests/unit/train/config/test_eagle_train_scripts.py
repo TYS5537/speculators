@@ -70,6 +70,33 @@ def test_leagle_latent_rollout_launcher_inherits_saved_recipe(tmp_path):
     assert TrainConfig.resolve(flags).draft.leagle_latent_rollout
 
 
+def test_leagle_feedback_launcher_starts_from_ar_and_pairs_server_path():
+    flags = launch_args(
+        "leagle",
+        MODEL="model",
+        DRAFT_MODEL="ar-draft",
+        LEAGLE_LATENT_FEEDBACK="distilled",
+        LEAGLE_FEEDBACK_RANK="12",
+        LEAGLE_FEEDBACK_TOP_K="4",
+        LEAGLE_FEEDBACK_LOSS_WEIGHT="0.5",
+    )
+    cfg = TrainConfig.resolve(flags)
+    assert cfg.draft.from_pretrained == "ar-draft"
+    assert cfg.draft.leagle_latent_feedback == "distilled"
+    assert cfg.draft.leagle_latent_rollout
+    assert cfg.draft.leagle_feedback_rank == 12
+    assert cfg.loss.leagle_feedback_top_k == 4
+    assert cfg.loss.leagle_feedback_loss_weight == 0.5
+    server = ROOT / "examples/train/leagle_qwen3_4b_700k/server.sh"
+    settings = server.read_text().split("# ============ Launch ============")[0]
+    result = run_shell(
+        f"LEAGLE_LATENT_FEEDBACK=distilled\n{settings}\n"
+        'printf "%s" "$HIDDEN_STATES_PATH"\n'
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == cfg.flatten()["hidden_states_path"]
+
+
 @pytest.mark.parametrize("rerank", ["0", "1"])
 def test_candidate_head_train_switch_reaches_model_config_and_resume(tmp_path, rerank):
     flags = launch_args(

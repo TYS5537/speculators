@@ -28,7 +28,13 @@ case "$LOOP_MODE" in
     *) echo 'LOOP_MODE must be full, attn or ffn.' >&2; exit 2 ;;
 esac
 LEAGLE_LATENT_ROLLOUT="${LEAGLE_LATENT_ROLLOUT:-}"  # Empty inherits the checkpoint, or defaults to 0.
-if [[ "$LEAGLE_LATENT_ROLLOUT" == 1 ]]; then
+LEAGLE_LATENT_FEEDBACK="${LEAGLE_LATENT_FEEDBACK:-}"  # identity, state_projection or distilled; empty inherits.
+LEAGLE_FEEDBACK_RANK="${LEAGLE_FEEDBACK_RANK:-}"  # Distilled bottleneck; default 256.
+LEAGLE_FEEDBACK_TOP_K="${LEAGLE_FEEDBACK_TOP_K:-}"  # Default 1 for a greedy embedding target.
+LEAGLE_FEEDBACK_LOSS_WEIGHT="${LEAGLE_FEEDBACK_LOSS_WEIGHT:-}"  # Default 1.0.
+if [[ "$LEAGLE_LATENT_FEEDBACK" == distilled || "$LEAGLE_LATENT_FEEDBACK" == state_projection ]]; then
+    LOOP_SUFFIX="${LOOP_SUFFIX}_latent_${LEAGLE_LATENT_FEEDBACK}"
+elif [[ "$LEAGLE_LATENT_ROLLOUT" == 1 ]]; then
     LOOP_SUFFIX="${LOOP_SUFFIX}_latent"
 fi
 DATA_PATH="${DATA_PATH:-../../datasets/open_perfectblend_qwen3_4b_700k}"
@@ -84,9 +90,9 @@ LEAGLE_LOOP_HS_LOSS_WEIGHT="${LEAGLE_LOOP_HS_LOSS_WEIGHT:-0.1}"
 # Optional candidate head, created and trained from scratch with the draft.
 # RERANK=0 trains it directly through the main loss; RERANK=1 adds detached KL.
 CANDIDATE_HEAD="${CANDIDATE_HEAD:-0}"
-CANDIDATE_HEAD_ONLY="${CANDIDATE_HEAD_ONLY:-0}"  # Second stage: freeze a loaded draft, train candidate KL only.
+CANDIDATE_HEAD_ONLY="${CANDIDATE_HEAD_ONLY:-0}"  # Frozen backbone; candidate KL plus optional distilled feedback MSE.
 CANDIDATE_HEAD_INIT="${CANDIDATE_HEAD_INIT:-svd}"  # New second-stage head: svd or random; existing head weights are retained.
-DRAFT_MODEL="${DRAFT_MODEL:-}"  # Required for a new CANDIDATE_HEAD_ONLY=1 run.
+DRAFT_MODEL="${DRAFT_MODEL:-}"  # Optional source for backbone training; required for candidate-only training.
 CANDIDATE_RERANK="${CANDIDATE_RERANK:-1}"  # 0: low-rank main loss; 1: dense main loss + auxiliary retrieval KL.
 CANDIDATE_HEAD_RANK="${CANDIDATE_HEAD_RANK:-256}"
 CANDIDATE_TOP_K="${CANDIDATE_TOP_K:-128}"
@@ -182,7 +188,7 @@ if [[ "$RESUME" == 0 && "$DRY_RUN" == 0 ]] && [[ ! -d "$MODEL" || ! -d "$DATA_PA
 fi
 # Upstream uses size-keyed mappings. Do not silently fall back to full vocabulary
 # when only another experiment's legacy t2d.npy/d2t.npy files are present.
-if [[ "$RESUME" == 0 && "$DRY_RUN" == 0 && "$CANDIDATE_HEAD_ONLY" == 0 && ! -f "$TOKEN_FREQ_PATH" ]] &&
+if [[ "$RESUME" == 0 && "$DRY_RUN" == 0 && -z "$DRAFT_MODEL" && ! -f "$TOKEN_FREQ_PATH" ]] &&
    [[ ! -f "$DATA_PATH/d2t-${DRAFT_VOCAB_SIZE}.npy" ||
       ! -f "$DATA_PATH/t2d-${DRAFT_VOCAB_SIZE}.npy" ]]; then
     echo "Need $TOKEN_FREQ_PATH or paired d2t-${DRAFT_VOCAB_SIZE}.npy/t2d-${DRAFT_VOCAB_SIZE}.npy in DATA_PATH." >&2
@@ -255,6 +261,8 @@ else
     if [[ "$CANDIDATE_HEAD_ONLY" == 1 ]]; then
         TRAIN_ARGS+=(--from-pretrained "$DRAFT_MODEL" --candidate-head-only
             --candidate-head-init "$CANDIDATE_HEAD_INIT")
+    elif [[ -n "$DRAFT_MODEL" ]]; then
+        TRAIN_ARGS+=(--from-pretrained "$DRAFT_MODEL")
     else
         TRAIN_ARGS+=(--num-layers "$NUM_LAYERS" --num-loops "$NUM_LOOPS"
             --loop-mode "$LOOP_MODE"
@@ -307,7 +315,7 @@ for setting in LEAGLE_LATENT_ROLLOUT LEAGLE_LOOP_HS_LOSS LEAGLE_SAFE_OPTIMIZATIO
         *) echo "$setting must be empty, 0 or 1." >&2; exit 2 ;;
     esac
 done
-for setting in LEAGLE_LOSS_CHUNK_SIZE LEAGLE_ATTN_CHUNK_SIZE LEAGLE_TEACHER_CACHE_MB \
+for setting in LEAGLE_FEEDBACK_RANK LEAGLE_FEEDBACK_TOP_K LEAGLE_LOSS_CHUNK_SIZE LEAGLE_ATTN_CHUNK_SIZE LEAGLE_TEACHER_CACHE_MB \
     LEAGLE_ATTENTION_MASK_CACHE_MB LEAGLE_DDP_BUCKET_CAP_MB CANDIDATE_HEAD_TRAIN_STRIDE; do
     if [[ -n "${!setting}" ]]; then
         if [[ ! "${!setting}" =~ ^[1-9][0-9]*$ ]]; then
@@ -317,6 +325,8 @@ for setting in LEAGLE_LOSS_CHUNK_SIZE LEAGLE_ATTN_CHUNK_SIZE LEAGLE_TEACHER_CACH
         TRAIN_ARGS+=("--${flag//_/-}" "${!setting}")
     fi
 done
+if [[ -n "$LEAGLE_LATENT_FEEDBACK" ]]; then TRAIN_ARGS+=(--leagle-latent-feedback "$LEAGLE_LATENT_FEEDBACK"); fi
+if [[ -n "$LEAGLE_FEEDBACK_LOSS_WEIGHT" ]]; then TRAIN_ARGS+=(--leagle-feedback-loss-weight "$LEAGLE_FEEDBACK_LOSS_WEIGHT"); fi
 if [[ -n "$LEAGLE_LOOP_HS_LOSS_WEIGHT" ]]; then
     TRAIN_ARGS+=(--leagle-loop-hs-loss-weight "$LEAGLE_LOOP_HS_LOSS_WEIGHT")
 fi

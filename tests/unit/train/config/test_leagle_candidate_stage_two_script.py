@@ -30,6 +30,23 @@ def launch(*, cwd=ROOT, **settings):
     )
 
 
+def test_second_stage_feedback_architecture_reaches_trainer():
+    result = launch(
+        LEAGLE_LATENT_FEEDBACK="distilled",
+        LEAGLE_FEEDBACK_RANK="12",
+        LEAGLE_FEEDBACK_TOP_K="2",
+        LEAGLE_FEEDBACK_LOSS_WEIGHT="0.25",
+    )
+    assert result.returncode == 0, result.stderr
+    command = shlex.split(result.stdout)
+    cfg = TrainConfig.resolve(command[command.index("speculators.train") + 1 :])
+    assert cfg.draft.candidate_head_only
+    assert cfg.draft.leagle_latent_rollout
+    assert cfg.draft.leagle_feedback_rank == 12
+    assert cfg.loss.leagle_feedback_top_k == 2
+    assert cfg.loss.leagle_feedback_loss_weight == 0.25
+
+
 def test_standalone_defaults_match_e2e_paths_and_training_budget(tmp_path):
     common = {"MODEL": "../../Qwen3-4B", "DATA_PATH": "../../datasets/prepared_700k"}
     e2e = TrainConfig.resolve(launch_args("leagle", **common)).flatten()

@@ -261,8 +261,16 @@ def save_fixture(tmp_path, loop_mode="full"):
     )
 
 
-def test_saved_checkpoint_to_dataset_results_and_provenance(tmp_path):
+@pytest.mark.parametrize("distilled", [False, True])
+def test_saved_checkpoint_to_dataset_results_and_provenance(tmp_path, distilled):
     args = save_fixture(tmp_path)
+    if distilled:
+        _, draft, _ = leagle.load_models(args)
+        draft.configure_latent_feedback("distilled", 4)
+        with torch.no_grad():
+            draft.feedback_mlp.up_proj.weight.normal_(std=0.1)
+        args.draft_model = str(tmp_path / "distilled")
+        draft.save_pretrained(args.draft_model)
     leagle.run(args, entrypoint=Path("scripts/evaluate/leagle_offline_eval.py"))
     rows = json.loads((args.output_dir / "summary.json").read_text())
     assert rows[0]["num_requests"] == 2
@@ -271,6 +279,8 @@ def test_saved_checkpoint_to_dataset_results_and_provenance(tmp_path):
     assert rows[0]["num_proposals"] > 0
     metadata = json.loads((args.output_dir / "eval_config.json").read_text())
     assert metadata["draft_config"]["num_loops"] == 3
+    assert metadata["latent_feedback"] == ("distilled" if distilled else "identity")
+    assert metadata["latent_rollout"] is distilled
     assert metadata["arguments"]["check_greedy"] is True
     assert metadata["arguments"]["draft_attn_impl"] == "sdpa"
     assert (args.output_dir / "eval_command.txt").is_file()
@@ -283,9 +293,26 @@ def test_saved_checkpoint_to_dataset_results_and_provenance(tmp_path):
     assert all("accepted_draft_lengths" in sample for sample in samples)
 
 
+def test_state_projection_can_evaluate_an_unmodified_ar_checkpoint(tmp_path):
+    args = save_fixture(tmp_path)
+    config = Path(args.draft_model) / "config.json"
+    original = config.read_bytes()
+    args.leagle_latent_feedback = "state_projection"
+    leagle.run(args, entrypoint=Path("scripts/evaluate/leagle_offline_eval.py"))
+    metadata = json.loads((args.output_dir / "eval_config.json").read_text())
+    assert metadata["latent_feedback"] == "state_projection"
+    assert not metadata["draft_config"].get("latent_rollout", False)
+    assert metadata["latent_rollout"]
+    assert config.read_bytes() == original
+    args.leagle_latent_feedback = "distilled"
+    with pytest.raises(ValueError, match="trained feedback MLP"):
+        leagle.load_models(args)
+
+
 def test_worker_preserves_budget_sdpa_and_audit_and_shard_statistics(tmp_path):
     args = save_fixture(tmp_path)
     args.spec_tokens = 3
+    args.leagle_latent_feedback = "state_projection"
     args.ascend_devices = "0,1"
     command = parallel.worker_command(
         args,
@@ -298,6 +325,7 @@ def test_worker_preserves_budget_sdpa_and_audit_and_shard_statistics(tmp_path):
     )
     worker_args = leagle.build_parser().parse_args(command[2:])
     assert worker_args.spec_tokens == 3
+    assert worker_args.leagle_latent_feedback == "state_projection"
     assert worker_args.target_attn_impl == worker_args.draft_attn_impl == "sdpa"
     assert worker_args.check_greedy
     assert worker_args.worker_shard_index == 1

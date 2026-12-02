@@ -109,6 +109,14 @@ class BaseCheckpointer:
     ):
         raise NotImplementedError
 
+    def _load_model_weights(self, model, device, float_dtype):
+        state = load_safetensors_state_dict(
+            self.model_path(self.previous_epoch), device
+        )
+        state = convert_float_dtype(state, float_dtype or model.dtype)
+        prepare = getattr(model, "_prepare_checkpoint_state_dict", None)
+        return prepare(state) if prepare is not None else state
+
     @abstractmethod
     def load_optimizer_state_dict(
         self,
@@ -647,13 +655,7 @@ class SingleGPUCheckpointer(BaseCheckpointer):
         self, model: PreTrainedModel, float_dtype: torch.dtype | None = None
     ):
         device = get_current_device()
-        full_state_dict = load_safetensors_state_dict(
-            self.model_path(self.previous_epoch),
-            device,
-        )
-        full_state_dict = convert_float_dtype(
-            full_state_dict, float_dtype or model.dtype
-        )
+        full_state_dict = self._load_model_weights(model, device, float_dtype)
         # Note: `strict=False` because we don't load the verifier weights
         model.load_state_dict(full_state_dict, strict=False)
 
@@ -710,15 +712,7 @@ class DistributedCheckpointer(BaseCheckpointer):
     def load_model_state_dict(
         self, model: PreTrainedModel, float_dtype: torch.dtype | None = None
     ):
-        full_state_dict = load_safetensors_state_dict(
-            self.model_path(self.previous_epoch), "cpu"
-        )
-        full_state_dict = convert_float_dtype(
-            full_state_dict, float_dtype or model.dtype
-        )
-        prepare = getattr(model, "_prepare_checkpoint_state_dict", None)
-        if prepare is not None:
-            full_state_dict = prepare(full_state_dict)
+        full_state_dict = self._load_model_weights(model, "cpu", float_dtype)
 
         # Note: `strict=False` because we don't load the verifier weights
         set_model_state_dict(

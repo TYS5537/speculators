@@ -55,6 +55,8 @@ from speculators.train.logger import (
 )
 from speculators.train.model_config import (
     RESUME_ROLLOUT_FIELDS,
+    leagle_feedback_conversion,
+    plan_pretrained_config_overrides,
     resolve_resume_rollout,
     validate_draft_init_args,
 )
@@ -66,6 +68,7 @@ from speculators.train.model_init import (
 )
 from speculators.train.trainer import Trainer, TrainerConfig
 from speculators.train.vocab_setup import parse_vocab_mappings
+from speculators.utils.loading import is_config_only_dir
 
 __all__ = [
     "DRAFT_ARCH_CONFIGS",
@@ -124,7 +127,10 @@ def _resolve_checkpoint_recipe(
         and cfg.training_recipe != "legacy"
     ):
         return cfg.with_checkpoint_recipe("mmuse", "legacy")
-    if algorithm == "leagle" and getattr(saved, "latent_rollout", False):
+    if algorithm == "leagle" and (
+        getattr(saved, "latent_rollout", False)
+        or cfg.draft.leagle_latent_feedback != "identity"
+    ):
         if algorithm != cfg.speculator_type:
             cfg = cfg.with_checkpoint_recipe(
                 "leagle", cfg.training_recipe or "upstream"
@@ -162,34 +168,36 @@ def _resolve_checkpoint_rollout(
         raise ValueError("--leagle-latent-rollout requires a LEAGLE checkpoint")
     if algorithm not in RESUME_ROLLOUT_FIELDS:
         return
-    field, _ = RESUME_ROLLOUT_FIELDS[algorithm]
-    group, name = (
-        (cfg.draft, "leagle_latent_rollout")
-        if algorithm == "leagle"
-        else (cfg.mmuse, field)
-    )
-    supplied = (
-        cfg.provenance.get(name, "default") != "default"
-        if cfg.provenance
-        else name in group.model_fields_set
-    )
-    value = getattr(group, name) if supplied else None
+    fields = RESUME_ROLLOUT_FIELDS[algorithm]
+    group = cfg.draft if algorithm == "leagle" else cfg.mmuse
+    supplied = {
+        name
+        for name, _ in fields.values()
+        if (
+            cfg.provenance.get(name, "default") != "default"
+            if cfg.provenance
+            else name in group.model_fields_set
+        )
+    }
+    values = {name: getattr(group, name) for name in supplied}
     if pretrained is not None:
-        saved = getattr(pretrained, field)
-        if value is not None and value != saved:
-            raise ValueError(
-                "--from-pretrained cannot change learned proposal semantics: "
-                f"--{name.replace('_', '-')}={value} (checkpoint: {saved})."
-            )
-        value = saved
+        args = argparse.Namespace(
+            **{name: getattr(group, name) for name, _ in fields.values()}
+        )
+        inherited, overrides = plan_pretrained_config_overrides(
+            args, pretrained, supplied
+        )
+        values.update(inherited)
+        values.update({fields[field][0]: value for field, value in overrides.items()})
     if not cfg.dry_run and not cfg.trainer.no_resume_from_checkpoint:
         checkpoint = SingleGPUCheckpointer(cfg.trainer.save_path).prev_path
         if checkpoint is not None:
-            value = resolve_resume_rollout(checkpoint, algorithm, value)
-    if value is not None and value != getattr(group, name):
-        setattr(group, name, value)
-        if cfg.provenance:
-            cfg._provenance[name] = "checkpoint"  # noqa: SLF001 -- resolved run manifest.
+            values = resolve_resume_rollout(checkpoint, algorithm, values)
+    for name, value in values.items():
+        if value != getattr(group, name):
+            setattr(group, name, value)
+            if cfg.provenance:
+                cfg._provenance[name] = "checkpoint"  # noqa: SLF001
 
 
 def main(cfg: TrainConfig):  # noqa: C901
@@ -274,8 +282,21 @@ def main(cfg: TrainConfig):  # noqa: C901
         # transformer_layer_config is resolved later in build_draft_model.
         d2t, t2d, draft_vocab_size = None, None, None
         args.mask_token_id = None
-    elif cfg.draft.candidate_head_only:
-        # A frozen draft must retain its checkpoint-resident token mapping.
+    elif cfg.draft.candidate_head_only or (
+        pretrained is not None
+        and leagle_feedback_conversion(args, pretrained) is not None
+        and cfg.draft.from_pretrained
+        and not is_config_only_dir(cfg.draft.from_pretrained)
+        and not any(
+            (
+                cfg.draft.draft_vocab_size,
+                cfg.draft.d2t_path,
+                cfg.draft.t2d_path,
+                cfg.draft.token_freq_path,
+            )
+        )
+    ):
+        # Preserve the source token IDs when adding new modules to trained weights.
         d2t, t2d, draft_vocab_size = None, None, None
     else:
         d2t, t2d, draft_vocab_size = parse_vocab_mappings(args)

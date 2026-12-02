@@ -62,6 +62,8 @@ _LEGACY_FIELDS = """
     train_data_ratio no_resume_from_checkpoint logger total_seq_len log_freq
     profile_freq
     log_dir run_name num_layers num_loops loop_mode leagle_latent_rollout
+    leagle_latent_feedback leagle_feedback_rank leagle_feedback_top_k
+    leagle_feedback_loss_weight
     draft_arch draft_hidden_act
     candidate_head candidate_rerank candidate_head_rank candidate_head_top_k
     candidate_head_loss_weight candidate_head_chunk_size

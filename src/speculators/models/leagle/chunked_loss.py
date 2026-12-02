@@ -19,6 +19,7 @@ from speculators.models.leagle.head_gradients import (
     FrozenHeadGradients,
     supports_fp32_head,
 )
+from speculators.models.leagle.latent_feedback import feedback_tokens
 from speculators.models.leagle.output_head import project_output
 from speculators.models.leagle.shared_loss import normalized_distribution, shared_terms
 from speculators.models.leagle.teacher_cache import cached_terms
@@ -48,6 +49,27 @@ def _project_chunk(
     teacher_weight,
     down_weight=None,
     *,
+    feedback_top_k=0,
+    **options,
+):
+    logits = project_output(hidden, weight, down_weight)
+    result = _chunk_terms(logits, teacher_hidden, teacher_weight, **options)
+    if feedback_top_k:
+        draft_ids = result[1]
+        labels = (
+            (draft_ids.unsqueeze(-1), None)
+            if feedback_top_k == 1 and draft_ids is not None
+            else feedback_tokens(logits, feedback_top_k)
+        )
+        return (*result, labels)
+    return result
+
+
+def _chunk_terms(
+    logits,
+    teacher_hidden,
+    teacher_weight,
+    *,
     loss_config,
     metrics,
     candidate,
@@ -58,7 +80,6 @@ def _project_chunk(
     predict=True,
     shared_normalization=False,
 ):
-    logits = project_output(hidden, weight, down_weight)
     if shared_normalization:
         if teacher_cache is not None:
             probabilities, target_ids = teacher_cache.get(
@@ -172,6 +193,8 @@ def chunked_latent_rollout(objective, states):
         .flatten()
     )
 
+    feedback = objective.feedback
+    feedback_active = feedback is not None and feedback.active(0)
     project = partial(
         _project_latent_chunk,
         loss_config=objective.loss_config,
@@ -179,6 +202,7 @@ def chunked_latent_rollout(objective, states):
         candidate=False,
         predict=objective.need_predictions or objective.collect_metrics,
         shared_normalization=objective.shared_normalization,
+        feedback_top_k=feedback.top_k if feedback_active else 0,
     )
     chunks = []
     for start in range(0, hidden.shape[1], objective.chunk_size):
@@ -191,11 +215,30 @@ def chunked_latent_rollout(objective, states):
             objective.teacher_weight,
             objective.down_weight,
         )
-        chunks.append(
+        result = (
             checkpoint(project, *args, use_reentrant=False, preserve_rng_state=True)
             if torch.is_grad_enabled()
             else project(*args)
         )
+        if feedback_active:
+            ids, probabilities = result[-1]
+            for step in range(steps - 1):
+                offset = (step - start) % steps
+                if offset >= ids.shape[1]:
+                    continue
+                labels = slice(offset, None, steps)
+                anchor = (start + offset) // steps
+                selected_ids = ids[:, labels]
+                feedback.consume(
+                    step,
+                    slice(anchor, anchor + selected_ids.shape[1]),
+                    (
+                        selected_ids,
+                        None if probabilities is None else probabilities[:, labels],
+                    ),
+                )
+            result = result[:-1]
+        chunks.append(result)
 
     def unpack(vectors):
         return torch.cat(vectors, dim=1).reshape(1, width, steps)
@@ -252,6 +295,8 @@ def chunked_training_step(objective, hidden, step, mask, rows):
     candidate_scale = objective.decay**step / candidate_mask.sum(
         dtype=torch.float32
     ).clamp_min(1)
+    feedback = objective.feedback
+    feedback_active = feedback is not None and feedback.active(step)
     function = partial(
         _project_chunk,
         loss_config=objective.loss_config,
@@ -259,6 +304,7 @@ def chunked_training_step(objective, hidden, step, mask, rows):
         candidate=objective.candidate_loss is not None,
         predict=objective.need_predictions or objective.collect_metrics,
         shared_normalization=objective.shared_normalization,
+        feedback_top_k=feedback.top_k if feedback_active else 0,
     )
     for start in range(0, width, objective.chunk_size):
         end = min(start + objective.chunk_size, width)
@@ -297,7 +343,9 @@ def chunked_training_step(objective, hidden, step, mask, rows):
             if torch.is_grad_enabled()
             else project(*arguments)
         )
-        terms, ids, labels, overlap, logits = result
+        terms, ids, labels, overlap, logits = result[:5]
+        if feedback_active:
+            feedback.consume(step, slice(start, end), result[-1])
         for destination, values in zip(parts, terms, strict=True):
             destination.append(values)
         if ids is not None:

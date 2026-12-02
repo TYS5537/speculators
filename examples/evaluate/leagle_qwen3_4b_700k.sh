@@ -19,6 +19,7 @@ RUN_DIR="./output/leagle_qwen3_4b_700k_5ep_d1_r1_fullvocab_5hs"
 DRAFT_MODEL="${DRAFT_MODEL:-$RUN_DIR/checkpoints/checkpoint_best}"
 SPEC_TOKENS="${SPEC_TOKENS:-7}"
 TEMPERATURE="${TEMPERATURE:-1}"  # 0: greedy; >0: draft/target sampling.
+LEAGLE_LATENT_FEEDBACK="${LEAGLE_LATENT_FEEDBACK:-}"  # Empty follows the checkpoint.
 CANDIDATE_HEAD="${CANDIDATE_HEAD:-auto}"  # Follow checkpoint; 0 forces dense, 1 uses the low-rank head.
 CANDIDATE_RERANK="${CANDIDATE_RERANK:-auto}"  # Follow checkpoint; 1: exact rescore, 0: low-rank logits over the draft vocabulary.
 CANDIDATE_SVD_RANK="${CANDIDATE_SVD_RANK:-}"  # Empty: off. Set 256 to derive a runtime head from existing LM weights; no training/config edits.
@@ -48,6 +49,7 @@ cmd=(
 )
 if [[ -n "${DATASETS:-}" ]]; then cmd+=(--datasets "$DATASETS"); fi
 if [[ -n "${MAX_SAMPLES:-}" ]]; then cmd+=(--max-samples "$MAX_SAMPLES"); fi
+if [[ -n "$LEAGLE_LATENT_FEEDBACK" ]]; then cmd+=(--leagle-latent-feedback "$LEAGLE_LATENT_FEEDBACK"); fi
 if [[ -n "${ASCEND_DEVICES:-}" ]]; then cmd+=(--ascend-devices "$ASCEND_DEVICES"); fi
 case "$CANDIDATE_HEAD" in
     auto) ;;

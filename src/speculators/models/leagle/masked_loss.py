@@ -31,6 +31,8 @@ def masked_training_step(objective, hidden, step, mask, rows):
     candidate_scale = objective.decay**step / candidate_mask.sum(
         dtype=torch.float32
     ).clamp_min(1)
+    feedback = objective.feedback
+    feedback_active = feedback is not None and feedback.active(step)
     for start in range(0, indices.numel(), objective.chunk_size):
         selected = indices[start : start + objective.chunk_size]
         target_indices = all_target_indices[start : start + objective.chunk_size]
@@ -46,6 +48,7 @@ def masked_training_step(objective, hidden, step, mask, rows):
             target_indices=target_indices,
             predict=objective.collect_metrics,
             shared_normalization=objective.shared_normalization,
+            feedback_top_k=feedback.top_k if feedback_active else 0,
         )
         arguments = (
             hidden[:, selected],
@@ -63,7 +66,9 @@ def masked_training_step(objective, hidden, step, mask, rows):
             if torch.is_grad_enabled()
             else function(*arguments)
         )
-        terms, predicted, targets, overlap, logits = result
+        terms, predicted, targets, overlap, logits = result[:5]
+        if feedback_active:
+            feedback.consume(step, selected, result[-1])
         for destination, values in zip(parts, terms, strict=True):
             destination.append(values)
         if objective.collect_metrics:

@@ -32,6 +32,11 @@ case "${LEAGLE_LATENT_ROLLOUT:-}" in
     ''|0) ;;
     *) echo 'LEAGLE_LATENT_ROLLOUT must be empty, 0 or 1.' >&2; exit 2 ;;
 esac
+case "${LEAGLE_LATENT_FEEDBACK:-}" in
+    state_projection|distilled) LOOP_SUFFIX="${LOOP_SUFFIX%_latent}_latent_${LEAGLE_LATENT_FEEDBACK}" ;;
+    ''|identity) ;;
+    *) echo 'LEAGLE_LATENT_FEEDBACK must be empty, identity, state_projection or distilled.' >&2; exit 2 ;;
+esac
 OUTPUT_DIR="${OUTPUT_DIR:-./output/leagle_qwen3_4b_700k_5ep_d${NUM_LAYERS}_r${NUM_LOOPS}${LOOP_SUFFIX}_fullvocab_5hs}"
 VLLM_PORT="${VLLM_PORT:-8003}"
 TARGET_LAYER_IDS=(1 9 17 25 33)  # Auxiliary layers only; the launcher appends teacher slot 36.

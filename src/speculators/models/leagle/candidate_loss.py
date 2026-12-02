@@ -162,6 +162,7 @@ class CandidateLossAccumulator:
         normalize=False,
         loss_scale=1.0,
         collect_recall=True,
+        observe_teacher=None,
     ):
         """Add a step; return raw KL sum, top-1 recall count and valid count.
 
@@ -169,6 +170,8 @@ class CandidateLossAccumulator:
         is read only during this call and is never saved for backward. Standalone
         callers may omit them to compute W h once per chunk. When collect_recall
         is false, skip diagnostic top-k and return a zero recall placeholder.
+        observe_teacher receives the compact row offset and live raw scores for
+        that chunk when a second objective shares this teacher projection.
         """
         vocab_size = self.head.up_proj.out_features
         if chunk_size < 1 or not 1 <= top_k <= vocab_size:
@@ -185,6 +188,8 @@ class CandidateLossAccumulator:
             (*hidden_states.shape[:-1], vocab_size),
             collect_recall,
         )
+        if observe_teacher is not None and teacher_distribution is not None:
+            raise ValueError("Observing candidate teacher logits requires raw scores")
         count = valid.sum(dtype=torch.float32)
         scale = loss_scale / count.clamp_min(1) if normalize else loss_scale
         if self.valid_only:
@@ -211,6 +216,8 @@ class CandidateLossAccumulator:
                 if teacher_logits is None
                 else teacher_logits[start:end]
             )
+            if observe_teacher is not None:
+                observe_teacher(start, teacher)
             loss, recall = self._chunk(
                 hidden[start:end],
                 teacher,

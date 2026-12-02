@@ -3,7 +3,8 @@
 # Same layout, model/data paths and background launch as the E2E train.sh.
 # Edit this file directly. Start server.sh with matching MODEL, target layers
 # and OUTPUT_DIR first; both processes need the same hidden-state directory.
-# The prepared 700k data is reused. Only candidate A/B train; draft/W stay frozen.
+# Reuse the prepared 700k data and freeze the source backbone. Train candidate
+# A/B with KL and, in distilled feedback mode, the feedback MLP with MSE.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
@@ -71,6 +72,10 @@ CANDIDATE_HEAD_TRAIN_STRIDE="${CANDIDATE_HEAD_TRAIN_STRIDE:-}"  # Empty: 1 on a 
 # NUMERICAL=0 selects native candidate backward replay.
 LEAGLE_SAFE_OPTIMIZATIONS="${LEAGLE_SAFE_OPTIMIZATIONS:-1}"
 LEAGLE_NUMERICAL_OPTIMIZATIONS="${LEAGLE_NUMERICAL_OPTIMIZATIONS:-1}"
+LEAGLE_LATENT_FEEDBACK="${LEAGLE_LATENT_FEEDBACK:-}"  # Empty inherits source architecture.
+LEAGLE_FEEDBACK_RANK="${LEAGLE_FEEDBACK_RANK:-}"
+LEAGLE_FEEDBACK_TOP_K="${LEAGLE_FEEDBACK_TOP_K:-}"
+LEAGLE_FEEDBACK_LOSS_WEIGHT="${LEAGLE_FEEDBACK_LOSS_WEIGHT:-}"
 # Each group takes precedence over its member switches. For individual control,
 # run the training CLI with the corresponding group unset.
 LEAGLE_REUSE_TRAINING_KV="${LEAGLE_REUSE_TRAINING_KV:-}"
@@ -265,7 +270,7 @@ for setting in LEAGLE_SAFE_OPTIMIZATIONS LEAGLE_NUMERICAL_OPTIMIZATIONS \
         *) echo "$setting must be empty, 0 or 1." >&2; exit 2 ;;
     esac
 done
-for setting in LEAGLE_LOSS_CHUNK_SIZE LEAGLE_ATTN_CHUNK_SIZE LEAGLE_TEACHER_CACHE_MB \
+for setting in LEAGLE_FEEDBACK_RANK LEAGLE_FEEDBACK_TOP_K LEAGLE_LOSS_CHUNK_SIZE LEAGLE_ATTN_CHUNK_SIZE LEAGLE_TEACHER_CACHE_MB \
     LEAGLE_ATTENTION_MASK_CACHE_MB LEAGLE_DDP_BUCKET_CAP_MB CANDIDATE_HEAD_TRAIN_STRIDE; do
     if [[ -n "${!setting}" ]]; then
         if [[ ! "${!setting}" =~ ^[1-9][0-9]*$ ]]; then
@@ -275,6 +280,8 @@ for setting in LEAGLE_LOSS_CHUNK_SIZE LEAGLE_ATTN_CHUNK_SIZE LEAGLE_TEACHER_CACH
         TRAIN_ARGS+=("--${flag//_/-}" "${!setting}")
     fi
 done
+if [[ -n "$LEAGLE_LATENT_FEEDBACK" ]]; then TRAIN_ARGS+=(--leagle-latent-feedback "$LEAGLE_LATENT_FEEDBACK"); fi
+if [[ -n "$LEAGLE_FEEDBACK_LOSS_WEIGHT" ]]; then TRAIN_ARGS+=(--leagle-feedback-loss-weight "$LEAGLE_FEEDBACK_LOSS_WEIGHT"); fi
 CMD=(env ASCEND_RT_VISIBLE_DEVICES="$TRAIN_NPUS"
     PYTHONPATH="$REPO_ROOT/src:$REPO_ROOT/hs_connectors/src:$REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}"
     "$PYTHON" -m torch.distributed.run

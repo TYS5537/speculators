@@ -30,6 +30,8 @@ class LEagleSpeculatorConfig(SpeculatorModelConfig):
         description="After the anchor, advance from the previous hidden state alone "
         "and decode all proposal positions together.",
     )
+    latent_feedback: Literal["identity", "state_projection", "distilled"] = "identity"
+    feedback_rank: int = Field(default=256, gt=0)
     norm_output: bool = Field(
         default=True,
         description="Feed normalized hidden states into the next token step.",
@@ -63,6 +65,8 @@ class LEagleSpeculatorConfig(SpeculatorModelConfig):
     @model_validator(mode="after")
     def validate_architecture(self) -> "LEagleSpeculatorConfig":
         decoder = self.transformer_layer_config
+        if self.latent_feedback != "identity" and not self.latent_rollout:
+            raise ValueError("LEAGLE latent feedback requires latent_rollout")
         if decoder.model_type != "qwen3":
             raise ValueError("LEAGLE currently requires a Qwen3 draft decoder")
         if decoder.num_hidden_layers < 1:

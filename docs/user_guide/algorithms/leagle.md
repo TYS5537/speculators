@@ -26,15 +26,35 @@ LEAGLE 是用于深度 / loop 对照实验的自回归 drafter：保留 DFlash /
 
 ### 先递推 hidden state，再解码整段候选
 
-新训练可加 `--leagle-latent-rollout --ttt-steps 7`。第一步照常融合已知 anchor token 的 embedding 和目标上下文末位的 state，得到 `h1`。随后六步分别将上一步的 `state_norm(h)` 直接送入同一 decoder，每步前进一个位置，保留草稿 KV 历史和可见的目标前缀。后六步跳过 token embedding 和输入融合，整条路径复用已有参数。
+设置 `--ttt-steps 7` 时，第一步照常融合已知 anchor token 的 embedding 和上下文 state。开启 latent rollout 后，接下来六步均从上一步的 hidden state 构造 decoder 输入，保留草稿 KV 历史和可见的目标前缀。三种递推共用同一个 decoder。
+
+| 训练参数 | anchor 之后每步的输入 | 新增参数 |
+| --- | --- | --- |
+| `--leagle-latent-rollout`（`identity`） | `state_norm(s)` | 0 |
+| `--leagle-latent-feedback state_projection` | `W_h · state_norm(s)` | 0 |
+| `--leagle-latent-feedback distilled` | `W_h · state_norm(s) + g(z)` | `2 × H × rank` |
+
+其中 `s` 是传给下一步的 state，`z` 是同一步交给输出头的归一化 hidden state。`W_h` 是原 AR 融合矩阵 `input_fc.weight[:, H:]`，左半边 `W_e` 作用于 token embedding。`g` 是无偏置的 `H → rank → H` 网络，中间使用 SiLU，最后一层用零初始化。因此，从同一 checkpoint 启用 `distilled` 时，第一条生成轨迹与 `state_projection` 相同。
 
 推理时，把七个 hidden state 沿位置维拼在一起，一次批量调用输出头，得到七个位置各自的候选分布。正温度时各位置从自己的分布采样，段内已采样的 token 不参与后续 state 计算。target 照常验证这批候选。
 
 训练使用相同的递推，每个位置仍与对应的目标 token 或教师分布计算 loss。完整词表投影会同时保留多个位置的 logits。可用 `--leagle-chunked-loss --leagle-loss-chunk-size 128` 将主损失投影限制为每块最多 128 行。普通分块模式把多个步数合在块内计算，启用教师缓存、按监督位置筛选或候选头辅助损失时，则在收集完 hidden state 后沿用原有的逐步分块路径。
 
-训练 YAML 的字段为 `train.draft.leagle_latent_rollout`，模型保存在 `config.json` 的 `latent_rollout` 字段。新训练和缺少该字段的旧 checkpoint 默认使用逐 token 反馈。`--from-pretrained`、自动续训和原生离线评估都读取已保存的模式。显式提供冲突开关会使训练启动报错。加载 latent 模型继续训练时，默认沿用 checkpoint 中的候选步数，显式设置 `--ttt-steps` 可调整训练展开长度。
+在 `distilled` 模式下，用 draft 在上一步给出的分数监督 `g(z)`。默认取 top-1 token，目标为 `W_e · embed_norm(embed_tokens(id))`。设置 `--leagle-feedback-top-k K` 后，在这 K 个 token 的分数上做 softmax，对各自归一化的 embedding 加权，再应用 `W_e`。教师目标停止梯度，词表经过裁剪时先将 draft ID 映射到 target ID。训练使用 FP32 MSE，只计入同一文档内相邻两步都有监督的转移，沿用 TTT 的逐步衰减。七步最多提供六次转移监督。默认 `--leagle-feedback-rank 256`、`--leagle-feedback-loss-weight 1.0`，日志中的 `latent_feedback_mse` 为未加权的平均误差。
 
-Qwen3-4B 脚本默认展开七步。在两个终端都设置 `LEAGLE_LATENT_ROLLOUT=1`，服务和训练会使用带 `_latent` 的实验目录。续训时沿用相同设置，或在两个终端显式指定已有的 `OUTPUT_DIR`。
+训练 YAML 的 `train.draft` 组保存 `leagle_latent_rollout`、`leagle_latent_feedback` 和 `leagle_feedback_rank`，`train.loss` 组保存 top-k 和损失权重。推理所需的架构和权重随 checkpoint 保存。旧 AR checkpoint 默认逐 token 反馈，旧 latent checkpoint 默认 `identity`。从已有 AR checkpoint 开新训练可用 `--from-pretrained` 显式选择以上两个新方案。恢复同一训练时沿用保存的模式和网络宽度。
+
+要单独测量恢复 `W_h` 的影响，可用同一个 AR checkpoint 对比 `identity` 与 `state_projection`。下面两次评估都使用完整输出头、贪心解码和七步草稿。要复现原来的逐 token AR 基线，清空 `LEAGLE_LATENT_FEEDBACK` 并指定第三个输出目录。
+
+```bash
+for mode in identity state_projection; do
+    DRAFT_MODEL=/path/to/ar/checkpoint LEAGLE_LATENT_FEEDBACK="$mode" \
+    CANDIDATE_HEAD=0 TEMPERATURE=0 SPEC_TOKENS=7 OUTPUT_DIR="./eval/leagle_${mode}" \
+    bash examples/evaluate/leagle_qwen3_4b_700k.sh
+done
+```
+
+Qwen3-4B 脚本默认展开七步。训练脚本使用 latent 开关控制递推，target 服务脚本只用它推导实验目录。两个终端显式设置相同的 `OUTPUT_DIR` 时，服务端可以省略 latent 设置。续训沿用原目录。
 
 ```bash
 # 在目标服务终端运行
@@ -611,7 +631,7 @@ SVD 不保证候选召回率或接受长度与完整头相同，应在相同模�
 ### 已有 draft 的候选头第二阶段训练
 
 使用 `--from-pretrained CHECKPOINT --candidate-head-only` 加载已训练好的 LEAGLE，
-冻结全部主干、embedding、norm 和原始输出矩阵 W，只更新候选头的 A/B 两个矩阵。
+冻结全部主干、embedding、norm 和原始输出矩阵 W。默认更新候选头的 A/B 两个矩阵，启用 `distilled` 时同时训练反馈网络 `g`。
 源 checkpoint 不会改写；训练必须使用独立输出目录。已有候选头时继承其权重，
 不会重新初始化；缺失或损坏的已声明候选权重仍报错。低秩主输出模式的 checkpoint
 不支持直接转换成此模式。
@@ -621,12 +641,25 @@ SVD 不保证候选召回率或接受长度与完整头相同，应在相同模�
 学习得到的矩阵。模式和初始化方法只记录在 `run.yaml` / 训练命令中；模型配置仅保存
 推理所需的 `candidate_head=true`、rank、`candidate_rerank=true` 等候选结构信息。
 
-训练 loss 为 `KL(softmax(W h) || softmax(A B h))`，h 来自冻结 draft 的 TTT 轨迹，
+候选头训练 loss 为 `KL(softmax(W h) || softmax(A B h))`，h 来自冻结主干的 TTT 轨迹，
 不反传主干、不计算主 CE/TV 或 target 词表 logits。主干保持 eval 状态，候选头参与训练；
 仍需要 target 的辅助 hidden states 作为 LEAGLE 输入，可继续用原来的 vLLM 服务和
 已预处理数据。TTT 默认 7，沿用 packed document/loss mask、逐步衰减和候选采样 stride。
 验证始终使用全部有效候选位置。日志报告 `loss`、`candidate_kl`、`candidate_recall`；
 此阶段不报告主 loss 或 target 接受长度，真实接受长度使用离线评估。
+
+已有 AR、`identity` 或 `state_projection` draft 都可以作为起点，在同一轮二阶段训练中学习候选头和反馈网络。总损失包含候选 KL 和反馈 MSE，两项各自使用配置的权重。默认流式候选 KL、候选采样间隔为 1 时，两个头共用每块的 draft 词表分数。启用候选反向重算或间隔采样时，反馈目标单独按块取分数。训练复用第一阶段的预处理数据。使用文件方式传输 hidden states 时，在两个终端设置同一个新输出目录。
+
+```bash
+# 终端 1
+OUTPUT_DIR=./output/leagle_distilled_candidate bash examples/train/leagle_qwen3_4b_700k/server.sh
+
+# 终端 2
+DRAFT_MODEL=/path/to/ar/checkpoint OUTPUT_DIR=./output/leagle_distilled_candidate \
+LEAGLE_LATENT_FEEDBACK=distilled LEAGLE_FEEDBACK_RANK=256 \
+LEAGLE_FEEDBACK_TOP_K=1 LEAGLE_FEEDBACK_LOSS_WEIGHT=1.0 \
+bash examples/train/leagle_qwen3_4b_700k/train_candidate_head.sh
+```
 
 对应脚本为 `examples/train/leagle_qwen3_4b_700k/train_candidate_head.sh`，与 E2E 的
 `train.sh` 同目录、同 Bash 格式，环境、路径和参数均集中在文件中，可直接编辑。
@@ -636,8 +669,7 @@ PID、TensorBoard、checkpoint 和续训方式。Bash 和 Python 入口新开第
 训练 5 个 epoch，候选头 rank=640、top-k=512，候选 KL 每块计算 32 个位置。
 两个入口默认开启 `LEAGLE_SAFE_OPTIMIZATIONS` 和 `LEAGLE_NUMERICAL_OPTIMIZATIONS`。
 稀疏注意力每块 2048 个位置，每卡 attention mask 缓存预算为 2048 MiB。
-配方也记录了主 loss 分块 2048 和每卡 teacher 缓存预算 4096 MiB。第二阶段只计算候选 KL，
-调节这一步的显存占用可修改 `CANDIDATE_HEAD_CHUNK_SIZE`，主 loss 和 teacher 缓存设置在此阶段不生效。
+配方也记录了主 loss 分块 2048 和每卡 teacher 缓存预算 4096 MiB。第二阶段的候选 KL 由 `CANDIDATE_HEAD_CHUNK_SIZE` 控制分块，主 CE/TV 和相应的 teacher 缓存在此阶段停用。
 层数、loop、词表映射和辅助层取自源 checkpoint；不要通过训练参数覆盖。
 服务的模型和辅助层必须与源 checkpoint 匹配；下面示例使用已有 Qwen3-4B 五辅助层配方：
 

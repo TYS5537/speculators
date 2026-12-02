@@ -27,6 +27,12 @@ def build_parser():
     parser.add_argument("--datasets", help="Comma-separated JSONL dataset names")
     parser.add_argument("--output-dir", type=Path, default=Path("output/leagle_eval"))
     parser.add_argument("--spec-tokens", type=int, default=7)
+    parser.add_argument(
+        "--leagle-latent-feedback",
+        choices=("identity", "state_projection", "distilled"),
+        help="Evaluate latent rollout with this feedback rule on the loaded weights. "
+        "Distilled requires a checkpoint with trained feedback weights.",
+    )
     parser.add_argument("--max-new-tokens", type=int, default=512)
     parser.add_argument("--max-samples", type=int, default=None)
     parser.add_argument(
@@ -302,11 +308,26 @@ def _initialize_svd_head(draft, settings):
     )
 
 
+def _eval_draft_config(args):
+    from speculators import SpeculatorModelConfig  # noqa: PLC0415
+
+    config = SpeculatorModelConfig.from_pretrained(args.draft_model)
+    if config.speculators_model_type not in ("leagle", "eagle3"):
+        raise ValueError("This entrypoint requires an EAGLE3 or LEAGLE checkpoint")
+    mode = getattr(args, "leagle_latent_feedback", None)
+    if mode is not None:
+        if config.speculators_model_type != "leagle":
+            raise ValueError("Latent feedback requires a LEAGLE checkpoint")
+        if mode == "distilled" and config.latent_feedback != "distilled":
+            raise ValueError("Distilled evaluation requires a trained feedback MLP")
+    return config
+
+
 def load_models(args):
     import torch  # noqa: PLC0415
     from transformers import AutoModelForCausalLM, AutoTokenizer  # noqa: PLC0415
 
-    from speculators import SpeculatorModel, SpeculatorModelConfig  # noqa: PLC0415
+    from speculators import SpeculatorModel  # noqa: PLC0415
 
     if args.device.startswith("npu"):
         import torch_npu  # noqa: F401, PLC0415 -- Register the Ascend backend.
@@ -316,9 +337,7 @@ def load_models(args):
     if device.type == "npu":
         torch.npu.set_device(device)
     dtype = "auto" if args.dtype == "auto" else getattr(torch, args.dtype)
-    config = SpeculatorModelConfig.from_pretrained(args.draft_model)
-    if config.speculators_model_type not in ("leagle", "eagle3"):
-        raise ValueError("This entrypoint requires an EAGLE3 or LEAGLE checkpoint")
+    config = _eval_draft_config(args)
     draft_config = config.to_dict()
     head_settings = candidate_head_settings(args, draft_config)
     optimizations = optimization_settings(
@@ -365,6 +384,10 @@ def load_models(args):
     draft = SpeculatorModel.from_pretrained(
         args.draft_model, config=config, torch_dtype=target.dtype, **mappings
     ).eval()
+    if feedback_mode := getattr(args, "leagle_latent_feedback", None):
+        # Load the checkpoint exactly as saved before applying a read-only ablation.
+        draft.config.latent_rollout = True
+        draft.config.latent_feedback = feedback_mode
     _initialize_svd_head(draft, head_settings)
     draft = draft.to(device=device, dtype=target.dtype)
     if draft.use_draft_vocab:
@@ -452,7 +475,8 @@ def save_provenance(args, draft_config=None, *, argv=None, persistent=False):
         ),
     }
     if draft_config is not None:
-        metadata["draft_config"] = config
+        if getattr(args, "leagle_latent_feedback", None) is None:
+            metadata["draft_config"] = config
         metadata["algorithm"] = draft_config.speculators_model_type
     if argv is None:
         provenance.write_eval_provenance(args, metadata)

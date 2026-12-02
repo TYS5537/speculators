@@ -342,9 +342,15 @@ class Trainer:
             if dsv4:
                 validate_resume_contract(model_config.to_dict(), checkpoint_path)
             if check_rollout and checkpoint_path is not None:
-                field, default = RESUME_ROLLOUT_FIELDS[algorithm]
                 resolve_resume_rollout(
-                    checkpoint_path, algorithm, getattr(model_config, field, default)
+                    checkpoint_path,
+                    algorithm,
+                    {
+                        dest: getattr(model_config, field, default)
+                        for field, (dest, default) in RESUME_ROLLOUT_FIELDS[
+                            algorithm
+                        ].items()
+                    },
                 )
 
         distributed_validation(validate, dist if self.is_distributed else None)
@@ -613,8 +619,15 @@ class Trainer:
         self.model.to(self.local_rank)  # type: ignore[arg-type]
 
         if load_checkpoint:
-            if dist.get_rank() == 0:
-                self.checkpointer.load_model_state_dict(self.model)
+            from speculators_dsv4.training_contract import (  # noqa: PLC0415
+                distributed_validation,
+            )
+
+            def restore():
+                if dist.get_rank() == 0:
+                    self.checkpointer.load_model_state_dict(self.model)
+
+            distributed_validation(restore, dist)
         else:
             # Fresh init: broadcast rank 0's random initialization to all ranks
             for param in self.model.parameters():
