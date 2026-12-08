@@ -45,6 +45,7 @@ def _make_minimal_trainer(tmp_path: Path, checkpoint_freq: int, save_best: bool)
     return trainer
 
 
+@pytest.mark.usefixtures("require_directory_symlinks")
 def test_previous_epoch_ignores_checkpoint_best(tmp_path: Path):
     (tmp_path / "0").mkdir()
     (tmp_path / "2").mkdir()
@@ -54,6 +55,7 @@ def test_previous_epoch_ignores_checkpoint_best(tmp_path: Path):
     assert cp.previous_epoch == 2
 
 
+@pytest.mark.usefixtures("require_directory_symlinks")
 def test_update_best_symlink_creates_and_updates(tmp_path: Path):
     (tmp_path / "1").mkdir()
     (tmp_path / "3").mkdir()
@@ -72,6 +74,7 @@ def test_update_best_symlink_creates_and_updates(tmp_path: Path):
     assert best_path.resolve() == (tmp_path / "3").resolve()
 
 
+@pytest.mark.usefixtures("require_directory_symlinks")
 def test_run_training_updates_checkpoint_best_among_saved_checkpoints_save_best_false(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):
@@ -118,6 +121,7 @@ def test_run_training_updates_checkpoint_best_among_saved_checkpoints_save_best_
     assert trainer.best_val_loss == 0.6
 
 
+@pytest.mark.usefixtures("require_directory_symlinks")
 @pytest.mark.parametrize(
     (
         "save_best",
@@ -181,6 +185,7 @@ def test_save_best_flag_changes_checkpoint_behavior(
     assert best_path.resolve() == (case_dir / expected_best_target).resolve()
 
 
+@pytest.mark.usefixtures("require_directory_symlinks")
 def test_checkpoint_freq_flag_controls_saves(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):
@@ -216,6 +221,7 @@ def test_checkpoint_freq_flag_controls_saves(
     assert best_path.resolve() == (tmp_path / "5").resolve()
 
 
+@pytest.mark.usefixtures("require_directory_symlinks")
 def test_save_and_load_val_metrics(tmp_path: Path):
     cp = SingleGPUCheckpointer(str(tmp_path))
 
@@ -235,6 +241,7 @@ def test_save_and_load_val_metrics(tmp_path: Path):
     assert cp.load_best_val_loss() == pytest.approx(0.05)
 
 
+@pytest.mark.usefixtures("require_directory_symlinks")
 def test_best_val_loss_restored_on_resume(tmp_path: Path):
     (tmp_path / "4").mkdir()
 
@@ -261,6 +268,7 @@ def test_best_val_loss_restored_on_resume(tmp_path: Path):
     assert trainer.best_val_loss == pytest.approx(0.42)
 
 
+@pytest.mark.usefixtures("require_directory_symlinks")
 def test_graceful_shutdown_saves_interrupted_checkpoint(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):

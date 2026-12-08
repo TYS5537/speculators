@@ -27,7 +27,7 @@ def parse_args():
         "--results-file",
         type=Path,
         required=True,
-        help="File to save the JSON-serialized results (outputs’ token IDs)",
+        help="File to save the JSON-serialized results (outputsâ€™ token IDs)",
     )
     return parser.parse_args()
 

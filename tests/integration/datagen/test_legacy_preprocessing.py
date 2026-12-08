@@ -7,7 +7,6 @@ import re
 
 import pytest
 import torch
-from datasets import Dataset as HFDataset
 from PIL import Image
 from transformers import AutoTokenizer
 
@@ -18,7 +17,6 @@ from speculators.data_generation.legacy_preprocessing import (
     _normalize_conversation,
     _preprocess_batch,
     _supports_assistant_mask,
-    build_eagle3_dataset,
     get_tokenizer,
     load_and_preprocess_dataset,
     load_processor,
@@ -711,157 +709,6 @@ def test_preprocess_batch_minimum_valid_tokens_keeps_boundary_case():
 # Tests for build_eagle3_dataset
 
 
-@pytest.mark.sanity
-def test_build_eagle3_dataset_basic():
-    """Test building EAGLE3 dataset from a simple HuggingFace dataset."""
-    processor = load_processor(TEXT_MODEL_REPO, trust_remote_code=True)
-
-    if not hasattr(processor, "apply_chat_template") or processor.chat_template is None:
-        pytest.skip("Processor does not support chat templates")
-
-    # Create a simple dataset
-    data = {
-        "conversations": [
-            [
-                {"role": "user", "content": "Hello"},
-                {"role": "assistant", "content": "Hi!"},
-            ],
-            [
-                {"role": "user", "content": "Goodbye"},
-                {"role": "assistant", "content": "Bye!"},
-            ],
-        ]
-    }
-
-    dataset = HFDataset.from_dict(data)
-    result = build_eagle3_dataset(dataset, processor, max_length=512, num_proc=1)
-
-    assert isinstance(result, HFDataset)
-    assert len(result) <= len(dataset)
-
-    # Check that the dataset has the expected columns
-    if len(result) > 0:
-        assert "input_ids" in result.column_names
-        assert "loss_mask" in result.column_names
-
-
-@pytest.mark.sanity
-def test_build_eagle3_dataset_preserves_format():
-    """Test that build_eagle3_dataset sets the correct format."""
-    processor = load_processor(TEXT_MODEL_REPO, trust_remote_code=True)
-
-    if not hasattr(processor, "apply_chat_template") or processor.chat_template is None:
-        pytest.skip("Processor does not support chat templates")
-
-    data = {
-        "conversations": [
-            [
-                {"role": "user", "content": "Test"},
-                {"role": "assistant", "content": "Response"},
-            ]
-        ]
-    }
-
-    dataset = HFDataset.from_dict(data)
-    result = build_eagle3_dataset(dataset, processor, max_length=512, num_proc=1)
-
-    # Dataset should be in torch format
-    assert result.format["type"] == "torch"
-
-
-@pytest.mark.sanity
-def test_build_eagle3_dataset_removes_original_columns():
-    """Test that original columns are removed after processing."""
-    processor = load_processor(TEXT_MODEL_REPO, trust_remote_code=True)
-
-    if not hasattr(processor, "apply_chat_template") or processor.chat_template is None:
-        pytest.skip("Processor does not support chat templates")
-
-    data = {
-        "conversations": [
-            [
-                {"role": "user", "content": "Test"},
-                {"role": "assistant", "content": "Response"},
-            ]
-        ],
-        "extra_column": ["extra_data"],
-    }
-
-    dataset = HFDataset.from_dict(data)
-    result = build_eagle3_dataset(dataset, processor, max_length=512, num_proc=1)
-
-    # Original columns should be removed
-    if len(result) > 0:
-        assert "conversations" not in result.column_names
-        assert "extra_column" not in result.column_names
-
-
-@pytest.mark.sanity
-def test_build_eagle3_dataset_minimum_valid_tokens_filters_short_samples():
-    """Test that build_eagle3_dataset removes samples below the token threshold."""
-    processor = load_processor(TEXT_MODEL_REPO, trust_remote_code=True)
-
-    if not hasattr(processor, "apply_chat_template") or processor.chat_template is None:
-        pytest.skip("Processor does not support chat templates")
-
-    short_conv = [
-        {"role": "user", "content": "Hi"},
-        {"role": "assistant", "content": "OK"},
-    ]
-    long_conv = [
-        {"role": "user", "content": "Explain speculative decoding."},
-        {
-            "role": "assistant",
-            "content": (
-                "Speculative decoding uses a draft model to propose multiple "
-                "candidate tokens that a stronger verifier then checks."
-            ),
-        },
-    ]
-
-    assistant_pattern = _detect_assistant_pattern(processor)
-
-    short_baseline = _preprocess_batch(
-        {"conversations": [short_conv]},
-        processor,
-        max_length=256,
-        assistant_pattern=assistant_pattern,
-    )
-    long_baseline = _preprocess_batch(
-        {"conversations": [long_conv]},
-        processor,
-        max_length=256,
-        assistant_pattern=assistant_pattern,
-    )
-
-    assert len(short_baseline["loss_mask"]) == 1
-    assert len(long_baseline["loss_mask"]) == 1
-
-    short_count = int(short_baseline["loss_mask"][0].sum().item())
-    long_count = int(long_baseline["loss_mask"][0].sum().item())
-
-    assert short_count > 0
-    assert long_count > short_count
-
-    threshold = short_count + 1
-
-    dataset = HFDataset.from_dict({"conversations": [short_conv, long_conv]})
-    result = build_eagle3_dataset(
-        dataset,
-        processor,
-        max_length=256,
-        num_proc=1,
-        assistant_pattern=assistant_pattern,
-        minimum_valid_tokens=threshold,
-    )
-
-    assert isinstance(result, HFDataset)
-    assert len(result) == 1
-
-    remaining_valid_count = int(result[0]["loss_mask"].sum().item())
-    assert remaining_valid_count >= threshold
-
-
 # Tests for custom assistant pattern feature
 
 
@@ -979,36 +826,6 @@ def test_create_loss_mask_thinking_model(thinking_content):
     # Thinking content should be in the trainable region (part of assistant turn)
     if thinking_content:
         assert "step by step" in trainable_text
-
-
-@pytest.mark.sanity
-def test_build_eagle3_dataset_with_custom_pattern():
-    """Test building dataset with custom assistant pattern."""
-    processor = load_processor(TEXT_MODEL_REPO, trust_remote_code=True)
-
-    if not hasattr(processor, "apply_chat_template") or processor.chat_template is None:
-        pytest.skip("Processor does not support chat templates")
-
-    data = {
-        "conversations": [
-            [
-                {"role": "user", "content": "Hello"},
-                {"role": "assistant", "content": "Hi!"},
-            ]
-        ]
-    }
-
-    # Use a simple custom pattern
-    custom_pattern = r"<\|im_start\|>assistant\s*(.*?)<\|im_end\|>"
-
-    dataset = HFDataset.from_dict(data)
-    result = build_eagle3_dataset(
-        dataset, processor, max_length=512, num_proc=1, assistant_pattern=custom_pattern
-    )
-
-    # Should successfully build dataset with custom pattern
-    assert isinstance(result, HFDataset)
-    assert len(result) > 0
 
 
 # Tests for tool role and tool_calls / thinking field preservation

@@ -1,4 +1,4 @@
-"""Real draft-layer cache/reference parity, including MMuse and reject boundaries."""
+"""Real draft-layer cache/reference parity, including rejected proposal boundaries."""
 
 import importlib.util
 import sys
@@ -12,7 +12,6 @@ from transformers.models.qwen3.modeling_qwen3 import Qwen3Config
 
 from speculators.config import SpeculatorsConfig, VerifierConfig
 from speculators.models.dspark import DSparkDraftModel, DSparkSpeculatorConfig
-from speculators.models.mmuse import MMuseDraftModel, MMuseSpeculatorConfig
 from speculators.proposals.greedy import GreedyTokenProposalConfig
 from speculators_eval.draft_cache import DraftContextCache, validate_draft_cache
 
@@ -29,7 +28,7 @@ def evaluator():
     sys.modules.pop(spec.name, None)
 
 
-def make_draft(*, enhanced=False, attention="sdpa", window="full", anchor=True):
+def make_draft(*, attention="sdpa", window="full", anchor=True):
     torch.manual_seed(71)
     config = Qwen3Config(
         vocab_size=32,
@@ -46,29 +45,9 @@ def make_draft(*, enhanced=False, attention="sdpa", window="full", anchor=True):
         sliding_window=None if window == "full" else 5,
     )
     config._attn_implementation = attention
-    options = {}
-    if enhanced:
-        options = {
-            "dflash_gated_layer_fusion": True,
-            "dflash_context_residual": True,
-            "dflash_block_position_embedding": True,
-            "dflash2_dynamic_conv": True,
-            "dflash2_conv_group_size": 4,
-            "dflash2_candidate_selector": True,
-            "dflash2_selector_rank": 4,
-            "dflash2_selector_top_k": 4,
-            "enable_correction_head": True,
-            "correction_output_mode": "logits",
-            "correction_hidden_size": 16,
-            "correction_num_heads": 4,
-            "correction_rank": 4,
-            "correction_hidden_feedback": True,
-            "correction_project_corrected_hidden": True,
-            "correction_lm_head_fusion": True,
-        }
-    algorithm = "mmuse" if enhanced else "dspark"
-    config_class = MMuseSpeculatorConfig if enhanced else DSparkSpeculatorConfig
-    model_class = MMuseDraftModel if enhanced else DSparkDraftModel
+    algorithm = "dspark"
+    config_class = DSparkSpeculatorConfig
+    model_class = DSparkDraftModel
     model = model_class(
         config_class(
             transformer_layer_config=config,
@@ -76,7 +55,7 @@ def make_draft(*, enhanced=False, attention="sdpa", window="full", anchor=True):
             block_size=4,
             aux_hidden_state_layer_ids=[0, 1],
             mask_token_id=0,
-            markov_rank=0 if enhanced else 4,
+            markov_rank=4,
             enable_confidence_head=False,
             sample_from_anchor=anchor,
             sliding_window_non_causal=window == "noncausal",
@@ -90,16 +69,13 @@ def make_draft(*, enhanced=False, attention="sdpa", window="full", anchor=True):
                     name_or_path=None, architectures=["Qwen3ForCausalLM"]
                 ),
             ),
-            **options,
         )
     ).eval()
-    # Exercise trained/non-identity extensions, not only their zero-init bypass.
+    # Exercise trained Markov and backbone parameters.
     with torch.no_grad():
         for name, parameter in model.named_parameters():
             if "norm" in name:
                 parameter.fill_(1)
-            elif "base_kernel" in name:
-                parameter.add_(torch.randn_like(parameter) * 0.05)
             else:
                 parameter.normal_(std=0.15)
     return model
@@ -116,14 +92,13 @@ def make_runner(evaluator, model, *, reuse=True, temperature=0.0):
     )
 
 
-@pytest.mark.parametrize("enhanced", [False, True])
 @pytest.mark.parametrize("attention", ["eager", "sdpa"])
 @pytest.mark.parametrize("window", ["full", "causal", "noncausal"])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_reused_context_matches_fresh_native_layers(
-    evaluator, enhanced, attention, window, dtype
+    evaluator, attention, window, dtype
 ):
-    draft = make_draft(enhanced=enhanced, attention=attention, window=window).to(dtype)
+    draft = make_draft(attention=attention, window=window).to(dtype)
     runner = make_runner(evaluator, draft)
     validate_draft_cache(draft)
     cache = DraftContextCache()
@@ -194,14 +169,13 @@ def test_reused_context_matches_fresh_native_layers(
     assert sum(expected_projection_lengths) < sum(length + 1 for length in lengths)
 
 
-@pytest.mark.parametrize("enhanced", [False, True])
 @pytest.mark.parametrize("anchor", [False, True])
 @pytest.mark.parametrize("temperature", [0.0, 0.7])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_proposals_probabilities_and_rng_match_with_native_heads(
-    evaluator, enhanced, anchor, temperature, dtype
+    evaluator, anchor, temperature, dtype
 ):
-    draft = make_draft(enhanced=enhanced, anchor=anchor).to(dtype)
+    draft = make_draft(anchor=anchor).to(dtype)
     runner = make_runner(evaluator, draft, temperature=temperature)
     states = torch.randn(1, 25, 32).to(dtype)
     tokens = torch.randint(0, 32, (1, 25))
@@ -209,9 +183,6 @@ def test_proposals_probabilities_and_rng_match_with_native_heads(
     for start in [5, 6, 9, 14]:
         context = SimpleNamespace(
             target_hidden_states=states[:, :start],
-            correction_previous_logits=torch.randn(1, 32).to(dtype)
-            if runner.uses_initial_correction_logits
-            else None,
             draft_cache=cache,
         )
         with torch.inference_mode():
@@ -234,13 +205,12 @@ def test_proposals_probabilities_and_rng_match_with_native_heads(
         assert torch.equal(actual_rng, expected_rng)
 
 
-@pytest.mark.parametrize("enhanced", [False, True])
 @pytest.mark.parametrize("anchor", [False, True])
 @pytest.mark.parametrize("temperature", [0.0, 0.7])
 def test_complete_decoding_matches_with_real_target_and_fresh_sample_cache(
-    evaluator, enhanced, anchor, temperature
+    evaluator, anchor, temperature
 ):
-    draft = make_draft(enhanced=enhanced, anchor=anchor)
+    draft = make_draft(anchor=anchor)
     target = Qwen3ForCausalLM(draft.config.transformer_layer_config).eval()
     runner = make_runner(evaluator, draft, temperature=temperature)
     runner.target_model = target

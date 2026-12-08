@@ -15,7 +15,6 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 
-from speculators_eval.cli import LEAGLE_OPTIMIZATIONS
 from speculators_eval.data import (
     dataset_id,
     discover_datasets,
@@ -86,27 +85,12 @@ def _proposal_worker_args(args) -> list[str]:
         "spec_tokens",
         "target_attn_impl",
         "checkpoint_manifest",
-        "candidate_top_k",
-        "candidate_svd_rank",
-        "leagle_latent_feedback",
     ):
         value = getattr(args, name, None)
         if value is not None:
             result.extend(["--" + name.replace("_", "-"), str(value)])
     if getattr(args, "check_greedy", False):
         result.append("--check-greedy")
-    if getattr(args, "no_draft_kv_reuse", False):
-        result.append("--no-draft-kv-reuse")
-    for setting in ("candidate_head", "candidate_rerank"):
-        value = getattr(args, setting, None)
-        flag = setting.replace("_", "-")
-        if value is True:
-            result.append(f"--{flag}")
-        elif value is False:
-            result.append(f"--no-{flag}")
-    for name in LEAGLE_OPTIMIZATIONS:
-        if getattr(args, f"leagle_{name}", False):
-            result.append("--leagle-" + name.replace("_", "-"))
     return result
 
 
@@ -218,25 +202,16 @@ def run_ascend_data_parallel(
     *,
     entrypoint: Path,
 ) -> None:
-    with ExitStack() as suite:
-        pool = None
-        if getattr(args, "persistent_workers", False):
-            from speculators_eval.persistent import PersistentWorkers  # noqa: PLC0415
-
-            pool = suite.enter_context(PersistentWorkers())
-        _run_parallel_datasets(args, entrypoint=entrypoint, pool=pool)
+    _run_parallel_datasets(args, entrypoint=entrypoint)
 
 
-def _start_worker(workers, pool, index, cmd, env):
-    if pool is not None:
-        return pool.submit(index, cmd, env)
+def _start_worker(workers, cmd, env):
     process = subprocess.Popen(cmd, env=env)  # noqa: S603
     workers.callback(stop_eval_worker, process)
     return process
 
 
-def _run_parallel_datasets(args, *, entrypoint, pool):
-    wait = wait_eval_workers if pool is None else pool.wait
+def _run_parallel_datasets(args, *, entrypoint):
     devices = split_csv(args.ascend_devices)
     if not devices:
         raise ValueError("--ascend-devices must contain at least one device id")
@@ -293,9 +268,9 @@ def _run_parallel_datasets(args, *, entrypoint, pool):
                 env = os.environ.copy()
                 env["ASCEND_RT_VISIBLE_DEVICES"] = visible_device
                 # A caller-owned Python entrypoint and argv, never shell input.
-                process = _start_worker(workers, pool, shard_index, cmd, env)
+                process = _start_worker(workers, cmd, env)
                 processes.append((shard_index, shard_output_dir, process))
-            wait(processes, dataset, progress=progress)
+            wait_eval_workers(processes, dataset, progress=progress)
         shard_rows = [
             read_worker_row(shard_output_dir) for _, shard_output_dir, _ in processes
         ]

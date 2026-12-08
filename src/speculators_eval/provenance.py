@@ -188,7 +188,6 @@ def write_eval_provenance(args, metadata=None, *, argv=None):
     config_path = Path(args.draft_model) / "config.json"
     config = json.loads(config_path.read_text(encoding="utf-8"))
     layers = config.get("transformer_layer_config", {}).get("num_hidden_layers")
-    loops = config.get("num_loops", 1)
     budget = getattr(args, "spec_tokens", None)
     if budget is None and config.get("block_size") is not None:
         anchor = getattr(args, "sample_from_anchor", None)
@@ -203,8 +202,7 @@ def write_eval_provenance(args, metadata=None, *, argv=None):
         "draft_config": config,
         "checkpoints": manifest,
         "physical_layers": layers,
-        "num_loops": loops,
-        "effective_depth": layers * loops if layers is not None else None,
+        "effective_depth": layers,
         "spec_tokens": budget,
         "protocol": "offline-single-chain-v1",
         "acceptance_length": "1 + accepted_draft_tokens / proposals",
@@ -220,23 +218,6 @@ def write_eval_provenance(args, metadata=None, *, argv=None):
         },
         **(metadata or {}),
     }
-    if config.get("speculators_model_type") == "leagle":
-        loop_mode = config.get("loop_mode", "full")
-        record.update(
-            loop_mode=loop_mode,
-            latent_rollout=bool(
-                getattr(args, "leagle_latent_feedback", None)
-                or config.get("latent_rollout", False)
-            ),
-            latent_feedback=getattr(args, "leagle_latent_feedback", None)
-            or config.get("latent_feedback", "identity"),
-            attention_depth=layers * (1 if loop_mode == "ffn" else loops)
-            if layers is not None
-            else None,
-            ffn_depth=layers * (1 if loop_mode == "attn" else loops)
-            if layers is not None
-            else None,
-        )
     helpers.atomic_write(
         args.output_dir / "eval_config.json",
         json.dumps(record, default=str, indent=2) + "\n",

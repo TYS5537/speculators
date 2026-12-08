@@ -35,9 +35,9 @@ export PYTHONPATH="$REPO_ROOT/src:$REPO_ROOT/hs_connectors/src:$REPO_ROOT:${PYTH
 # Local copy of the target checkpoint; its directory may differ from the server's.
 # Preserve shard timestamps when copying: they are part of the checkpoint signature.
 : "${VERIFIER_MODEL:=/mnt/nfs/canada_group_folder/ckpt/DeepSeek-V4-Flash-bf16}"
-# Match the MMuse trainer's default output and its ten-epoch final checkpoint.
+# Match the DSpark trainer's default output and its ten-epoch final checkpoint.
 # For existing runs or save-best, set DRAFT_MODEL to the actual saved directory.
-: "${DRAFT_MODEL:=output/mmuse_dsv4_flash_bestArch_lr4.5e-5/checkpoints/9/}"
+: "${DRAFT_MODEL:=output/dspark_dsv4_flash/checkpoints/9/}"
 : "${DATASETS_ROOT:=../DeepSpec/eval_datasets}"
 # HTTP mode needs no shared HS mount. HS_PATH then holds temporary local downloads.
 # Set HS_HTTP_ENDPOINT="" explicitly to use shared-file transport instead.

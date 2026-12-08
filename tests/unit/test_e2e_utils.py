@@ -93,6 +93,10 @@ def test_launch_vllm_server_uses_an_isolated_process_group(monkeypatch, tmp_path
     assert popen.call_args.kwargs["start_new_session"] is True
 
 
+@pytest.mark.skipif(
+    not hasattr(utils.os, "killpg"),
+    reason="POSIX process groups are unavailable on Windows",
+)
 def test_stop_vllm_server_cleans_up_the_process_group(monkeypatch):
     process = Mock(pid=1234, returncode=-15)
     process.poll.return_value = None

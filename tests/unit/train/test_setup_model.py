@@ -11,25 +11,20 @@ Covers:
 - Distributed from_pretrained (mp.spawn)
 """
 
-import copy
 import os
-import tempfile
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from safetensors import safe_open
 from torch.distributed.checkpoint.state_dict import (
     StateDictOptions,
     get_model_state_dict,
 )
-from transformers.models.llama.configuration_llama import LlamaConfig
+from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
 
-from speculators import SpeculatorsConfig, VerifierConfig
-from speculators.models.eagle3 import Eagle3DraftModel, Eagle3SpeculatorConfig
-from speculators.proposals.greedy import GreedyTokenProposalConfig
+from speculators.models.dspark import DSparkDraftModel, DSparkSpeculatorConfig
 from speculators.train.checkpointer import (
     DistributedCheckpointer,
     SingleGPUCheckpointer,
@@ -41,7 +36,7 @@ from tests.conftest import requires_cuda, requires_multi_gpu
 # Tiny model constants
 # ---------------------------------------------------------------------------
 
-TINY_LLAMA_CONFIG = LlamaConfig(
+TINY_QWEN_CONFIG = Qwen3Config(
     vocab_size=64,
     hidden_size=32,
     intermediate_size=128,
@@ -61,25 +56,41 @@ TINY_LLAMA_CONFIG = LlamaConfig(
 # ---------------------------------------------------------------------------
 
 
-def _make_eagle3_config(
-    draft_vocab_size: int = 64,
-    verifier_name_or_path: str | None = None,
-) -> Eagle3SpeculatorConfig:
-    return Eagle3SpeculatorConfig(
-        transformer_layer_config=copy.deepcopy(TINY_LLAMA_CONFIG),
-        draft_vocab_size=draft_vocab_size,
-        norm_before_residual=False,
-        embed_requires_grad=False,
-        speculators_config=SpeculatorsConfig(
-            algorithm="eagle3",
-            proposal_methods=[GreedyTokenProposalConfig(speculative_tokens=1)],
-            default_proposal_method="greedy",
-            verifier=VerifierConfig(
-                name_or_path=verifier_name_or_path,
-                architectures=["LlamaForCausalLM"],
-            ),
-        ),
+def _make_tiny_model() -> DSparkDraftModel:
+    """Build a CPU DSpark model with verifier-loaded weights filled locally."""
+    model = DSparkDraftModel(
+        DSparkSpeculatorConfig(
+            transformer_layer_config=Qwen3Config(**TINY_QWEN_CONFIG.to_dict()),
+            draft_vocab_size=64,
+            aux_hidden_state_layer_ids=[0, 1],
+            block_size=3,
+            mask_token_id=0,
+            markov_rank=8,
+        )
     )
+    _fill_nan_weights(model)
+    return model
+
+
+def _fill_nan_weights(model):
+    with torch.no_grad():
+        for module in (
+            model.embed_tokens,
+            model.lm_head,
+            model.verifier_lm_head,
+            model.verifier_norm,
+        ):
+            module.weight.fill_(1.0)
+
+
+@pytest.fixture
+def tiny_model():
+    return _make_tiny_model()
+
+
+@pytest.fixture
+def tiny_model_on_gpu(tiny_model):
+    return tiny_model.to("cuda:0")
 
 
 def _make_vocab_mappings(
@@ -96,23 +107,6 @@ def _make_vocab_mappings(
     t2d[:draft_vocab_size] = True
     d2t = torch.arange(draft_vocab_size, dtype=torch.long)
     return t2d, d2t
-
-
-def _make_tiny_model() -> Eagle3DraftModel:
-    """Create a tiny Eagle3 model with NaN weights filled."""
-    model = Eagle3DraftModel(_make_eagle3_config())
-    _fill_nan_weights(model)
-    return model
-
-
-def _fill_nan_weights(model: Eagle3DraftModel):
-    """Replace NaN-initialized weights with deterministic values (simulates
-    what load_verifier_weights does)."""
-    with torch.no_grad():
-        torch.nn.init.ones_(model.embed_tokens.weight)
-        torch.nn.init.ones_(model.lm_head.weight)
-        torch.nn.init.ones_(model.verifier_lm_head.weight)
-        torch.nn.init.ones_(model.verifier_norm.weight)
 
 
 def _make_trainer_no_init(
@@ -162,23 +156,6 @@ def _param_checksums(state_dict: dict[str, torch.Tensor]) -> dict[str, float]:
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
-
-
-@pytest.fixture
-def eagle3_config():
-    return _make_eagle3_config()
-
-
-@pytest.fixture
-def tiny_model():
-    """Tiny Eagle3 model on CPU with NaN weights filled."""
-    return _make_tiny_model()
-
-
-@pytest.fixture
-def tiny_model_on_gpu(tiny_model):
-    """Tiny Eagle3 model moved to cuda:0."""
-    return tiny_model.to("cuda:0")
 
 
 @pytest.fixture
@@ -287,145 +264,14 @@ def test_single_gpu_resume(checkpoint_dir):
 # ===================================================================
 
 
-@requires_cuda
-def test_checkpoint_save_load_round_trip(checkpoint_dir):
-    """SingleGPUCheckpointer round-trip: trainable weights preserved, verifier
-    keys not saved, expected files created."""
-    # Verify files
-    assert (checkpoint_dir / "0" / "model.safetensors").exists()
-    assert (checkpoint_dir / "0" / "config.json").exists()
-    assert (checkpoint_dir / "0" / "optimizer_state_dict.pt").exists()
-
-    # Verify verifier-only keys not in saved safetensors
-    with safe_open(
-        str(checkpoint_dir / "0" / "model.safetensors"), framework="pt"
-    ) as f:
-        saved_keys = set(f.keys())
-    for key in Eagle3DraftModel._keys_to_ignore_on_save:
-        assert key not in saved_keys, f"{key} should not be saved"
-
-    # Load into fresh model and verify trainable weights match
-    model = _make_tiny_model()
-    model.to("cuda:0")  # type: ignore[arg-type]
-    checkpointer = SingleGPUCheckpointer(checkpoint_dir)
-    checkpointer.load_model_state_dict(model)
-
-    for name, param in model.named_parameters():
-        if param.requires_grad:
-            assert torch.allclose(param.cpu().float(), torch.tensor(42.0), atol=0.5), (
-                f"Trainable weight {name} not preserved in round-trip"
-            )
-
-
 # ===================================================================
 # from_pretrained Round-Trip
 # ===================================================================
 
 
-def test_from_pretrained_round_trip(tiny_model):
-    """from_pretrained round-trip: trainable weights preserved, ignored keys
-    not in saved files, pretrained weights take precedence over verifier."""
-    # Set trainable weights to known value
-    with torch.no_grad():
-        for p in tiny_model.parameters():
-            if p.requires_grad:
-                p.fill_(42.0)
-
-    trainable_names = {n for n, p in tiny_model.named_parameters() if p.requires_grad}
-    original_trainable = {
-        k: v.clone() for k, v in tiny_model.state_dict().items() if k in trainable_names
-    }
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        tiny_model.save_pretrained(tmpdir)
-
-        # Verify _keys_to_ignore_on_save not in saved files
-        with safe_open(f"{tmpdir}/model.safetensors", framework="pt") as f:
-            saved_keys = set(f.keys())
-        for key in Eagle3DraftModel._keys_to_ignore_on_save:
-            assert key not in saved_keys, f"{key} should not be saved"
-
-        # Load (mock load_verifier_weights to avoid HF downloads)
-        with patch.object(Eagle3DraftModel, "load_verifier_weights"):
-            loaded = Eagle3DraftModel.from_pretrained(tmpdir)
-
-        # Trainable weights should match original
-        for k, original_v in original_trainable.items():
-            loaded_v = loaded.state_dict()[k]
-            assert torch.allclose(loaded_v.float(), original_v.float(), atol=0.5), (
-                f"Weight {k} not preserved in from_pretrained round-trip"
-            )
-
-        # lm_head was saved (it's trainable), so from_pretrained loads it.
-        # Even if load_verifier_weights ran, the NaN guard would keep the
-        # pretrained value since it's no longer NaN.
-        assert not loaded.lm_head.weight.isnan().any(), (
-            "lm_head should have pretrained value, not NaN"
-        )
-
-
 # ===================================================================
 # Weight Precedence
 # ===================================================================
-
-
-@requires_cuda
-def test_weight_precedence(eagle3_config, pretrained_dir, tmp_path):
-    """Verify weight precedence: checkpoint > pretrained > verifier > random.
-
-    Walks through the full chain in a single test."""
-
-    # --- Level 5: Random init produces NaN for verifier-loaded weights ---
-    model = Eagle3DraftModel(eagle3_config)
-    assert model.embed_tokens.weight.isnan().all(), (
-        "embed_tokens should be NaN after random init"
-    )
-    assert model.lm_head.weight.isnan().all(), "lm_head should be NaN after random init"
-    # fc (trainable) should NOT be NaN — it's randomly initialized
-    assert not model.fc.weight.isnan().any(), "fc should have random init, not NaN"
-
-    # --- Level 4: Verifier fills NaN weights ---
-    _fill_nan_weights(model)  # simulates load_verifier_weights
-    assert not model.embed_tokens.weight.isnan().any(), (
-        "embed_tokens should be filled by verifier"
-    )
-    assert not model.lm_head.weight.isnan().any(), (
-        "lm_head should be filled by verifier"
-    )
-
-    # --- Level 2: Pretrained weights take precedence over verifier ---
-    # pretrained_dir fixture saved lm_head=55.0, fc=66.0
-    with patch.object(Eagle3DraftModel, "load_verifier_weights"):
-        loaded = Eagle3DraftModel.from_pretrained(str(pretrained_dir))
-
-    assert torch.allclose(loaded.lm_head.weight.float(), torch.tensor(55.0)), (
-        "pretrained lm_head should not be overwritten by verifier"
-    )
-    assert torch.allclose(loaded.fc.weight.float(), torch.tensor(66.0)), (  # type: ignore[union-attr,arg-type]
-        "pretrained fc should be preserved"
-    )
-
-    # --- Level 1: Checkpoint overrides everything ---
-    loaded.to("cuda:0")  # type: ignore[arg-type]
-    with torch.no_grad():
-        loaded.fc.weight.fill_(99.0)  # type: ignore[union-attr,operator]  # checkpoint value
-    ckpt_dir = str(tmp_path / "ckpt")
-    checkpointer = SingleGPUCheckpointer(ckpt_dir)
-    optimizer = torch.optim.AdamW(loaded.parameters(), lr=1e-4)
-    checkpointer.save_checkpoint(loaded, optimizer, epoch=0)
-
-    # Load checkpoint into a model that had pretrained value (66.0)
-    with patch.object(Eagle3DraftModel, "load_verifier_weights"):
-        model3 = Eagle3DraftModel.from_pretrained(str(pretrained_dir))
-    model3.to("cuda:0")  # type: ignore[arg-type]
-    checkpointer2 = SingleGPUCheckpointer(ckpt_dir)
-    checkpointer2.load_model_state_dict(model3)
-
-    assert torch.allclose(
-        model3.fc.weight.cpu().float(),  # type: ignore[union-attr,arg-type]
-        torch.tensor(99.0),
-        atol=0.5,
-    ), "checkpoint fc should override pretrained"
 
 
 # ===================================================================
@@ -712,38 +558,6 @@ def test_distributed_resume(checkpoint_dir, tmp_path, fsdp_shard):
 # ===================================================================
 
 
-def _worker_distributed_from_pretrained(rank, world_size, model_dir, results_dir):
-    """Worker for test_distributed_from_pretrained."""
-    _dist_setup(rank, world_size)
-    try:
-        # Load model from pretrained (mock verifier loading)
-        with patch.object(Eagle3DraftModel, "load_verifier_weights"):
-            model = Eagle3DraftModel.from_pretrained(model_dir)
-        _fill_nan_weights(model)  # type: ignore[arg-type]  # fill verifier weights post-load
-
-        trainer = _make_trainer_no_init(
-            model, is_distributed=True, local_rank=rank, fsdp_shard=True
-        )
-        trainer.checkpointer = MagicMock()
-        trainer.checkpointer.previous_epoch = -1
-
-        trainer.setup_model()
-
-        # All ranks must call (collective op), only rank 0 gets data
-        full_sd = _get_full_state_dict_rank0(model)
-
-        if rank == 0:
-            checksums = _param_checksums(full_sd)
-            fc_val = full_sd["fc.weight"].float().mean().item()
-
-            torch.save(
-                {"checksums": checksums, "fc_val": fc_val},
-                results_dir / "results.pt",
-            )
-    finally:
-        _dist_teardown()
-
-
 @requires_multi_gpu
 def test_distributed_from_pretrained(pretrained_dir, tmp_path):
     """Model loaded via from_pretrained should have correct weights after FSDP
@@ -771,152 +585,46 @@ def test_distributed_from_pretrained(pretrained_dir, tmp_path):
 # Vocab Mapping Loading (t2d / d2t)
 # ===================================================================
 
-DRAFT_VOCAB_SIZE = 32  # < TINY_LLAMA_CONFIG.vocab_size (64)
-
-
-@pytest.fixture
-def draft_vocab_config():
-    """Eagle3 config with draft_vocab_size < verifier_vocab_size."""
-    return _make_eagle3_config(draft_vocab_size=DRAFT_VOCAB_SIZE)
+DRAFT_VOCAB_SIZE = 32  # < TINY_QWEN_CONFIG.vocab_size (64)
 
 
 @pytest.fixture
 def vocab_mappings():
     """Valid (t2d, d2t) pair for verifier_vocab=64, draft_vocab=32."""
-    assert TINY_LLAMA_CONFIG.vocab_size is not None  # typing
+    assert TINY_QWEN_CONFIG.vocab_size is not None  # typing
     return _make_vocab_mappings(
-        verifier_vocab_size=TINY_LLAMA_CONFIG.vocab_size,
+        verifier_vocab_size=TINY_QWEN_CONFIG.vocab_size,
         draft_vocab_size=DRAFT_VOCAB_SIZE,
     )
 
 
-def test_load_vocab_mappings(draft_vocab_config, vocab_mappings):
-    """load_vocab_mappings stores t2d/d2t buffers correctly."""
-    t2d, d2t = vocab_mappings
-    model = Eagle3DraftModel(draft_vocab_config)
+def _worker_distributed_from_pretrained(rank, world_size, model_dir, results_dir):
+    """Worker for test_distributed_from_pretrained."""
+    _dist_setup(rank, world_size)
+    try:
+        # Load model from pretrained (mock verifier loading)
+        with patch.object(DSparkDraftModel, "load_verifier_weights"):
+            model = DSparkDraftModel.from_pretrained(model_dir)
+        _fill_nan_weights(model)  # type: ignore[arg-type]  # fill verifier weights post-load
 
-    # Before loading: buffers exist but are zeros
-    assert model.t2d is not None
-    assert not model.t2d.any(), "t2d should be all zeros before loading"
-    assert model.d2t is not None
-    assert (model.d2t == 0).all(), "d2t should be all zeros before loading"
-
-    model.load_vocab_mappings(t2d, d2t)
-
-    # After loading: buffers match inputs
-    assert torch.equal(model.t2d, t2d), "t2d not loaded correctly"
-    assert torch.equal(model.d2t, d2t), "d2t not loaded correctly"
-
-
-def test_load_vocab_mappings_validation(draft_vocab_config, vocab_mappings):
-    """load_vocab_mappings raises on invalid inputs."""
-    t2d, d2t = vocab_mappings
-    model = Eagle3DraftModel(draft_vocab_config)
-
-    # Only one of t2d/d2t provided
-    with pytest.raises(ValueError, match="Both t2d and d2t must be provided"):
-        model.load_vocab_mappings(t2d, None)
-    with pytest.raises(ValueError, match="Both t2d and d2t must be provided"):
-        model.load_vocab_mappings(None, d2t)
-
-    # Wrong t2d shape
-    with pytest.raises(ValueError, match="t2d.shape"):
-        model.load_vocab_mappings(torch.ones(10, dtype=torch.bool), d2t)
-
-    # Wrong d2t shape
-    with pytest.raises(ValueError, match="d2t.shape"):
-        model.load_vocab_mappings(t2d, torch.zeros(10, dtype=torch.long))
-
-    # Wrong number of True values in t2d
-    assert TINY_LLAMA_CONFIG.vocab_size is not None  # typing
-    bad_t2d = torch.ones(TINY_LLAMA_CONFIG.vocab_size, dtype=torch.bool)
-    with pytest.raises(ValueError, match="non-zero values"):
-        model.load_vocab_mappings(bad_t2d, d2t)
-
-
-def test_load_vocab_mappings_not_needed():
-    """load_vocab_mappings is a no-op when vocab sizes match."""
-    config = _make_eagle3_config(draft_vocab_size=64)  # same as verifier
-    model = Eagle3DraftModel(config)
-    t2d, d2t = _make_vocab_mappings(verifier_vocab_size=64, draft_vocab_size=64)
-
-    model.load_vocab_mappings(t2d, d2t)
-
-    assert model.t2d is None
-    assert model.d2t is None
-
-
-def test_from_training_args_loads_vocab_mappings(vocab_mappings):
-    """from_training_args passes t2d/d2t through to load_vocab_mappings."""
-    t2d, d2t = vocab_mappings
-
-    with patch.object(Eagle3DraftModel, "load_verifier_weights"):
-        model = Eagle3DraftModel.from_training_args(
-            verifier_config=copy.deepcopy(TINY_LLAMA_CONFIG),
-            t2d=t2d,
-            d2t=d2t,
-            draft_vocab_size=DRAFT_VOCAB_SIZE,
-            norm_before_residual=False,
-            ttt_steps=1,
-            verifier_name_or_path="nm-testing/tinysmokellama-3.2",
-            # The 6-layer verifier makes the default [2, n // 2, n - 3]
-            # collapse to [2, 3, 3], which id validation now rejects.
-            target_layer_ids=[1, 3, 5],
+        trainer = _make_trainer_no_init(
+            model, is_distributed=True, local_rank=rank, fsdp_shard=True
         )
+        trainer.checkpointer = MagicMock()
+        trainer.checkpointer.previous_epoch = -1
 
-    assert model.t2d is not None, "t2d is None after from_training_args"
-    assert model.d2t is not None, "d2t is None after from_training_args"
-    assert torch.equal(model.t2d, t2d), "t2d not loaded via from_training_args"
-    assert torch.equal(model.d2t, d2t), "d2t not loaded via from_training_args"
+        trainer.setup_model()
 
+        # All ranks must call (collective op), only rank 0 gets data
+        full_sd = _get_full_state_dict_rank0(model)
 
-def test_from_pretrained_loads_vocab_mappings_from_kwargs(
-    tmp_path, draft_vocab_config, vocab_mappings
-):
-    """from_pretrained loads t2d/d2t passed as kwargs."""
-    t2d, d2t = vocab_mappings
+        if rank == 0:
+            checksums = _param_checksums(full_sd)
+            fc_val = full_sd["fc.weight"].float().mean().item()
 
-    # Save a model without vocab mappings in the safetensors
-    model = Eagle3DraftModel(draft_vocab_config)
-    _fill_nan_weights(model)
-    model_dir = tmp_path / "pretrained_no_vocab"
-    model.save_pretrained(str(model_dir))
-
-    # Load with t2d/d2t passed as kwargs
-    with patch.object(Eagle3DraftModel, "load_verifier_weights"):
-        loaded = Eagle3DraftModel.from_pretrained(str(model_dir), t2d=t2d, d2t=d2t)
-
-    assert loaded.t2d is not None, "t2d is None after from_pretrained"
-    assert loaded.d2t is not None, "d2t is None after from_pretrained"
-    assert torch.equal(loaded.t2d, t2d), "t2d not loaded from kwargs in from_pretrained"  # type: ignore[arg-type]
-    assert torch.equal(loaded.d2t, d2t), "d2t not loaded from kwargs in from_pretrained"  # type: ignore[arg-type]
-
-
-def test_from_pretrained_loads_vocab_mappings_from_saved(
-    tmp_path, draft_vocab_config, vocab_mappings
-):
-    """from_pretrained loads t2d/d2t from saved safetensors when not passed
-    as kwargs."""
-    t2d, d2t = vocab_mappings
-
-    # Save model WITH vocab mappings loaded
-    model = Eagle3DraftModel(draft_vocab_config)
-    _fill_nan_weights(model)
-    model.load_vocab_mappings(t2d, d2t)
-    model_dir = tmp_path / "pretrained_with_vocab"
-    model.save_pretrained(str(model_dir))
-
-    # Verify t2d/d2t are in the saved safetensors
-    with safe_open(str(model_dir / "model.safetensors"), framework="pt") as f:
-        saved_keys = set(f.keys())
-    assert "t2d" in saved_keys, "t2d should be saved in safetensors"
-    assert "d2t" in saved_keys, "d2t should be saved in safetensors"
-
-    # Load WITHOUT passing t2d/d2t — should come from safetensors
-    with patch.object(Eagle3DraftModel, "load_verifier_weights"):
-        loaded = Eagle3DraftModel.from_pretrained(str(model_dir))
-
-    assert loaded.t2d is not None, "t2d is None after from_pretrained"
-    assert loaded.d2t is not None, "d2t is None after from_pretrained"
-    assert torch.equal(loaded.t2d, t2d), "t2d not loaded from saved safetensors"  # type: ignore[arg-type]
-    assert torch.equal(loaded.d2t, d2t), "d2t not loaded from saved safetensors"  # type: ignore[arg-type]
+            torch.save(
+                {"checksums": checksums, "fc_val": fc_val},
+                results_dir / "results.pt",
+            )
+    finally:
+        _dist_teardown()

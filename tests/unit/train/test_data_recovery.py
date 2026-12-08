@@ -1,4 +1,6 @@
 import os
+from datetime import timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -18,10 +20,14 @@ from speculators.train.recovery import (
 
 
 def _ddp_local_empty_worker(rank, world_size, init_file, output_dir):
-    os.environ["GLOO_SOCKET_IFNAME"] = "lo"
+    if os.name == "nt":
+        os.environ.pop("GLOO_SOCKET_IFNAME", None)
+    else:
+        os.environ["GLOO_SOCKET_IFNAME"] = "lo"
     dist.init_process_group(
         "gloo",
-        init_method=f"file://{init_file}",
+        init_method=Path(init_file).resolve().as_uri(),
+        timeout=timedelta(seconds=30),
         rank=rank,
         world_size=world_size,
     )
@@ -156,6 +162,7 @@ def test_unknown_metadata_key_fails_before_reaching_the_model():
 
 
 @pytest.mark.slow
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="CPU Gloo is unavailable")
 def test_ddp_local_zero_loss_still_joins_backward_collectives(tmp_path):
     init_file = tmp_path / "gloo-init"
     mp.spawn(

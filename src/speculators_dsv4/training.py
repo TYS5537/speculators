@@ -84,8 +84,8 @@ def _validate_training_data(args, report, rank, world_size):
 
 
 def prepare_training(args, *, rank=0, world_size=1):
-    if args.speculator_type not in {"dspark", "mmuse"}:
-        raise ValueError("The DSV4 target adapter supports DSpark and MMUSE only.")
+    if args.speculator_type != "dspark":
+        raise ValueError("The DSV4 target adapter supports DSpark only.")
     if (
         args.hidden_states_backend not in {"file", "http", "mooncake"}
         or args.legacy_data

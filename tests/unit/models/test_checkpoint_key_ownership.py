@@ -13,8 +13,6 @@ from transformers.models.qwen3.modeling_qwen3 import Qwen3Config
 
 from speculators.config import SpeculatorsConfig, VerifierConfig
 from speculators.model import DraftVocabMixin
-from speculators.models.dflash import DFlashSpeculatorConfig
-from speculators.models.dflash.core import DFlashDraftModel
 from speculators.models.dspark.config import DSparkSpeculatorConfig
 from speculators.models.dspark.core import DSparkDraftModel
 from speculators.proposals.greedy import GreedyTokenProposalConfig
@@ -30,7 +28,7 @@ VERIFIER_OWNED_OMITTED = {
 }
 
 
-def _make_model(model_cls: type, draft_vocab_size: int) -> DFlashDraftModel:
+def _make_model(model_cls: type, draft_vocab_size: int) -> DSparkDraftModel:
     tl_config = Qwen3Config(
         hidden_size=16,
         intermediate_size=32,
@@ -42,7 +40,7 @@ def _make_model(model_cls: type, draft_vocab_size: int) -> DFlashDraftModel:
         _attn_implementation="eager",  # type: ignore[call-arg]
     )
     speculators_config = SpeculatorsConfig(
-        algorithm="dflash",
+        algorithm="dspark",
         proposal_methods=[GreedyTokenProposalConfig(speculative_tokens=3)],
         default_proposal_method="greedy",
         verifier=VerifierConfig(name_or_path="dummy", architectures=[]),
@@ -59,7 +57,7 @@ def _make_model(model_cls: type, draft_vocab_size: int) -> DFlashDraftModel:
     config = (
         DSparkSpeculatorConfig(**config_kwargs)
         if model_cls is DSparkDraftModel
-        else DFlashSpeculatorConfig(**config_kwargs)
+        else DSparkSpeculatorConfig(**config_kwargs)
     )
     model = model_cls(config)
     for param in (
@@ -93,15 +91,15 @@ def _make_fake_loader(fake):
     return loader
 
 
-def _saved_keys(model: DFlashDraftModel, tmp_path: Path) -> set[str]:
+def _saved_keys(model: DSparkDraftModel, tmp_path: Path) -> set[str]:
     model.save_pretrained(tmp_path)
     return set(load_file(tmp_path / "model.safetensors"))
 
 
 @pytest.mark.parametrize(
     "model_cls",
-    [DFlashDraftModel, DSparkDraftModel],
-    ids=["dflash", "dspark"],
+    [DSparkDraftModel],
+    ids=["dspark"],
 )
 def test_full_vocab_save_omits_verifier_owned(model_cls, tmp_path: Path):
     full = _make_model(model_cls, draft_vocab_size=VERIFIER_VOCAB)
@@ -122,7 +120,7 @@ def test_full_vocab_save_omits_verifier_owned(model_cls, tmp_path: Path):
 def test_full_vocab_slim_roundtrip_reconstructs_from_verifier(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    model = _make_model(DFlashDraftModel, draft_vocab_size=VERIFIER_VOCAB)
+    model = _make_model(DSparkDraftModel, draft_vocab_size=VERIFIER_VOCAB)
     model.save_pretrained(tmp_path)
     fake = _fake_verifier()
     monkeypatch.setattr(
@@ -130,8 +128,8 @@ def test_full_vocab_slim_roundtrip_reconstructs_from_verifier(
         _make_fake_loader(fake),
     )
     loaded = cast(
-        "DFlashDraftModel",
-        DFlashDraftModel.from_pretrained(tmp_path, local_files_only=True),
+        "DSparkDraftModel",
+        DSparkDraftModel.from_pretrained(tmp_path, local_files_only=True),
     )
     assert torch.equal(loaded.embed_tokens.weight, fake["embed_tokens.weight"])
     assert torch.equal(loaded.lm_head.weight, fake["lm_head.weight"])

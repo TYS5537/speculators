@@ -524,7 +524,7 @@ def build_eagle3_dataset(
     minimum_valid_tokens: int | None = None,
     enable_thinking: bool | None = None,
 ) -> HFDataset:
-    """Build EAGLE3 dataset by tokenizing conversations and creating loss masks.
+    """Build a DSpark dataset by tokenizing conversations and creating loss masks.
 
     Uses the processor's built-in chat template via apply_chat_template.
 
@@ -626,7 +626,7 @@ def load_and_preprocess_dataset(
     trust_remote_code: bool = False,
     enable_thinking: bool | None = None,
 ) -> tuple[HFDataset, ProcessorLike | None]:
-    """Load, tokenize, and preprocess a dataset for EAGLE3 training.
+    """Load, tokenize, and preprocess a dataset for DSpark training.
 
     Uses the processor's built-in chat template via apply_chat_template.
     Caching is handled automatically by HuggingFace datasets.

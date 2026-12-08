@@ -3,6 +3,10 @@
 # Run from the repository root. Edit this file directly; no shared settings.
 set -euo pipefail
 
+REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)"
+cd "$REPO_ROOT"
+export PYTHONPATH="$REPO_ROOT/src:$REPO_ROOT/hs_connectors/src"
+
 export OMP_PROC_BIND=false OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 VE_OMP_NUM_THREADS=1
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 export TASK_QUEUE_ENABLE=2 ACLNN_CACHE_LIMIT=100000 NPU_ASD_ENABLE=0 ASCEND_LAUNCH_BLOCKING=0
@@ -103,4 +107,4 @@ echo "Started $RUN_NAME, PID $TRAIN_PID, NPUs $TRAIN_NPUS"
 echo "Log: $LOG_FILE"
 echo "TensorBoard: $OUTPUT_DIR/tensorboard"
 echo "Stop: kill $TRAIN_PID"
-echo "Run the three experiments one at a time; their training NPUs overlap."
+echo "Wait for this training process to finish before starting another run on these NPUs."

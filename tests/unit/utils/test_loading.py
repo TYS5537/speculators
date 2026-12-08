@@ -4,7 +4,7 @@ Unit tests for the loading module in the Speculators library.
 
 import pytest
 import torch
-from transformers import AutoModelForCausalLM
+from transformers import AutoModelForCausalLM, Qwen3Config, Qwen3ForCausalLM
 
 from speculators.utils.loading import (
     _resolve_file,
@@ -155,6 +155,7 @@ def test_resolve_key_llm_aliases():
 
 
 @pytest.mark.sanity
+@pytest.mark.network
 def test_resolve_file_hub_download():
     """Test resolving a file from HuggingFace Hub using real model."""
     result = _resolve_file(TEST_MODEL_REPO, "config.json")
@@ -174,6 +175,7 @@ def test_resolve_file_hub_download():
         SMALL_MODEL_REPO,  # Single-shard model
     ],
 )
+@pytest.mark.network
 def test_load_model(test_model_repo: str):
     """Test loading layers from a model repository."""
     result = load_model_layers(
@@ -196,6 +198,7 @@ def test_load_model(test_model_repo: str):
 
 
 @pytest.mark.sanity
+@pytest.mark.network
 def test_load_model_layers_matches_full_model():
     """Test that tensors loaded via utility match those from full model loading."""
     # Load full model
@@ -242,4 +245,33 @@ def test_load_model_layers_matches_full_model():
         # Check values are identical
         assert torch.equal(util_tensor, model_tensor), (
             f"Tensor values don't match for {layer_name}"
+        )
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+def test_local_checkpoint_layers_match_full_model(tmp_path, sharded):
+    model = Qwen3ForCausalLM(
+        Qwen3Config(
+            vocab_size=32,
+            hidden_size=16,
+            intermediate_size=32,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=8,
+        )
+    )
+    model.save_pretrained(tmp_path, max_shard_size="1KB" if sharded else "1GB")
+    names = [
+        "model.embed_tokens.weight",
+        "lm_head.weight",
+        "model.norm.weight",
+        "model.layers.0.input_layernorm.weight",
+        "model.layers.1.mlp.down_proj.weight",
+    ]
+    loaded = load_model_layers(names, str(tmp_path))
+    for name in names:
+        assert loaded[name].device.type == "cpu"
+        torch.testing.assert_close(
+            loaded[name], model.state_dict()[name], rtol=0, atol=0
         )

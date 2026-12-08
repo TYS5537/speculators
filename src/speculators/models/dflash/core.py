@@ -40,14 +40,14 @@ from speculators.models.utils import (
 logger = logging.getLogger(__name__)
 
 # Compile so the mask builds block-sparse instead of materializing DFlash's huge
-# dense [Q, KV] grid every step. (No benefit for EAGLE3's small autoregressive mask.)
+# dense [Q, KV] grid every step.
 _compiled_create_block_mask = torch.compile(create_block_mask)
 
 
 def _reject_enhanced_baseline_features(
     algorithm: str, options: dict | DFlashSpeculatorConfig
 ) -> None:
-    """Reject MMuse-only options before a baseline factory can discard them."""
+    """Reject unsupported architecture options before a factory can discard them."""
     if algorithm not in {"dflash", "dspark"}:
         return
     get_option = (
@@ -80,11 +80,10 @@ def _reject_enhanced_baseline_features(
     if enabled_features:
         raise ValueError(
             "DFlash and DSpark are baseline architectures; these features "
-            f"require the mmuse architecture: {', '.join(enabled_features)}"
+            f"are unsupported in this DSpark branch: {', '.join(enabled_features)}"
         )
 
 
-@SpeculatorModel.register("dflash")
 class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
     config_class: ClassVar[type[DFlashSpeculatorConfig]] = DFlashSpeculatorConfig  # type: ignore[misc]
     _needs_full_verifier_distribution: ClassVar[bool] = True
@@ -268,7 +267,7 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
 
         Note:
             The number of draft layers is encoded in verifier_config.num_hidden_layers,
-            following the same pattern as EAGLE3.
+            for the draft model.
         """
         config = DFlashSpeculatorConfig(
             **cls._build_base_config_kwargs("dflash", verifier_config, **kwargs)

@@ -15,10 +15,6 @@ from pydantic import ValidationError
 from pydantic.fields import FieldInfo
 
 from hs_connectors import HiddenStatesBackend
-from speculators.models.mmuse.config import (
-    MMUSE_OPTION_FIELDS,
-    validate_mmuse_options,
-)
 from speculators.train.config.cli_fields import (
     _annotation_spec,  # noqa: F401
     field_argument_kwargs,
@@ -30,7 +26,6 @@ from speculators.train.config.schema import (
     TrainConfig,
     nest_flat,
 )
-from speculators.train.leagle_optimizations import resolve_optimization_groups
 from speculators.train.model_config import DECODER_SHAPING_FLAGS, draft_init_conflict
 
 __all__ = [
@@ -78,20 +73,6 @@ def _required_flags() -> dict[str, str]:
 
 # Flat dests the schema marks required (``cli_required``), mapped to their flags.
 REQUIRED_FLAGS: dict[str, str] = _required_flags()
-
-
-# Algorithm group -> the speculator types that consume it. A group set to a
-# non-default value under a speculator_type absent from its set is ignored, and
-# warns. DFlash2 and DSpark share the DFlash backbone group; their exclusive
-# architecture knobs remain in their own groups. eagle3 uses no group.
-_ALGORITHM_GROUP_USERS: dict[str, frozenset[str]] = {
-    "dflash": frozenset({"dflash", "dflash2", "dspark", "mmuse"}),
-    "dflash2": frozenset({"dflash2"}),
-    "dspark": frozenset({"dspark", "mmuse"}),
-    "mmuse": frozenset({"mmuse"}),
-    "peagle": frozenset({"peagle"}),
-    "mtp": frozenset({"mtp"}),
-}
 
 
 # Marker key (schema ``_CLI_CHOICES``) -> the live registry supplying a field's
@@ -176,9 +157,7 @@ def _add_field_argument(
             kwargs["choices"] = choices
         else:
             kwargs.pop("choices", None)
-    # Keep the previously unambiguous spelling after adding --correction-logit-feedback.
-    aliases = ["--correction-l"] if name == "correction_lm_head_fusion" else []
-    parser.add_argument(_dest_to_flag(name), *aliases, dest=name, **kwargs)
+    parser.add_argument(_dest_to_flag(name), dest=name, **kwargs)
     if name == "no_resume_from_checkpoint":
         parser.add_argument(
             "--resume-from-checkpoint",
@@ -253,21 +232,6 @@ def build_parser() -> argparse.ArgumentParser:
         "exit, so a working invocation can be scaffolded into a shareable config.",
     )
     add_config_cli_arguments(parser)
-    selector = parser.add_mutually_exclusive_group()
-    selector.add_argument(
-        "--dflash2-selector-greedy",
-        dest="dflash2_selector_search_mode",
-        action="store_const",
-        const="greedy",
-        default=argparse.SUPPRESS,
-    )
-    selector.add_argument(
-        "--dflash2-selector-global",
-        dest="dflash2_selector_search_mode",
-        action="store_const",
-        const="global",
-        default=argparse.SUPPRESS,
-    )
     return parser
 
 
@@ -277,39 +241,6 @@ def _validate_draft_init(cfg: TrainConfig, provided: set[str]) -> None:
     )
     if reason:
         raise ConfigError(reason)
-
-
-def _warn_mismatched_algorithm_blocks(cfg: TrainConfig, provided: set[str]) -> None:
-    """Warn when an algorithm group is set under a speculator type that ignores it.
-
-    Every algorithm group and its flags stay present in the schema for every
-    speculator type (back-compat requires the flags to always exist), so a
-    mismatched block is not a parse error -- it is silently ignored by the model
-    layer. Surface that so a misplaced recipe is visible, without rejecting it:
-    the pre-refactor lenient behavior.
-
-    Whether a group was "set" is read from the same in-memory winning-layer record
-    (``provided`` = won by flag or yaml) as the draft-init check, so a mismatched
-    block supplied entirely via YAML warns identically to one on the CLI.
-    """
-    # The parser's default algorithm is only a placeholder until the checkpoint
-    # selects the model. The model initializer validates its actual options.
-    if cfg.draft.from_pretrained and "speculator_type" not in provided:
-        return
-    for group, users in _ALGORITHM_GROUP_USERS.items():
-        if cfg.speculator_type in users:
-            continue
-        ignored = sorted(
-            _dest_to_flag(dest)
-            for dest in _GROUPS[group].model_fields
-            if dest in provided
-        )
-        if ignored:
-            warnings.warn(
-                f"--speculator-type {cfg.speculator_type} does not use the '{group}' "
-                f"algorithm group; these settings are ignored: {', '.join(ignored)}",
-                stacklevel=2,
-            )
 
 
 def build_from_sources(
@@ -347,11 +278,6 @@ def build_from_sources(
         dest: ("flag" if dest in cli else "yaml" if dest in yaml_dests else "default")
         for dest in CONFIG_DESTS
     }
-    # Persist effective group members, including forced-off dependencies, so the
-    # run manifest records the actual execution path as well as the two masters.
-    cfg._provenance.update(
-        dict.fromkeys(resolve_optimization_groups(cfg.flatten()), "group")
-    )
     cfg._argv = list(argv)
 
     # Backend-contributed args: merge YAML (backend: block) and CLI with
@@ -374,27 +300,13 @@ def build_from_sources(
             cfg._provenance[dest] = "yaml"
 
     provided = {dest for dest, layer in cfg._provenance.items() if layer != "default"}
-    _warn_mismatched_algorithm_blocks(cfg, provided)
     _validate_draft_init(cfg, provided)
     _validate_required(cfg)
-    _validate_extensions(cfg, provided)
+    _validate_extensions(cfg)
     return cfg
 
 
-def _validate_extensions(cfg: TrainConfig, provided: set[str]) -> None:
-    if (
-        cfg.speculator_type != "mmuse"
-        and not cfg.draft.from_pretrained
-        and provided & MMUSE_OPTION_FIELDS
-    ):
-        raise ConfigError("MMuse architecture options require --speculator-type mmuse")
-    if cfg.speculator_type == "mmuse":
-        try:
-            validate_mmuse_options(
-                cfg.flatten(), partial=bool(cfg.draft.from_pretrained)
-            )
-        except ValueError as exc:
-            raise ConfigError(str(exc)) from exc
+def _validate_extensions(cfg: TrainConfig) -> None:
     if cfg.data.dsv4_external_arrow and (
         cfg.data.legacy_data
         or cfg.draft.target_hidden_state_format != "deepseek_v4_mean_hc_head"

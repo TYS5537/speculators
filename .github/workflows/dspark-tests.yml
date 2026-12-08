@@ -1,0 +1,25 @@
+name: DSpark CPU tests
+on:
+  pull_request:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  dspark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      UV_SYSTEM_PYTHON: "1"
+      UV_TORCH_BACKEND: cpu
+      HF_HUB_OFFLINE: "1"
+      HF_DATASETS_OFFLINE: "1"
+      OMP_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v7
+      - run: uv pip install ./hs_connectors . -r tests/dspark_cpu_requirements.txt
+      - run: make test-dspark

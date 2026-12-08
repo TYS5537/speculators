@@ -25,7 +25,7 @@ __all__ = ["DSparkDraftModel"]
 
 @SpeculatorModel.register("dspark")
 class DSparkDraftModel(DFlashDraftModel):
-    """The baseline sequential Markov drafter; experimental heads live in MMUSE."""
+    """Sequential Markov drafting with a confidence head."""
 
     config_class: ClassVar[type[DSparkSpeculatorConfig]] = DSparkSpeculatorConfig  # type: ignore[misc,assignment]
 
@@ -34,7 +34,7 @@ class DSparkDraftModel(DFlashDraftModel):
         self._init_sequential_heads(config)
 
     def _init_sequential_heads(self, config: DSparkSpeculatorConfig) -> None:
-        """Initialize the baseline heads; MMUSE overrides this extension point."""
+        """Initialize the sequential and confidence heads."""
         hidden_size = config.transformer_layer_config.hidden_size
         self.markov_head: MarkovHead | None = None
         # Kept as an empty capability for shared evaluators, not an architecture.

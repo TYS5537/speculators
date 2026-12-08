@@ -45,7 +45,7 @@ if [[ "$HS_BACKEND" != file && ( "$DSV4_EVAL" != 0 || "$DSV4_BLOCK_VERIFY" != 0 
 fi
 source "$(dirname "${BASH_SOURCE[0]}")/common/dsv4_hs_transport.sh"
 configure_dsv4_hs_transport server
-PROVENANCE_DIR="${PROVENANCE_DIR:-${OUTPUT_DIR:-./output/mmuse_dsv4_flash_bestArch_lr4.5e-5}/target-${DP_START_RANK}}"
+PROVENANCE_DIR="${PROVENANCE_DIR:-${OUTPUT_DIR:-./output/dspark_dsv4_flash}/target-${DP_START_RANK}}"
 # Optional target KV reuse. Budget is HOST RAM per target process, not NPU HBM.
 DSV4_KV_REUSE="${DSV4_KV_REUSE:-0}"
 DSV4_KV_CACHE_MB="${DSV4_KV_CACHE_MB:-1024}"

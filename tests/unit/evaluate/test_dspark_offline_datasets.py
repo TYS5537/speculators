@@ -154,7 +154,7 @@ def test_nested_dataset_still_uses_basename_for_default_sample_cap(tmp_path):
     module._select_eval_records = select_records
     row, _ = module._evaluate_dataset(
         path=path,
-        runner=SimpleNamespace(tokenizer=object()),
+        runner=SimpleNamespace(tokenizer=object(), generate_one=lambda *_: None),
         base_runner=None,
         args=_args(root, tmp_path / "out"),
         stop_token_ids=None,

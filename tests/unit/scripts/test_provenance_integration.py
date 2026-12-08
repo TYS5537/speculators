@@ -7,6 +7,7 @@ mode that caused PR #958 to be reverted in PR #1008.
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -23,6 +24,24 @@ DRAFTER = "some-org/drafter-model"
 @pytest.fixture
 def provenance_dir(tmp_path: Path) -> Path:
     return tmp_path / "provenance"
+
+
+@pytest.fixture
+def local_model(tmp_path_factory):
+    path = tmp_path_factory.mktemp("provenance-verifier")
+    (path / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "gpt2",
+                "n_layer": 12,
+                "n_embd": 64,
+                "n_head": 4,
+                "vocab_size": 32,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return str(path)
 
 
 class TestVenvIsolation:
@@ -64,15 +83,19 @@ class TestVenvIsolation:
 class TestLaunchVllmProvenance:
     """Train subcommand integration tests."""
 
+    @pytest.fixture(autouse=True)
+    def _use_local_model(self, local_model):
+        self.model = local_model
+
     def _run(
-        self, provenance_dir: Path, *extra_args: str
+        self, provenance_dir: Path, *extra_args: str, model: str | None = None
     ) -> subprocess.CompletedProcess:
         return subprocess.run(  # noqa: S603
             [
                 sys.executable,
                 LAUNCH_VLLM,
                 "train",
-                MODEL,
+                model or self.model,
                 "--dry-run",
                 "--provenance-dir",
                 str(provenance_dir),
@@ -100,15 +123,16 @@ class TestLaunchVllmProvenance:
         assert "# vllm:" in content
         assert "vllm.entrypoints" in content
 
+    @pytest.mark.network
     def test_checkpoint_sha256_remote_model(self, provenance_dir: Path):
-        self._run(provenance_dir)
+        self._run(provenance_dir, model=MODEL)
         content = (provenance_dir / "checkpoint_sha256.txt").read_text()
         assert "not a local path" in content
 
     def test_no_provenance_written_without_flag(self, tmp_path: Path):
         """Provenance is opt-in: no files/dirs created unless --provenance-dir."""
         result = subprocess.run(  # noqa: S603
-            [sys.executable, LAUNCH_VLLM, "train", MODEL, "--dry-run"],
+            [sys.executable, LAUNCH_VLLM, "train", self.model, "--dry-run"],
             capture_output=True,
             text=True,
             cwd=str(tmp_path),
@@ -125,7 +149,7 @@ class TestLaunchVllmProvenance:
             [
                 sys.executable,
                 LAUNCH_VLLM,
-                MODEL,
+                self.model,
                 "--dry-run",
                 "--provenance-dir",
                 str(provenance_dir),

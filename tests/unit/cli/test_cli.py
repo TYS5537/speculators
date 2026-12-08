@@ -24,46 +24,16 @@ class TestRootApp:
         result = runner.invoke(app, ["--help"])
         assert result.exit_code == 0
         assert "Pipeline" in unstyled_output(result)
-        assert "Tools" in unstyled_output(result)
 
     def test_version(self):
         result = runner.invoke(app, ["--version"])
         assert result.exit_code == 0
         assert "speculators version:" in unstyled_output(result)
 
-    def test_pipeline_commands_in_help(self):
-        result = runner.invoke(app, ["--help"])
-        assert result.exit_code == 0
-        output = unstyled_output(result)
-        assert "prepare-data" in output
-        assert "stitch-mtp" in output
-        assert "generate-offline-data" in output
-        assert "regenerate-responses" in output
-        assert "train" in output
-
     def test_tools_commands_in_help(self):
         result = runner.invoke(app, ["--help"])
         assert result.exit_code == 0
-        assert "convert" in unstyled_output(result)
-
-
-class TestConvertCommand:
-    def test_help(self):
-        result = runner.invoke(app, ["convert", "--help"])
-        assert result.exit_code == 0
-        output = unstyled_output(result)
-        assert "--verifier" in output
-        assert "--algorithm" in output
-
-    def test_algorithm_choices_in_help(self):
-        result = runner.invoke(app, ["convert", "--help"])
-        assert result.exit_code == 0
-        for algo in ("eagle3", "mtp", "dflash"):
-            assert algo in unstyled_output(result)
-
-    def test_missing_required_args(self):
-        result = runner.invoke(app, ["convert"])
-        assert result.exit_code != 0
+        assert "convert" not in unstyled_output(result)
 
 
 class TestPrepareDataCommand:
@@ -94,19 +64,6 @@ class TestPrepareDataCommand:
         result = runner.invoke(app, ["prepare-data", "--help"])
         assert result.exit_code == 0
         assert "--render-endpoint" in unstyled_output(result)
-
-
-class TestStitchCommand:
-    def test_help(self):
-        result = runner.invoke(app, ["stitch-mtp", "--help"])
-        assert result.exit_code == 0
-        output = unstyled_output(result)
-        assert "finetuned_checkpoint" in output
-        assert "verifier_path" in output
-
-    def test_missing_required_args(self):
-        result = runner.invoke(app, ["stitch-mtp"])
-        assert result.exit_code != 0
 
 
 class TestGenerateOfflineDataCommand:

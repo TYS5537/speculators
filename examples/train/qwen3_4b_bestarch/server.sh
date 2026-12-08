@@ -1,7 +1,11 @@
 #!/bin/bash
-# Shared Qwen3-4B target server for DSpark, MMuse and standalone DFlash2.
+# Qwen3-4B target server for DSpark.
 # Run from the repository root. Edit this file directly; no shared settings.
 set -euo pipefail
+
+REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)"
+cd "$REPO_ROOT"
+export PYTHONPATH="$REPO_ROOT/src:$REPO_ROOT/hs_connectors/src"
 
 export OMP_PROC_BIND=false OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 VE_OMP_NUM_THREADS=1
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True

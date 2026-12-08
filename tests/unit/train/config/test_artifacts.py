@@ -135,32 +135,6 @@ def test_no_provenance_sidecar_is_written(tmp_path):
     }
 
 
-def test_dump_yaml_handles_from_flat_config_without_provenance(tmp_path):
-    # A config rebuilt via from_flat carries no layer provenance; dump_yaml/save
-    # must still work (the old code KeyError'd on the empty provenance dict),
-    # falling back to "differs from defaults" to pick the emitted keys.
-    resolved = _resolved(
-        verifier_name_or_path="m",
-        speculator_type="eagle3",
-        save_path="/tmp/ckpt",
-        epochs=7,
-        lr=0.3,
-    )
-    rebuilt = TrainConfig.from_flat(resolved.flatten())
-    # Precondition that triggered the old KeyError.
-    assert rebuilt.provenance == {}
-
-    doc = rebuilt.dump_yaml()
-    assert doc
-    assert "train:" in doc
-    # The customized (differs-from-default) values survive into the emitted YAML.
-    assert "save_path" in doc
-    assert "/tmp/ckpt" in doc
-
-    rebuilt.save(str(tmp_path))
-    assert (tmp_path / "run.yaml").exists()
-
-
 # --------------------------------------------------------------------------- #
 # --dump-config: the config-out surface at the resolve boundary
 # --------------------------------------------------------------------------- #

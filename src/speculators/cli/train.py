@@ -1,10 +1,10 @@
-"""Train command — thin typer wrapper around TrainConfig argument resolution."""
+"""Train command â€” thin typer wrapper around TrainConfig argument resolution."""
 
 import typer
 
 
 def train_command(ctx: typer.Context) -> None:
-    """Train a speculator model.
+    """Train a DSpark draft model.
 
     All arguments are forwarded to the training config resolver
     (use ``--help`` to see every available flag). Pass ``--config``
@@ -13,8 +13,8 @@ def train_command(ctx: typer.Context) -> None:
     \b
     Examples:
         speculators train --config config.yaml
-        speculators train --verifier-name-or-path meta-llama/... \\
-            --data-path ./output --speculator-type eagle3
+        speculators train --verifier-name-or-path Qwen/Qwen3-4B \\
+            --data-path ./output --speculator-type dspark
         torchrun --nproc_per_node=4 -m speculators.train \\
             --config config.yaml
     """

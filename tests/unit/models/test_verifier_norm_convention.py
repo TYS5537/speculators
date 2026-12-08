@@ -19,7 +19,7 @@ import torch
 from transformers.models.gemma3.modeling_gemma3 import Gemma3RMSNorm
 from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm
 
-from speculators.models.dflash.core import DFlashDraftModel, DFlashSpeculatorConfig
+from speculators.models.dspark import DSparkDraftModel, DSparkSpeculatorConfig
 from speculators.models.utils import (
     resolve_verifier_norm_class,
     uses_gemma_style_final_norm,
@@ -71,7 +71,7 @@ def _point_at_fake_verifier(
 def test_detection_by_verifier_model_type(
     tmp_path, model_type: str, text_model_type: str, expected: bool
 ):
-    model = _make_model(DFlashDraftModel, draft_vocab_size=64)
+    model = _make_model(DSparkDraftModel, draft_vocab_size=64)
     _point_at_fake_verifier(model, tmp_path, model_type, text_model_type)
     assert uses_gemma_style_final_norm(model.config) is expected
     assert (resolve_verifier_norm_class(model.config) is Gemma3RMSNorm) is expected
@@ -87,14 +87,14 @@ def test_unresolvable_verifier_defaults_to_plain(monkeypatch: pytest.MonkeyPatch
         "speculators.models.utils.AutoConfig.from_pretrained",
         _raise,
     )
-    model = _make_model(DFlashDraftModel, draft_vocab_size=64)
+    model = _make_model(DSparkDraftModel, draft_vocab_size=64)
     assert uses_gemma_style_final_norm(model.config) is False
     assert isinstance(model.verifier_norm, Qwen3RMSNorm)
 
 
 def test_plain_construction_unchanged():
     """A plain-convention verifier (the default dummy) keeps Qwen3RMSNorm."""
-    model = _make_model(DFlashDraftModel, draft_vocab_size=64)
+    model = _make_model(DSparkDraftModel, draft_vocab_size=64)
     assert isinstance(model.verifier_norm, Qwen3RMSNorm)
 
 
@@ -106,9 +106,9 @@ def test_gemma_style_construction_swaps_class(
 ):
     """Gemma-convention verifiers construct verifier_norm as Gemma3RMSNorm
     and load the raw checkpoint weight unchanged (the +1 lives in forward)."""
-    model = _make_model(DFlashDraftModel, draft_vocab_size=64)
+    model = _make_model(DSparkDraftModel, draft_vocab_size=64)
     _point_at_fake_verifier(model, tmp_path, model_type)
-    rebuilt = DFlashDraftModel(cast("DFlashSpeculatorConfig", model.config))
+    rebuilt = DSparkDraftModel(cast("DSparkSpeculatorConfig", model.config))
     assert isinstance(rebuilt.verifier_norm, Gemma3RMSNorm)
 
     # The weight must load verbatim: the convention is applied in forward,
@@ -121,8 +121,8 @@ def test_gemma_style_construction_swaps_class(
         _make_fake_loader(fake),
     )
     loaded = cast(
-        "DFlashDraftModel",
-        DFlashDraftModel.from_pretrained(tmp_path / "draft", local_files_only=True),
+        "DSparkDraftModel",
+        DSparkDraftModel.from_pretrained(tmp_path / "draft", local_files_only=True),
     )
     assert isinstance(loaded.verifier_norm, Gemma3RMSNorm)
     assert torch.equal(loaded.verifier_norm.weight, fake["model.norm.weight"])

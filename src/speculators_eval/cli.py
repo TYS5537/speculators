@@ -3,27 +3,10 @@
 import argparse
 from pathlib import Path
 
-LEAGLE_OPTIMIZATIONS = {
-    "sparse_candidates": (
-        "Experimental compact candidate sampling and exact sparse-q "
-        "rejection correction"
-    ),
-    "static_kv": (
-        "Experimental request-local preallocated LEAGLE prefix/rollout KV buffers"
-    ),
-    "reuse_rollout_buffers": (
-        "Experimental reuse of rollout buffer storage across rounds; "
-        "requires --leagle-static-kv and verified-prefix KV reuse"
-    ),
-    "static_target_kv": "Preallocated target KV with speculative rollback",
-    "selective_target_hidden_states": "Capture only the required Qwen3 target states",
-    "share_output_head": "Share identical frozen draft/teacher output weights",
-}
-
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Offline DSpark/MMuse/DFlash2 evaluation on JSONL data.",
+        description="Offline DSpark evaluation on JSONL data.",
     )
     parser.add_argument("--verifier-model", required=True)
     parser.add_argument("--draft-model", required=True)
@@ -63,8 +46,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--dsv4-block-output",
         choices=["auto", "full"],
         default="auto",
-        help="Auto uses compact greedy IDs for temperature=0 only when Correction "
-        "does not need target logits. Full retains the version-1 probability path.",
+        help="Auto uses compact greedy IDs for temperature=0. "
+        "Full retains the version-1 probability path.",
     )
     parser.add_argument(
         "--dsv4-profile",

@@ -2,19 +2,12 @@
 # for more info about CODEOWNERS file
 
 /src/speculators/ @fynnsu @shanjiaz @rahul-tuli @orestis-z
-/src/speculators/convert/ @shanjiaz @fynnsu @rahul-tuli
-/src/speculators/convert/mtp/ @rahul-tuli @fynnsu
-/src/speculators/convert/eagle/ @shanjiaz @fynnsu
 /src/speculators/data_generation/ @shanjiaz @fynnsu @rahul-tuli
 /src/speculators/models/ @fynnsu @shanjiaz @rahul-tuli @orestis-z
-/src/speculators/models/mtp/ @rahul-tuli @fynnsu
-/src/speculators/models/peagle/ @orestis-z @shanjiaz
-/src/speculators/models/eagle3/ @fynnsu @shanjiaz @orestis-z
 /src/speculators/models/dflash/ @fynnsu @shanjiaz @orestis-z
 /src/speculators/train/ @fynnsu @shanjiaz
 
 /tests/ @fynnsu @shanjiaz @rahul-tuli @orestis-z
-/tests/unit/convert/ @shanjiaz @rahul-tuli @fynnsu
 /tests/unit/models/ @fynnsu @rahul-tuli @shanjiaz
 /tests/unit/train/ @fynnsu @shanjiaz
 /tests/integration/ @fynnsu @shanjiaz @orestis-z

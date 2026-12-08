@@ -44,29 +44,6 @@ def test_legacy_optimizer_defaults_preserve_existing_runs():
     assert args.max_grad_norm == 1.0
 
 
-def test_legacy_raw_defaults_do_not_inherit_schema_policy():
-    parser = legacy_cli.build_train_parser()
-    historical = {
-        "verifier_name_or_path": None,
-        "lr": 1e-4,
-        "num_layers": 1,
-        "loss_fn": "kl_div",
-        "block_size": 8,
-        "max_anchors": 3072,
-        "per_position_loss_weight": "fixed-exp-decay",
-        "sliding_window_non_causal": False,
-    }
-    assert {name: parser.get_default(name) for name in historical} == historical
-    raw = vars(parser.parse_args(_argv()))
-    assert {name: raw[name] for name in historical} == {
-        **historical,
-        "verifier_name_or_path": "unused-verifier",
-    }
-    # These are deliberately pre-finalization values even for the MMuse recipe.
-    mmuse = parser.parse_args(_argv("--speculator-type", "mmuse"))
-    assert (mmuse.num_layers, mmuse.block_size, mmuse.loss_fn) == (1, 8, "kl_div")
-
-
 def test_legacy_still_requires_verifier_during_argument_parsing(capsys):
     with pytest.raises(SystemExit) as caught:
         legacy_cli.build_train_parser().parse_args([])
@@ -162,19 +139,13 @@ def test_each_legacy_parser_gets_its_own_full_attention_default_list():
     assert explicit.full_attention_indices == [0, 2]
 
 
-def test_draft_architecture_choices_follow_live_registry(monkeypatch):
-    first = legacy_cli.build_train_parser()
-    registry = {"fixture_decoder": object, "second_decoder": object}
-    monkeypatch.setattr(legacy_cli, "DRAFT_ARCH_CONFIGS", registry)
-    second = legacy_cli.build_train_parser()
-    first_action = next(a for a in first._actions if a.dest == "draft_arch")
-    second_action = next(a for a in second._actions if a.dest == "draft_arch")
-    assert "fixture_decoder" not in first_action.choices
-    assert second_action.choices == list(registry)
-    assert (
-        second.parse_args(_argv("--draft-arch", "fixture_decoder")).draft_arch
-        == "fixture_decoder"
-    )
+def test_draft_architecture_is_qwen3_for_dspark():
+    parser = legacy_cli.build_train_parser()
+    action = next(a for a in parser._actions if a.dest == "draft_arch")
+    assert action.choices == ["qwen3"]
+    assert parser.parse_args(_argv("--draft-arch", "qwen3")).draft_arch == "qwen3"
+    with pytest.raises(SystemExit):
+        parser.parse_args(_argv("--draft-arch", "llama"))
 
 
 def test_typed_parser_still_suppresses_unsupplied_fields_for_precedence():

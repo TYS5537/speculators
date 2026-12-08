@@ -2,7 +2,6 @@
 Unit tests for the config module in the Speculators library.
 """
 
-import copy
 import json
 import tempfile
 from pathlib import Path
@@ -20,8 +19,6 @@ from speculators import (
     VerifierConfig,
     reload_schemas,
 )
-from speculators.models.eagle3 import Eagle3SpeculatorConfig
-from speculators.proposals.greedy import GreedyTokenProposalConfig
 
 # ===== TokenProposalConfig Tests =====
 
@@ -299,14 +296,6 @@ def test_speculator_model_config_initialization(sample_speculators_config):
 
 
 @pytest.mark.smoke
-def test_speculator_model_config_auto_registry():
-    classes = SpeculatorModelConfig.registered_classes()
-    class_names = [cls.__name__ for cls in classes]
-    assert len(class_names) > 0
-    assert "Eagle3SpeculatorConfig" in class_names
-
-
-@pytest.mark.smoke
 def test_speculator_model_config_marshalling(sample_speculators_config):
     original_config = SpeculatorModelConfigTest(
         speculators_model_type="test_model",
@@ -468,101 +457,3 @@ TINY_LLAMA_CONFIG = LlamaConfig(
     rms_norm_eps=1e-6,
     tie_word_embeddings=False,
 )
-
-
-def _make_eagle3_speculators_config():
-    return SpeculatorsConfig(
-        algorithm="eagle3",
-        proposal_methods=[GreedyTokenProposalConfig(speculative_tokens=1)],
-        default_proposal_method="greedy",
-        verifier=VerifierConfig(
-            name_or_path=None,
-            architectures=["LlamaForCausalLM"],
-        ),
-    )
-
-
-@pytest.mark.sanity
-def test_eagle3_config_norm_output_roundtrip():
-    original = Eagle3SpeculatorConfig(
-        transformer_layer_config=copy.deepcopy(TINY_LLAMA_CONFIG),
-        draft_vocab_size=32000,
-        norm_before_residual=False,
-        norm_output=True,
-        speculators_config=_make_eagle3_speculators_config(),
-    )
-
-    config_dict = original.model_dump()
-    assert config_dict["norm_output"] is True
-
-    recreated = Eagle3SpeculatorConfig.model_validate(config_dict)
-    assert recreated.norm_output is True
-
-
-@pytest.mark.sanity
-def test_eagle3_config_norm_output_dict_roundtrip():
-    original = Eagle3SpeculatorConfig(
-        transformer_layer_config=copy.deepcopy(TINY_LLAMA_CONFIG),
-        draft_vocab_size=32000,
-        norm_output=True,
-        speculators_config=_make_eagle3_speculators_config(),
-    )
-
-    config_dict = original.to_dict()
-    assert config_dict["norm_output"] is True
-
-    reloaded = SpeculatorModelConfig.from_dict(config_dict)
-    assert reloaded.norm_output is True
-
-
-@pytest.mark.sanity
-def test_eagle3_config_norm_output_pretrained_roundtrip():
-    original = Eagle3SpeculatorConfig(
-        transformer_layer_config=copy.deepcopy(TINY_LLAMA_CONFIG),
-        draft_vocab_size=32000,
-        norm_output=True,
-        speculators_config=_make_eagle3_speculators_config(),
-    )
-
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        original.save_pretrained(tmp_dir)
-        reloaded = SpeculatorModelConfig.from_pretrained(tmp_dir)
-
-    assert reloaded.norm_output is True
-
-
-@pytest.mark.sanity
-def test_eagle3_config_norm_output_defaults():
-    config = Eagle3SpeculatorConfig(
-        transformer_layer_config=copy.deepcopy(TINY_LLAMA_CONFIG),
-        speculators_config=_make_eagle3_speculators_config(),
-    )
-    assert config.norm_output is False
-    assert config.fc_norm is False
-
-
-@pytest.mark.sanity
-def test_eagle3_config_rejects_both_norm_before_fc_and_fc_norm():
-    with pytest.raises(ValidationError, match="mutually exclusive"):
-        Eagle3SpeculatorConfig(
-            transformer_layer_config=copy.deepcopy(TINY_LLAMA_CONFIG),
-            norm_before_fc=True,
-            fc_norm=True,
-            speculators_config=_make_eagle3_speculators_config(),
-        )
-
-
-@pytest.mark.sanity
-def test_eagle3_config_fc_norm_roundtrip():
-    original = Eagle3SpeculatorConfig(
-        transformer_layer_config=copy.deepcopy(TINY_LLAMA_CONFIG),
-        draft_vocab_size=32000,
-        fc_norm=True,
-        speculators_config=_make_eagle3_speculators_config(),
-    )
-
-    config_dict = original.to_dict()
-    assert config_dict["fc_norm"] is True
-
-    reloaded = SpeculatorModelConfig.from_dict(config_dict)
-    assert reloaded.fc_norm is True

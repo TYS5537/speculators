@@ -8,7 +8,7 @@ export PYTHONPATH="$REPO_ROOT/src:$REPO_ROOT:${PYTHONPATH:-}"
 
 # Required inputs.
 : "${VERIFIER_MODEL:?set VERIFIER_MODEL to the verifier model path or HF id}"
-: "${DRAFT_MODEL:?set DRAFT_MODEL to the DSpark/MMuse/DFlash2 checkpoint}"
+: "${DRAFT_MODEL:?set DRAFT_MODEL to the DSpark checkpoint}"
 : "${DATASETS_ROOT:?set DATASETS_ROOT to a JSONL file or directory}"
 
 # Dataset/output controls.

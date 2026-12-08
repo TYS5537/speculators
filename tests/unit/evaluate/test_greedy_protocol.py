@@ -1,4 +1,4 @@
-"""The AR and block drafters share acceptance, EOS and budget accounting."""
+"""DSpark greedy verification preserves acceptance, EOS and token budgets."""
 
 import copy
 import json
@@ -7,27 +7,52 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from transformers import DynamicCache
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from tokenizers.pre_tokenizers import Whitespace
+from transformers import (
+    DynamicCache,
+    PreTrainedTokenizerFast,
+    Qwen3Config,
+    Qwen3ForCausalLM,
+)
 
 from speculators.config import SpeculatorsConfig, VerifierConfig
 from speculators.models.dspark import DSparkDraftModel, DSparkSpeculatorConfig
 from speculators.proposals.greedy import GreedyTokenProposalConfig
-from speculators_eval.leagle_decoding import generate_greedy
 from speculators_eval.reporting import EvalStats, aggregate_rows, summary_row
 
 from .test_dspark_offline_eval import _load_module
-from .test_leagle_offline_eval import (
-    ControlledDraft,
-    CountingTarget,
-    make_real_models,
-    save_fixture,
-)
+
+
+class CountingTarget(torch.nn.Module):
+    """Predict n+1, recording the full cache so rollback errors cannot hide."""
+
+    def __init__(self):
+        super().__init__()
+        self.config = Qwen3Config(num_hidden_layers=1, layer_types=["full_attention"])
+        self.calls = []
+
+    def forward(self, input_ids, position_ids, past_key_values, **kwargs):
+        start = past_key_values.get_seq_length()
+        assert position_ids[0, 0].item() == start
+        if start:
+            # Every processed token before the known anchor must be correct.
+            cached = past_key_values.layers[0].keys.flatten().long()
+            torch.testing.assert_close(cached, torch.arange(start) % 64)
+        keys = input_ids.float().reshape(1, 1, -1, 1)
+        past_key_values.update(keys, keys, 0)
+        self.calls.append((start, input_ids.clone()))
+        logits = torch.full((1, input_ids.shape[1], 64), -20.0)
+        logits.scatter_(-1, ((input_ids + 1) % 64).unsqueeze(-1), 20.0)
+        hidden = input_ids.float().unsqueeze(-1)
+        return SimpleNamespace(logits=logits, hidden_states=(hidden, hidden + 100))
 
 
 @pytest.mark.parametrize("budget", [0, 1, 2, 3, 9, 17])
 @pytest.mark.parametrize("stop", [None, 2, 7, 10])
 @pytest.mark.parametrize("reject_at", [None, 0, 2])
-def test_block_and_ar_round_accounting_match(budget, stop, reject_at):
+def test_block_greedy_rejection_eos_and_budget(budget, stop, reject_at):
     module = _load_module()
     module.DynamicCache = DynamicCache
     stops = [] if stop is None else [stop]
@@ -55,16 +80,21 @@ def test_block_and_ar_round_accounting_match(budget, stop, reject_at):
         propose=propose,
         update=lambda *_: None,
     )
-    ar = generate_greedy(
-        CountingTarget().eval(),
-        ControlledDraft(reject_at).eval(),
-        inputs,
-        max_new_tokens=budget,
-        stop_token_ids=stops,
+    output_length = min(budget, stop - 1) if stop is not None else budget
+    torch.testing.assert_close(
+        block.output_ids, torch.arange(output_length + 2).unsqueeze(0)
     )
-    torch.testing.assert_close(block.output_ids, ar.output_ids)
-    assert block.proposal_lengths == ar.proposal_lengths
-    assert block.accepted_draft_lengths == ar.accepted_draft_lengths
+    assert block.num_output_tokens == output_length
+    assert all(
+        0 <= accepted <= proposed <= 7
+        for accepted, proposed in zip(
+            block.accepted_draft_lengths, block.proposal_lengths, strict=True
+        )
+    )
+    if budget == 17 and stop is None and reject_at is None:
+        assert block.proposal_lengths == block.accepted_draft_lengths == [7, 7]
+    if budget == 2 and stop != 2:
+        assert block.proposal_lengths == [0]
 
 
 def test_dspark_proposal_budget_caps_slots_and_rejects_unsupported_lengths():
@@ -109,8 +139,36 @@ def test_per_round_rates_include_short_tails_and_aggregate_counts():
 
 
 def test_dspark_checkpoint_to_jsonl_greedy_audit_and_provenance(tmp_path, monkeypatch):
-    args = save_fixture(tmp_path)
-    target, _ = make_real_models()
+    torch.manual_seed(42)
+    target = Qwen3ForCausalLM(
+        Qwen3Config(
+            vocab_size=32,
+            hidden_size=16,
+            intermediate_size=32,
+            num_hidden_layers=3,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=4,
+            max_position_embeddings=256,
+            attention_dropout=0.0,
+            layer_types=["full_attention"] * 3,
+        )
+    ).eval()
+    target_path, draft_path = tmp_path / "target", tmp_path / "draft"
+    target.save_pretrained(target_path)
+    tokenizer = Tokenizer(WordLevel({str(i): i for i in range(32)}, unk_token="0"))
+    tokenizer.pre_tokenizer = Whitespace()
+    PreTrainedTokenizerFast(tokenizer_object=tokenizer, unk_token="0").save_pretrained(
+        target_path
+    )
+    dataset = tmp_path / "toy.jsonl"
+    dataset.write_text('{"prompt": "5 9 2"}\n{"prompt": "7 4"}\n', encoding="utf-8")
+    args = SimpleNamespace(
+        verifier_model=str(target_path),
+        draft_model=str(draft_path),
+        datasets_root=dataset,
+        output_dir=tmp_path / "results",
+    )
     decoder = copy.deepcopy(target.config)
     decoder.num_hidden_layers = 1
     decoder.layer_types = ["full_attention"]

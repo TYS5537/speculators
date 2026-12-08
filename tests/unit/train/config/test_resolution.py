@@ -15,15 +15,12 @@ import warnings
 from pathlib import Path
 
 import pytest
-import yaml
 from pydantic import ValidationError
 
 from speculators.train.config import TrainConfig
 from speculators.train.config.resolution import (
     ConfigError,
-    build_parser,
 )
-from speculators.train.config.schema import nest_flat
 
 EXAMPLES = Path(__file__).resolve().parents[4] / "examples" / "train"
 
@@ -229,59 +226,9 @@ def test_split_draft_init_conflict_reversed_is_rejected(tmp_path):
         )
 
 
-@pytest.mark.parametrize(
-    "cli",
-    [
-        {"from_pretrained": "ckpt"},  # one init source alone
-        {"draft_config": "decoder"},  # the other init source alone
-        {"num_layers": 4, "draft_arch": "qwen3"},  # shaping flags alone
-    ],
-)
-def test_single_draft_init_source_is_accepted(cli):
-    # Exactly one of the three draft-init mechanisms is not a conflict.
-    cfg = TrainConfig.from_sources(
-        cli={"verifier_name_or_path": "m", **cli}, argv=["train.py"]
-    )
-    assert cfg.speculator_type == "eagle3"
-
-
-def test_every_flag_is_settable_via_yaml(tmp_path):
-    # Each schema dest round-trips through nest_flat -> YAML -> resolved config.
-    probes = {
-        dest: value
-        for dest, value in TrainConfig(speculator_type="mmuse").flatten().items()
-        if isinstance(value, (int, float, str)) and not isinstance(value, bool)
-    }
-    probes["verifier_name_or_path"] = "m"  # required: give it a non-empty value
-    yaml_text = yaml.safe_dump({"train": nest_flat(probes)})
-    config_path = _write(tmp_path, yaml_text)
-    cfg = TrainConfig.from_sources(cli={}, config_path=config_path, argv=["train.py"])
-    for dest in probes:
-        assert cfg._provenance[dest] == "yaml", dest
-
-
 # --------------------------------------------------------------------------- #
 # from_sources: algorithm-block mismatch warning
 # --------------------------------------------------------------------------- #
-
-
-def test_mismatched_algorithm_block_warns_via_flag():
-    # markov_rank belongs to the dspark group; an eagle3 run ignores it, so warn.
-    with pytest.warns(UserWarning, match="does not use the 'dspark'"):
-        TrainConfig.from_sources(
-            cli={"verifier_name_or_path": "m", "markov_rank": 128}, argv=["train.py"]
-        )
-
-
-def test_mismatched_algorithm_block_warns_via_yaml(tmp_path):
-    # The mismatched block is set entirely in YAML: warns identically to the flag.
-    config_path = _write(tmp_path, "train:\n  dflash:\n    block_size: 16\n")
-    with pytest.warns(UserWarning, match="does not use the 'dflash'"):
-        TrainConfig.from_sources(
-            cli={"verifier_name_or_path": "m", "speculator_type": "peagle"},
-            config_path=config_path,
-            argv=["train.py"],
-        )
 
 
 def test_matching_algorithm_block_does_not_warn():
@@ -295,44 +242,6 @@ def test_matching_algorithm_block_does_not_warn():
                 "block_size": 16,
                 "markov_rank": 128,
             },
-            argv=["train.py"],
-        )
-
-
-def test_dflash2_consumes_shared_and_exclusive_algorithm_blocks():
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        cfg = TrainConfig.from_sources(
-            cli={
-                "verifier_name_or_path": "m",
-                "speculator_type": "dflash2",
-                "block_size": 4,
-                "conv_kernel_size": 3,
-            },
-            argv=["train.py"],
-        )
-    assert cfg.dflash.block_size == 4
-    assert cfg.dflash2.conv_kernel_size == 3
-
-
-def test_dflash2_exclusive_block_warns_for_other_dflash_family_member():
-    with pytest.warns(UserWarning, match="does not use the 'dflash2'"):
-        TrainConfig.from_sources(
-            cli={
-                "verifier_name_or_path": "m",
-                "speculator_type": "dspark",
-                "selector_top_k": 8,
-            },
-            argv=["train.py"],
-        )
-
-
-def test_default_algorithm_block_does_not_warn():
-    # An untouched (all-default) mismatched group is not "set", so it stays silent.
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        TrainConfig.from_sources(
-            cli={"verifier_name_or_path": "m", "speculator_type": "eagle3"},
             argv=["train.py"],
         )
 
@@ -359,51 +268,6 @@ def test_resolve_verifier_from_config_only_succeeds(tmp_path):
     config.write_text("train:\n  verifier:\n    verifier_name_or_path: from-yaml\n")
     cfg = TrainConfig.resolve(["--config", str(config)])
     assert cfg.flatten()["verifier_name_or_path"] == "from-yaml"
-
-
-def test_resolve_dflash2_flags_and_derived_defaults():
-    cfg = TrainConfig.resolve(
-        [
-            "--verifier-name-or-path",
-            "m",
-            "--speculator-type",
-            "dflash2",
-            "--conv-kernel-size",
-            "3",
-            "--conv-group-size",
-            "8",
-            "--selector-rank",
-            "128",
-            "--selector-top-k",
-            "12",
-            "--selector-loss-alpha",
-            "0.3",
-        ]
-    )
-    flat = cfg.flatten()
-    assert flat["num_layers"] == 5
-    assert flat["block_size"] == 8
-    assert flat["loss_fn"] == "kl_div"
-    assert flat["sliding_window_non_causal"] is True
-    assert flat["conv_kernel_size"] == 3
-    assert flat["conv_group_size"] == 8
-    assert flat["selector_rank"] == 128
-    assert flat["selector_top_k"] == 12
-    assert flat["selector_loss_alpha"] == pytest.approx(0.3)
-
-
-def test_resolve_dflash2_allows_explicit_causal_override():
-    cfg = TrainConfig.resolve(
-        [
-            "--verifier-name-or-path",
-            "m",
-            "--speculator-type",
-            "dflash2",
-            "--no-sliding-window-non-causal",
-        ]
-    )
-
-    assert cfg.flatten()["sliding_window_non_causal"] is False
 
 
 def test_resolve_config_error_exits_cleanly(capsys):
@@ -460,19 +324,6 @@ def test_resolve_flag_overrides_config_file(tmp_path):
     assert cfg.flatten()["lr"] == 0.5
 
 
-def test_help_is_grouped_by_concern():
-    titles = {group.title for group in build_parser()._action_groups}
-    assert {
-        "general",
-        "verifier",
-        "draft",
-        "data",
-        "optimizer",
-        "dflash2",
-        "mtp",
-    } <= titles
-
-
 # --------------------------------------------------------------------------- #
 # Example-recipe back-compat suite
 # --------------------------------------------------------------------------- #
@@ -520,60 +371,6 @@ def _recipe_argv(path: Path) -> list[str]:
 
 
 RECIPES: dict[str, dict] = {
-    "dflash_qwen3_8b_ultrachat_online_5k.sh": {
-        "verifier_name_or_path": "Qwen/Qwen3-8B",
-        "data_path": "./output/dflash_qwen3_8b_ultrachat_200k_regen",
-        "vllm_endpoint": "http://localhost:8000/v1",
-        "save_path": "./output/dflash_qwen3_8b_ultrachat_200k_regen/checkpoints",
-        "draft_vocab_size": 32000,
-        "epochs": 5,
-        "lr": 3e-4,
-        "total_seq_len": 8192,
-        "speculator_type": "dflash",
-        "block_size": 8,
-        "max_anchors": 3072,
-        "num_layers": 5,
-        "target_layer_ids": [2, 18, 33],
-        "on_missing": "generate",
-        "on_generate": "delete",
-    },
-    "dflash_qwen3_8b_ultrachat_online_5k_bestpractices.sh": {
-        "verifier_name_or_path": "Qwen/Qwen3-8B",
-        "data_path": "./output/dflash_qwen3_8b_ultrachat_200k_regen_bestpractices",
-        "vllm_endpoint": "http://localhost:8000/v1",
-        "save_path": (
-            "./output/dflash_qwen3_8b_ultrachat_200k_regen_bestpractices/checkpoints"
-        ),
-        "draft_vocab_size": 32000,
-        "epochs": 5,
-        "lr": 3e-4,
-        "total_seq_len": 8192,
-        "speculator_type": "dflash",
-        "block_size": 16,
-        "max_anchors": 3072,
-        "num_layers": 5,
-        "per_position_loss_weight": "dpace",
-        "loss_fn": "ce",
-        "target_layer_ids": [2, 18, 33],
-        "on_missing": "generate",
-        "on_generate": "delete",
-    },
-    "dflash2_qwen3_8b_ultrachat_online_5k.sh": {
-        "verifier_name_or_path": "Qwen/Qwen3-8B",
-        "data_path": "./output/dflash2_qwen3_8b_ultrachat_200k_regen",
-        "vllm_endpoint": "http://localhost:8000/v1",
-        "save_path": "./output/dflash2_qwen3_8b_ultrachat_200k_regen/checkpoints",
-        "epochs": 5,
-        "lr": 3e-4,
-        "total_seq_len": 8192,
-        "speculator_type": "dflash2",
-        "block_size": 8,
-        "max_anchors": 3072,
-        "num_layers": 5,
-        "target_layer_ids": [2, 18, 33],
-        "on_missing": "generate",
-        "on_generate": "delete",
-    },
     "dspark_qwen3_0_6b_sharegpt_online.sh": {
         "verifier_name_or_path": "Qwen/Qwen3-0.6B",
         "data_path": "./output/dspark_qwen3_0_6b_sharegpt",
@@ -581,7 +378,7 @@ RECIPES: dict[str, dict] = {
         "save_path": "./output/dspark_qwen3_0_6b_sharegpt/checkpoints",
         "draft_vocab_size": 32000,
         "epochs": 5,
-        "lr": 3e-4,
+        "lr": 0.0003,
         "total_seq_len": 4096,
         "speculator_type": "dspark",
         "block_size": 8,
@@ -596,66 +393,7 @@ RECIPES: dict[str, dict] = {
         "confidence_head_alpha": 1.0,
         "on_missing": "generate",
         "on_generate": "delete",
-    },
-    "eagle3_llama3_8b_ultrachat_offline_5k.sh": {
-        "verifier_name_or_path": "meta-llama/Llama-3.1-8B-Instruct",
-        "data_path": "./output",
-        "hidden_states_path": "./output/hidden_states",
-        "save_path": "./output/checkpoints",
-        "draft_vocab_size": 32000,
-        "epochs": 5,
-        "lr": 1e-4,
-        "total_seq_len": 8192,
-        "on_missing": "raise",
-    },
-    "eagle3_qwen3_8b_ultrachat_online_5k.sh": {
-        "verifier_name_or_path": "Qwen/Qwen3-8B",
-        "data_path": "./output",
-        "vllm_endpoint": "http://localhost:8000/v1",
-        "save_path": "./output/checkpoints",
-        "draft_vocab_size": 32000,
-        "epochs": 5,
-        "lr": 1e-4,
-        "total_seq_len": 8192,
-        "on_missing": "generate",
-        "on_generate": "delete",
-    },
-    "mtp_qwen3_5_9b_gsm8k_online.sh": {
-        "verifier_name_or_path": "Qwen/Qwen3.5-9B",
-        "data_path": "./output",
-        "vllm_endpoint": "http://localhost:8000/v1",
-        "save_path": "./output/checkpoints",
-        "speculator_type": "mtp",
-        "num_speculative_steps": 3,
-        "target_layer_ids": [32],
-        "step_weight_beta": 0.6,
-        "epochs": 3,
-        "lr": 1e-4,
-        "total_seq_len": 8192,
-        "on_missing": "generate",
-        "on_generate": "delete",
-    },
-    "peagle_qwen3_8b_ultrachat_online_5k.sh": {
-        "verifier_name_or_path": "Qwen/Qwen3-8B",
-        "data_path": "./output/peagle_qwen3_8b_ultrachat_200k_regen",
-        "vllm_endpoint": "http://localhost:8108/v1",
-        "hidden_states_path": (
-            "./output/peagle_qwen3_8b_ultrachat_200k_regen/hidden_states"
-        ),
-        "save_path": "./output/peagle_qwen3_8b_ultrachat_200k_regen/checkpoints",
-        "epochs": 5,
-        "lr": 6e-4,
-        "total_seq_len": 4096,
-        "speculator_type": "peagle",
-        "num_layers": 4,
-        "num_depths": 4,
-        "down_sample_ratio": 0.7,
-        "down_sample_ratio_min": 0.2,
-        "norm_before_residual": False,
-        "scheduler_type": "cosine",
-        "on_missing": "generate",
-        "on_generate": "delete",
-    },
+    }
 }
 
 

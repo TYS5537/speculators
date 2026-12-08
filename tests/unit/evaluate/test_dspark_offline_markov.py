@@ -37,9 +37,7 @@ def _runner(evaluator, head, sample_from_anchor, temperature):
     draft = SimpleNamespace(
         block_size=4,
         config=SimpleNamespace(sample_from_anchor=sample_from_anchor),
-        correction_head=None,
         markov_head=head,
-        candidate_selector=None,
         use_draft_vocab=False,
         d2t=None,
     )

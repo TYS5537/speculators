@@ -1,0 +1,4 @@
+torch==2.12.1
+transformers==5.16.1
+pytest~=9.1.1
+tensorboard==2.21.0

@@ -15,10 +15,11 @@ multi-block streaming loop.
 
 import pytest
 import torch
-import triton
 
 from speculators.losses import eager, resolve_loss_config
 from speculators.utils.util import is_npu_available
+
+triton = pytest.importorskip("triton", reason="Fused kernels require Triton")
 
 
 def _accelerator_device() -> str | None:

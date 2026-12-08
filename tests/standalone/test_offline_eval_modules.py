@@ -110,7 +110,7 @@ class OfflineEvalModuleTests(unittest.TestCase):
             self.module.run_ascend_data_parallel(args)
         run.assert_called_once_with(args, entrypoint=EVALUATOR)
 
-    def test_config_loader_accepts_dflash2_without_weakening_other_type_checks(self):
+    def test_config_loader_accepts_only_dspark_checkpoints(self):
         package = ModuleType("speculators")
         package.__path__ = []
         config_module = ModuleType("speculators.config")
@@ -126,8 +126,8 @@ class OfflineEvalModuleTests(unittest.TestCase):
                     {"speculators": package, "speculators.config": config_module},
                 ),
             ):
-                if model_type == "eagle3":
-                    with self.assertRaisesRegex(ValueError, "received 'eagle3'"):
+                if model_type != "dspark":
+                    with self.assertRaisesRegex(ValueError, f"received {model_type!r}"):
                         self.module._load_draft_config("checkpoint")
                 else:
                     self.assertIs(self.module._load_draft_config("checkpoint"), config)
@@ -147,25 +147,6 @@ class OfflineEvalModuleTests(unittest.TestCase):
                 )
                 for flag in (input_flag, "--draft-attn-impl", "--sample-from-anchor"):
                     self.assertIn(flag, result.stdout)
-
-    def test_dflash2_entrypoint_help_uses_shared_parser(self):
-        result = subprocess.run(  # noqa: S603 -- Fixed entrypoint and interpreter.
-            [
-                sys.executable,
-                str(EVALUATOR.with_name("dflash2_offline_eval.py")),
-                "--help",
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        self.assertIn("DSpark/MMuse/DFlash2", result.stdout)
-        for flag in (
-            "--draft-kv-reuse",
-            "--dsv4-verification-mode",
-            "--ascend-devices",
-        ):
-            self.assertIn(flag, result.stdout)
 
     def test_draft_cache_switch_reaches_hf_and_dsv4_workers(self):
         args = self.args()

@@ -2,8 +2,8 @@ import pytest
 import torch
 from transformers.models.qwen3.modeling_qwen3 import Qwen3Config
 
-from speculators.models.dflash import DFlashSpeculatorConfig
 from speculators.models.dflash.core import DFlashDraftModel
+from speculators.models.dspark import DSparkSpeculatorConfig as DFlashSpeculatorConfig
 
 
 def _tiny_model(sample_from_anchor: bool) -> DFlashDraftModel:

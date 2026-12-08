@@ -196,7 +196,7 @@ def generate_offline_data(
         raise typer.BadParameter("--rank must be in range [0, world_size)")
     setup_root_logger()
 
-    logger.info("EAGLE Offline Data Generation")
+    logger.info("DSpark Offline Data Generation")
 
     try:
         asyncio.run(

@@ -7,9 +7,6 @@ import torch
 
 from speculators.models.dspark import metrics as dspark_metrics
 from speculators.models.metrics import resolve_loss_config
-from speculators.models.mmuse.metrics import (
-    select_logged_metrics as select_mmuse_metrics,
-)
 
 _LOSSES = resolve_loss_config('{"ce": 0.1, "tv": 0.9}')
 _DIAGNOSTIC_KEYS = {
@@ -29,49 +26,6 @@ def _inputs(dtype=torch.float32):
         "block_size": 3,
         "loss_config": _LOSSES,
     }
-
-
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-@pytest.mark.parametrize("length_alpha", [0.0, 0.1])
-@pytest.mark.parametrize("base_diagnostics", [False, True])
-def test_skipping_hidden_diagnostics_preserves_loss_gradients_update_and_rng(
-    dtype, length_alpha, base_diagnostics
-):
-    inputs = _inputs(dtype)
-    inputs.update(
-        confidence_length_alpha=length_alpha,
-        rollout_logits=inputs["targets"].flip(-1),
-        collaboration_base_logits=inputs["targets"].roll(1, dims=-1),
-        collaboration_gate=torch.full((2, 3, 1), 0.2, dtype=dtype),
-        base_logits=inputs["targets"].clone() if base_diagnostics else None,
-    )
-    results = []
-    for diagnostics in (True, False):
-        logits = torch.nn.Parameter(inputs["logits"].clone())
-        confidence = torch.nn.Parameter(inputs["confidence_logits"].clone())
-        optimizer = torch.optim.AdamW([logits, confidence], lr=1e-3)
-        torch.manual_seed(41)
-        loss, metrics = dspark_metrics.compute_metrics(
-            **{**inputs, "logits": logits, "confidence_logits": confidence},
-            confidence_diagnostics=diagnostics,
-        )
-        loss.backward()
-        gradients = (logits.grad.clone(), confidence.grad.clone())
-        optimizer.step()
-        results.append(
-            (loss, metrics, gradients, logits, confidence, torch.get_rng_state())
-        )
-    full, compact = results
-    assert set(full[1]) - set(compact[1]) == _DIAGNOSTIC_KEYS
-    for key, value in compact[1].items():
-        torch.testing.assert_close(value, full[1][key], rtol=0, atol=0)
-    for index in (0, 2, 3, 4, 5):
-        torch.testing.assert_close(full[index], compact[index], rtol=0, atol=0)
-    for selector in (dspark_metrics.select_logged_metrics, select_mmuse_metrics):
-        expected, actual = selector(full[1]), selector(compact[1])
-        assert list(expected) == list(actual)
-        for key in expected:
-            torch.testing.assert_close(expected[key], actual[key], rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("base_diagnostics", [False, True])

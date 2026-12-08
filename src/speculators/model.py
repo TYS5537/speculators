@@ -354,7 +354,7 @@ class SpeculatorModel(ClassRegistryMixin, PreTrainedModel):  # type: ignore[misc
             model = SpeculatorModel.from_pretrained("./my_speculator")
 
             # Load with custom config
-            config = SpeculatorModelConfig.from_pretrained("RedHatAI/eagle-llama-7b")
+            config = SpeculatorModelConfig.from_pretrained("./dspark-checkpoint")
             model = SpeculatorModel.from_pretrained(
                 None, config=config, state_dict=state_dict
             )
@@ -384,8 +384,8 @@ class SpeculatorModel(ClassRegistryMixin, PreTrainedModel):  # type: ignore[misc
             If None, automatically detects the available format.
         :param weights_only: Whether to only load model weights without optimizer
             states or other training artifacts.
-        :param verifier: Verifier model id/path used to auto-convert an external
-            (non-speculators) checkpoint; ignored for speculators checkpoints.
+        :param verifier: Retained for loading API compatibility; DSpark checkpoints
+            record their verifier configuration.
         :param kwargs: Additional keyword arguments passed to the model constructor
             and loading process.
         :return: A SpeculatorModel instance of the appropriate subclass, loaded with
@@ -408,12 +408,7 @@ class SpeculatorModel(ClassRegistryMixin, PreTrainedModel):  # type: ignore[misc
                 "provided to load a SpeculatorModel."
             )
 
-        legacy_mmuse_loader = (
-            config.speculators_model_type == "mmuse"
-            and cls.config_class.model_fields["speculators_model_type"].default
-            == "dspark"
-        )
-        if cls is SpeculatorModel or legacy_mmuse_loader:
+        if cls is SpeculatorModel:
             # generic call to from_pretrained on this class, need to resolve the
             # specific model class to use for loading based on the config and registry
             model_class = cls.registered_model_class_from_config(config)
@@ -473,12 +468,11 @@ class SpeculatorModel(ClassRegistryMixin, PreTrainedModel):  # type: ignore[misc
         local_files_only: bool,
         token: str | bool | None,
         revision: str,
-        verifier: str | None,
+        verifier: str | None,  # noqa: ARG003 -- retained for loading API compatibility
     ) -> tuple[str | os.PathLike | None, SpeculatorModelConfig]:
         """Resolve checkpoint format and identity before dispatch or weight loading.
 
-        Conversion may replace the checkpoint path. Legacy MMuse migration changes
-        only the config identity; an explicit config skips external-format detection.
+        Only saved DSpark checkpoints are supported by this branch.
         Keep this stage before the weight-source check to preserve error ordering.
         """
         if not config:
@@ -488,19 +482,15 @@ class SpeculatorModel(ClassRegistryMixin, PreTrainedModel):  # type: ignore[misc
                     "provided to load a SpeculatorModel."
                 )
             config_dict, _ = PretrainedConfig.get_config_dict(
-                pretrained_model_name_or_path, cache_dir=cache_dir
+                pretrained_model_name_or_path,
+                cache_dir=cache_dir,
+                force_download=force_download,
+                local_files_only=local_files_only,
+                token=token,
+                revision=revision,
             )
-            if "speculators_model_type" not in config_dict:
-                from speculators.convert.entrypoints import (  # noqa: PLC0415
-                    maybe_convert_external_checkpoint,
-                )
-
-                pretrained_model_name_or_path = maybe_convert_external_checkpoint(
-                    pretrained_model_name_or_path,
-                    verifier=verifier,
-                    cache_dir=cache_dir,
-                    config_dict=config_dict,
-                )
+            if config_dict.get("speculators_model_type") != "dspark":
+                raise ValueError("This branch only loads DSpark checkpoints.")
             config = cls.config_class.from_pretrained(
                 pretrained_model_name_or_path,
                 cache_dir=cache_dir,
@@ -516,14 +506,8 @@ class SpeculatorModel(ClassRegistryMixin, PreTrainedModel):  # type: ignore[misc
                 f"got {type(config)}."
             )
 
-        from speculators.models.mmuse.compat import (  # noqa: PLC0415
-            migrate_legacy_model_config,
-        )
-
-        config_dict = config.to_dict()
-        migrated = migrate_legacy_model_config(config_dict)
-        if migrated is not config_dict:
-            config = SpeculatorModelConfig.from_dict(migrated)
+        if config.speculators_model_type != "dspark":
+            raise ValueError("This branch only loads DSpark checkpoints.")
         return pretrained_model_name_or_path, config
 
     @staticmethod

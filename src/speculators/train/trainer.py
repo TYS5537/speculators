@@ -29,7 +29,6 @@ from speculators.train.checkpointer import (
     SingleGPUCheckpointer,
     _rank0_only,
 )
-from speculators.train.ddp_options import resolve_ddp_options, validate_ddp_options
 from speculators.train.distributed import (
     apply_fully_sharded,
     get_local_rank,
@@ -40,7 +39,6 @@ from speculators.train.graceful_shutdown import (
     TrainingInterruptedError,
     with_graceful_shutdown,
 )
-from speculators.train.model_config import RESUME_ROLLOUT_FIELDS, resolve_resume_rollout
 from speculators.train.optimizers import build_optimizers
 from speculators.train.recovery import BatchRecoveryCoordinator
 from speculators.train.rng import capture_rng_states, restore_rng_states
@@ -234,11 +232,6 @@ class TrainerConfig(NamedTuple):
     adam_beta1: float = 0.9
     adam_beta2: float = 0.999
     max_grad_norm: float = 1.0
-    leagle_fsdp_keep_forward_params: bool = False
-    leagle_share_output_head: bool = False
-    leagle_ddp_gradient_as_bucket_view: bool = False
-    leagle_ddp_batched_grad_copy: bool = False
-    leagle_ddp_bucket_cap_mb: int | None = None
 
 
 def _resolve_scheduler_steps(
@@ -317,17 +310,12 @@ class Trainer:
         self._init_loss_curricula()
 
     def validate_training_identity(self) -> None:
-        """Check checkpoint semantics before restoring the model or optimizer."""
+        """Check the DSV4 checkpoint contract before restoring saved weights."""
         model_config = getattr(self.model, "config", None)
-        dsv4 = (
+        if (
             getattr(model_config, "target_hidden_state_format", None)
-            == "deepseek_v4_mean_hc_head"
-        )
-        algorithm = getattr(model_config, "speculators_model_type", None)
-        check_rollout = (
-            self.resume_from_checkpoint and algorithm in RESUME_ROLLOUT_FIELDS
-        )
-        if not (dsv4 or check_rollout):
+            != "deepseek_v4_mean_hc_head"
+        ):
             return
         from speculators_dsv4.training_contract import (  # noqa: PLC0415
             distributed_validation,
@@ -337,23 +325,10 @@ class Trainer:
         checkpoint_path = (
             self.checkpointer.prev_path if self.resume_from_checkpoint else None
         )
-
-        def validate():
-            if dsv4:
-                validate_resume_contract(model_config.to_dict(), checkpoint_path)
-            if check_rollout and checkpoint_path is not None:
-                resolve_resume_rollout(
-                    checkpoint_path,
-                    algorithm,
-                    {
-                        dest: getattr(model_config, field, default)
-                        for field, (dest, default) in RESUME_ROLLOUT_FIELDS[
-                            algorithm
-                        ].items()
-                    },
-                )
-
-        distributed_validation(validate, dist if self.is_distributed else None)
+        distributed_validation(
+            lambda: validate_resume_contract(model_config.to_dict(), checkpoint_path),
+            dist if self.is_distributed else None,
+        )
 
     def _init_loss_curricula(self) -> None:
         """Pull trainer-owned curricula out of the model call kwargs."""
@@ -425,7 +400,7 @@ class Trainer:
             root_logger.info(f"Found checkpoint at {self.checkpointer.prev_path}.")
             self.current_epoch = self.checkpointer.previous_epoch + 1
             if self.resume_from_checkpoint:
-                # Check if this was a mid-epoch checkpoint — if so, resume
+                # Check if this was a mid-epoch checkpoint â€” if so, resume
                 # from within that epoch rather than jumping to the next one.
                 state = self._load_training_state()
                 self._restore_training_progress(state)
@@ -550,28 +525,9 @@ class Trainer:
     def setup_model(self):
         SpeculatorModel.verify_training_compatible(self.model)
         self._setup_activation_checkpointing()
-        validate_ddp_options(self.config)
-
         load_checkpoint = (
             self.resume_from_checkpoint and self.checkpointer.previous_epoch != -1
         )
-
-        if self.config.leagle_fsdp_keep_forward_params and not self.config.fsdp_shard:
-            raise ValueError("LEAGLE parameter retention requires FSDP")
-        if (
-            self.config.leagle_fsdp_keep_forward_params
-            or self.config.leagle_share_output_head
-            or self.config.leagle_ddp_gradient_as_bucket_view
-            or self.config.leagle_ddp_batched_grad_copy
-            or self.config.leagle_ddp_bucket_cap_mb is not None
-        ) and self.model.config.speculators_model_type != "leagle":
-            raise ValueError("LEAGLE runtime optimizations require a LEAGLE model")
-        reference = (
-            self.model.share_output_head()
-            if self.config.leagle_share_output_head
-            else None
-        )
-
         if not self.is_distributed:
             self.model.to(self.local_rank)  # type: ignore[arg-type]
             if load_checkpoint:
@@ -580,9 +536,6 @@ class Trainer:
             self._setup_model_fsdp(load_checkpoint)
         else:
             self._setup_model_ddp(load_checkpoint)
-        if reference is not None:
-            raw_model = getattr(self.model, "module", self.model)
-            raw_model.validate_shared_output_head(reference)
 
     def _setup_model_fsdp(self, load_checkpoint: bool):
         # Capture full state dict on rank 0 before FSDP sharding
@@ -590,14 +543,7 @@ class Trainer:
         if not load_checkpoint and dist.get_rank() == 0:
             full_state_dict = self.model.state_dict()
 
-        options = (
-            {"keep_forward_params": True}
-            if self.config.leagle_fsdp_keep_forward_params
-            else {}
-        )
-        apply_fully_sharded(
-            self.model, param_dtype=self.config.hidden_states_dtype, **options
-        )
+        apply_fully_sharded(self.model, param_dtype=self.config.hidden_states_dtype)
 
         if load_checkpoint:
             self.checkpointer.load_model_state_dict(self.model)
@@ -635,14 +581,7 @@ class Trainer:
             dist.barrier()
 
         # DDP constructor broadcasts rank 0's params to all ranks
-        options, updates = resolve_ddp_options(
-            self.config, constructor=DistributedDataParallel
-        )
-        if updates:
-            self.config = self.config._replace(**updates)
-        if options:
-            root_logger.info("LEAGLE DDP constructor options: %s", options)
-        self.model = DistributedDataParallel(self.model, **options)  # type: ignore[assignment]
+        self.model = DistributedDataParallel(self.model)  # type: ignore[assignment]
 
     def setup_optimizer(self):
         # Setup optimizer(s). The "muon" option returns two optimizers (Muon for the
@@ -653,7 +592,7 @@ class Trainer:
             self.checkpointer.load_optimizer_state_dict(self.model, self.optimizers)
             last_epoch = self.checkpointer.previous_epoch
 
-        # Setup scheduler(s) — one per optimizer so each optimizer's base LR (e.g.
+        # Setup scheduler(s) â€” one per optimizer so each optimizer's base LR (e.g.
         # Muon's higher LR vs AdamW's) is warmed up / decayed independently.
         if self.config.scheduler_type == "none":
             self.schedulers: list[torch.optim.lr_scheduler.LRScheduler] = []
@@ -753,7 +692,7 @@ class Trainer:
         skip_steps = 0
         if epoch == getattr(self, "current_epoch", epoch):
             skip_steps = getattr(self, "_resume_local_step", 0)
-            # Only skip once — clear after use.
+            # Only skip once â€” clear after use.
             self._resume_local_step = 0
 
         # Fast-skip: offset the sampler's pre-generated batch list so we never

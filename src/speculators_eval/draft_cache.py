@@ -1,6 +1,6 @@
 """Per-sample draft context reuse; no model/checkpoint or training changes.
 
-The current DFlash/MMuse fusion is token-local and each decoder projects the
+The DSpark target-hidden fusion is token-local and each decoder projects the
 same immutable target context into K/V. Only confirmed context may survive a
 proposal: neither the masked anchor placeholder nor the synthetic query block
 is reusable, even when all draft tokens are accepted. Their replacements must

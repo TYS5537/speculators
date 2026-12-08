@@ -1,7 +1,6 @@
 """Tests for MRoPE handling in ``create_transformer_layer_config``.
 
 These tests verify that the draft config retains MRoPE parameters so the
-Eagle3 MRoPE-aware rotary embedding can be enabled during training, while
 still dropping the legacy ``type`` alias that breaks transformers/vLLM
 config validation.
 """
@@ -54,7 +53,7 @@ def _build(**kwargs):
     defaults = {
         "verifier_name_or_path": "dummy",
         "num_layers": 1,
-        "draft_arch": "llama",
+        "draft_arch": "qwen3",
         "hidden_act": "silu",
         "sliding_window": 0,
         "full_attention_indices": [],

@@ -8,12 +8,12 @@ Subcommands:
 Examples:
     python plot.py compare \\
         --source "No Spec=nospec/results.csv" \\
-        --source "Eagle3=eagle3/results.csv" \\
+        --source "DSpark=dspark/results.csv" \\
         --metric latency --metric itl
 
     python plot.py speedup \\
         --baseline "No Spec=nospec/results.csv" \\
-        --target "Eagle3=eagle3/results.csv" \\
+        --target "DSpark=dspark/results.csv" \\
         --metric latency --title "Qwen3-8B"
 """
 
@@ -380,9 +380,9 @@ def main() -> None:
         epilog=(
             "examples:\n"
             '  python plot.py compare --source "No Spec=nospec/results.csv" \\\n'
-            '      --source "Eagle3=eagle3/results.csv" --metric latency\n\n'
+            '      --source "DSpark=dspark/results.csv" --metric latency\n\n'
             '  python plot.py speedup --baseline "No Spec=nospec/results.csv" \\\n'
-            '      --target "Eagle3=eagle3/results.csv" --metric latency\n'
+            '      --target "DSpark=dspark/results.csv" --metric latency\n'
         ),
     )
     sub = parser.add_subparsers(dest="command", title="commands")

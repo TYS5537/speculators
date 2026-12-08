@@ -251,6 +251,7 @@ def test_interrupted_checkpoint_records_training_state(
         }
 
 
+@pytest.mark.usefixtures("require_directory_symlinks")
 def test_symlink_created_and_updated(
     trained_steps: list[tuple[int, int, int]],
 ) -> None:
@@ -271,6 +272,7 @@ def test_symlink_created_and_updated(
         assert state["local_step"] == step_interval * 2
 
 
+@pytest.mark.usefixtures("require_directory_symlinks")
 def test_end_of_epoch_symlink(
     trained_steps: list[tuple[int, int, int]],
 ) -> None:
@@ -282,6 +284,7 @@ def test_end_of_epoch_symlink(
         assert end_link.is_symlink()
 
 
+@pytest.mark.usefixtures("require_directory_symlinks")
 def test_distributed_mid_epoch_checkpoint_rank_gate(
     trained_steps: list[tuple[int, int, int]],
     monkeypatch: pytest.MonkeyPatch,

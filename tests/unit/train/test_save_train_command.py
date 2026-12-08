@@ -3,6 +3,8 @@ import sys
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 from speculators.train.checkpointer import SingleGPUCheckpointer
 from speculators.train.utils import save_train_command
 
@@ -162,6 +164,7 @@ class TestCopyTrainCommand:
 
         assert (tmp_path / "interrupted" / "train_command.txt").exists()
 
+    @pytest.mark.usefixtures("require_directory_symlinks")
     def test_cleanup_keep_only_best_preserves_train_command(self, tmp_path: Path):
         (tmp_path / "train_command.txt").write_text("content")
         (tmp_path / "0").mkdir()

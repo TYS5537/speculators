@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline DSpark, MMuse, and standalone DFlash2 evaluation on JSONL datasets.
+"""Offline DSpark evaluation on JSONL datasets.
 
 This evaluator intentionally mirrors the training-time DSpark alignment in this
 repository.  In particular, DSpark defaults to ``sample_from_anchor=True``:
@@ -62,7 +62,6 @@ except ImportError:  # pragma: no cover - optional dependency
 logger = logging.getLogger("speculators_eval")
 torch = None
 DynamicCache = None
-_TOKEN_LOGIT_RANK = 2
 
 
 @dataclass
@@ -178,46 +177,6 @@ def resolve_stop_token_ids(target_model, tokenizer) -> list[int] | None:
 
 def _draft_sample_from_anchor(draft) -> bool:
     return bool(getattr(getattr(draft, "config", None), "sample_from_anchor", False))
-
-
-def _is_preprojection_correction(draft) -> bool:
-    """Return whether ``draft`` exposes the native causal Correction interface."""
-    correction = getattr(draft, "correction_head", None)
-    return correction is not None and hasattr(correction, "position_embedding")
-
-
-def _run_preprojection_correction_rollout(
-    draft,
-    *,
-    hidden_states,
-    anchor_token_ids,
-    temperature: float,
-    initial_previous_logits=None,
-    base_logits=None,
-):
-    """Run native Correction rollout, including optional previous-logit feedback."""
-    if not _is_preprojection_correction(draft):
-        raise RuntimeError("This evaluator expects the native causal CorrectionHead")
-    rollout_kwargs = {
-        "anchor_token_ids": anchor_token_ids,
-        "temperature": temperature,
-    }
-    if initial_previous_logits is not None:
-        rollout_kwargs["initial_previous_logits"] = initial_previous_logits
-    reuse_base_logits = bool(
-        getattr(getattr(draft, "config", None), "correction_lm_head_fusion", False)
-    )
-    if (
-        base_logits is not None
-        or getattr(draft, "candidate_selector", None) is not None
-        or reuse_base_logits
-    ):
-        rollout_kwargs["base_logits"] = (
-            base_logits
-            if base_logits is not None
-            else draft.lm_head(hidden_states.to(draft.lm_head.weight.dtype))
-        )
-    return draft.rollout_correction(hidden_states, **rollout_kwargs)
 
 
 def _prepare_dflash_target_context(draft, hidden_states):
@@ -725,13 +684,13 @@ def generate_base_model_sample(
 
 
 def _load_draft_config(model_path):
-    """Resolve standalone DFlash2, DSpark, and MMuse checkpoint identities."""
+    """Resolve and validate a DSpark checkpoint identity."""
     from speculators.config import SpeculatorModelConfig  # noqa: PLC0415
 
     config = SpeculatorModelConfig.from_pretrained(model_path)
-    if config.speculators_model_type not in ("dspark", "mmuse", "dflash2"):
+    if config.speculators_model_type != "dspark":
         raise ValueError(
-            "This evaluator supports DSpark, MMuse, and DFlash2 checkpoints; "
+            "This evaluator supports DSpark checkpoints; "
             f"received {config.speculators_model_type!r}."
         )
     return config
@@ -765,40 +724,18 @@ class DSparkOfflineRunner:
                     "for this checkpoint"
                 )
             self.max_proposal_tokens = requested
-        correction_output_mode = getattr(
-            getattr(draft_model, "correction_head", None),
-            "output_mode",
-            "hidden",
-        )
-        self.uses_initial_correction_logits = bool(
-            getattr(draft_model, "correction_head", None) is not None
-            and not self.sample_from_anchor
-            and correction_output_mode == "logits"
-            and getattr(draft_model.config, "correction_logit_feedback", True)
-        )
         configure = getattr(target_model, "configure_evaluation", None)
         if configure is not None:
             configure(
                 temperature=float(args.temperature),
-                requires_target_logits=self.uses_initial_correction_logits,
+                requires_target_logits=False,
                 block_output=getattr(args, "dsv4_block_output", "auto"),
             )
             logger.info(
-                "DSV4 target output=%s | profile=%s | correction_requires_logits=%s",
+                "DSV4 target output=%s | profile=%s",
                 target_model.block_output_mode,
                 target_model.profiler.enabled,
-                self.uses_initial_correction_logits,
             )
-        self._draft_target_logit_indices = None
-        if self.uses_initial_correction_logits and draft_model.use_draft_vocab:
-            if draft_model.d2t is None:
-                raise RuntimeError("Draft-to-target vocabulary mapping is not loaded")
-            draft_ids = torch.arange(
-                draft_model.draft_vocab_size,
-                device=draft_model.d2t.device,
-                dtype=draft_model.d2t.dtype,
-            )
-            self._draft_target_logit_indices = (draft_ids + draft_model.d2t).long()
 
     def _extract_context_feature(self, hidden_states):
         return torch.cat(
@@ -806,42 +743,12 @@ class DSparkOfflineRunner:
             dim=-1,
         )
 
-    def _target_logits_to_draft_vocab(self, target_logits):
-        """Select the draft-vocabulary logits without another LM-head call."""
-        draft = self.draft_model
-        if target_logits.ndim != _TOKEN_LOGIT_RANK:
-            raise ValueError("Target logits for the current anchor must be rank-2")
-        if not draft.use_draft_vocab:
-            if target_logits.shape[-1] != draft.draft_vocab_size:
-                raise ValueError("Target and draft vocabulary sizes do not align")
-            return target_logits
-        if draft.d2t is None:
-            raise RuntimeError("Draft-to-target vocabulary mapping is not loaded")
-        target_ids = getattr(self, "_draft_target_logit_indices", None)
-        if target_ids is None:
-            draft_ids = torch.arange(
-                draft.draft_vocab_size,
-                device=target_logits.device,
-                dtype=draft.d2t.dtype,
-            )
-            target_ids = (draft_ids + draft.d2t.to(target_logits.device)).long()
-            self._draft_target_logit_indices = target_ids
-        elif target_ids.device != target_logits.device:
-            target_ids = target_ids.to(target_logits.device)
-            self._draft_target_logit_indices = target_ids
-        return target_logits.index_select(-1, target_ids)
-
     def _init_context(
         self,
         *,
         initial_output,
         **_kwargs,
     ) -> SimpleNamespace:
-        correction_previous_logits = None
-        if self.uses_initial_correction_logits:
-            correction_previous_logits = self._target_logits_to_draft_vocab(
-                initial_output.logits[:, -1, :]
-            )
         draft_cache = None
         if getattr(self.args, "draft_kv_reuse", False):
             from speculators_eval.draft_cache import DraftContextCache  # noqa: PLC0415
@@ -851,7 +758,6 @@ class DSparkOfflineRunner:
             target_hidden_states=self._extract_context_feature(
                 initial_output.hidden_states,
             ),
-            correction_previous_logits=correction_previous_logits,
             draft_cache=draft_cache,
         )
 
@@ -965,117 +871,18 @@ class DSparkOfflineRunner:
                 )
 
         hidden = draft.norm(noise_embedding)
-        # Selector-conditioned Correction needs pure DFlash logits before the
-        # correction pass. LM-head fusion also needs one parallel base projection
-        # so sequential Correction can add only low-rank vocabulary residuals.
-        # With both features disabled, retain the historical per-position path.
-        reuse_base_logits = bool(
-            getattr(draft.config, "correction_lm_head_fusion", False)
-        )
-        base_logits = (
-            None
-            if (
-                getattr(draft, "correction_head", None) is not None
-                and getattr(draft, "candidate_selector", None) is None
-                and not reuse_base_logits
-            )
-            else draft.lm_head(hidden)
-        )
-        return hidden, base_logits
-
-    def _sample_correction_tokens(
-        self,
-        base_logits,
-        hidden_states,
-        first_prev_token_id,
-        initial_previous_logits,
-    ):
-        """Sample with native causal Correction rollout."""
-        draft = self.draft_model
-        temperature = float(self.args.temperature)
-        draft_ids, final_logits = _run_preprojection_correction_rollout(
-            draft,
-            hidden_states=hidden_states,
-            anchor_token_ids=first_prev_token_id.reshape(-1).long(),
-            temperature=temperature,
-            initial_previous_logits=initial_previous_logits,
-            base_logits=base_logits,
-        )
-
-        # The model returns all block slots.  With sample_from_anchor=False,
-        # slot 0 is reserved and must not be proposed to the verifier.
-        first_slot = self.first_draft_slot
-        last_slot = first_slot + self.max_proposal_tokens
-        draft_ids = draft_ids[:, first_slot:last_slot]
-        final_logits = final_logits[:, first_slot:last_slot]
-
-        if draft_ids.shape[1] != self.max_proposal_tokens:
-            raise RuntimeError(
-                "Correction rollout returned "
-                f"{draft_ids.shape[1]} tokens, expected {self.max_proposal_tokens}"
-            )
-
-        proposed_target_ids = _draft_ids_to_target_ids(
-            draft,
-            [int(token_id) for token_id in draft_ids[0].tolist()],
-        )
-        return proposed_target_ids, logits_to_probs(final_logits, temperature)
+        return hidden, draft.lm_head(hidden)
 
     def _sample_dspark_tokens(
         self,
         base_logits,
         hidden_states,
         first_prev_token_id,
-        initial_previous_logits=None,
     ):
         draft = self.draft_model
-        correction_head = getattr(draft, "correction_head", None)
-        candidate_selector = getattr(draft, "candidate_selector", None)
         markov_head = getattr(draft, "markov_head", None)
-        if correction_head is not None:
-            return self._sample_correction_tokens(
-                base_logits,
-                hidden_states,
-                first_prev_token_id,
-                initial_previous_logits,
-            )
-
         if base_logits is None:
-            raise RuntimeError("Sequential/plain draft evaluation requires base logits")
-        selector_search_mode = getattr(
-            getattr(draft, "config", None),
-            "dflash2_selector_search_mode",
-            "greedy",
-        )
-        if candidate_selector is not None and selector_search_mode == "global":
-            if markov_head is not None:
-                raise RuntimeError(
-                    "Global DFlash2 path search is not compatible with a standalone "
-                    "predecessor-dependent Markov head; use Correction collaboration"
-                )
-            _, _, selected_ids = draft.dflash2_select_path(
-                base_logits,
-                hidden_states,
-                first_prev_token_id.reshape(-1).long(),
-            )
-            first_slot = self.first_draft_slot
-            last_slot = first_slot + self.max_proposal_tokens
-            selected_ids = selected_ids[:, first_slot:last_slot]
-            if selected_ids.shape[1] != self.max_proposal_tokens:
-                raise RuntimeError(
-                    "Global DFlash2 selector returned the wrong proposal length"
-                )
-            # Viterbi is a deterministic block-level proposal. Returning its exact
-            # one-hot q keeps speculative rejection sampling lossless even when the
-            # evaluator's target temperature is non-zero.
-            draft_probs = torch.zeros_like(
-                base_logits[:, first_slot:last_slot], dtype=torch.float32
-            )
-            draft_probs.scatter_(-1, selected_ids.unsqueeze(-1), 1.0)
-            proposed_target_ids = _draft_ids_to_target_ids(
-                draft, [int(token_id) for token_id in selected_ids[0].tolist()]
-            )
-            return proposed_target_ids, draft_probs
+            raise RuntimeError("DSpark evaluation requires base logits")
         proposed_target_ids: list[int] = []
         draft_probs = []
         prev_token = first_prev_token_id.reshape(1, 1).long()
@@ -1103,24 +910,8 @@ class DSparkOfflineRunner:
                         hidden_states=hidden_states[:, slot : slot + 1, :],
                     )
                 logits = logits + markov_bias
-            if candidate_selector is not None:
-                candidate_ids, candidate_logits = draft.dflash2_select_candidates(
-                    logits,
-                    hidden_states[:, slot : slot + 1, :],
-                    prev_token,
-                )
-                candidate_probs = logits_to_probs(
-                    candidate_logits, float(self.args.temperature)
-                )
-                selected = sample_from_probs(candidate_probs)
-                draft_id = int(
-                    candidate_ids.gather(-1, selected.unsqueeze(-1))[0, 0, 0].item()
-                )
-                probs = torch.zeros_like(logits, dtype=candidate_probs.dtype)
-                probs.scatter_(-1, candidate_ids, candidate_probs)
-            else:
-                probs = logits_to_probs(logits, float(self.args.temperature))
-                draft_id = int(sample_from_probs(probs)[0, 0].item())
+            probs = logits_to_probs(logits, float(self.args.temperature))
+            draft_id = int(sample_from_probs(probs)[0, 0].item())
             target_id = _draft_ids_to_target_ids(draft, [draft_id])[0]
             proposed_target_ids.append(target_id)
             draft_probs.append(probs)
@@ -1170,7 +961,6 @@ class DSparkOfflineRunner:
             base_logits,
             hidden,
             output_ids[:, start],
-            context.correction_previous_logits,
         )
         verify_input_ids = torch.cat(
             [
@@ -1200,12 +990,6 @@ class DSparkOfflineRunner:
             [context.target_hidden_states, committed_hidden],
             dim=1,
         )
-        if self.uses_initial_correction_logits:
-            context.correction_previous_logits = self._target_logits_to_draft_vocab(
-                verification.target_output.logits[
-                    :, verification.accepted_draft_tokens, :
-                ]
-            )
 
     def generate_one(self, prompt: str, stop_token_ids: list[int] | None):
         response = self.generate_unchecked(prompt, stop_token_ids)
@@ -1214,7 +998,7 @@ class DSparkOfflineRunner:
         return response
 
     def audit_greedy(self, prompt, response, stop_token_ids):
-        from speculators_eval.leagle_decoding import (  # noqa: PLC0415
+        from speculators_eval.greedy import (  # noqa: PLC0415
             check_greedy_output,
         )
 
@@ -1701,39 +1485,19 @@ def _load_dsv4_target(
 
 
 def _log_loaded_draft(draft_model, draft_config) -> None:
-    """Validate the sequential head and report the loaded architecture."""
-    correction_head = getattr(draft_model, "correction_head", None)
+    """Report the loaded DSpark architecture."""
     markov_head = getattr(draft_model, "markov_head", None)
-    if correction_head is not None:
-        if not _is_preprojection_correction(draft_model):
-            raise RuntimeError(
-                "Loaded checkpoint does not use the native causal CorrectionHead"
-            )
-        sequential_head = (
-            f"correction:{draft_config.correction_output_mode}"
-            f"+markov:{draft_config.markov_head_type}"
-            if markov_head is not None
-            else f"correction:{draft_config.correction_output_mode}"
-        )
-    elif markov_head is not None:
-        sequential_head = f"markov:{draft_config.markov_head_type}"
-    else:
-        sequential_head = "none"
+    sequential_head = (
+        f"markov:{draft_config.markov_head_type}" if markov_head is not None else "none"
+    )
     logger.info(
         "Loaded %s | block_size=%d sample_from_anchor=%s "
-        "max_proposal_tokens=%d sequential_head=%s lm_head_fusion=%s "
-        "dflash2_conv=%s dflash2_selector=%s",
+        "max_proposal_tokens=%d sequential_head=%s",
         draft_config.speculators_model_type,
         int(draft_model.block_size),
         bool(draft_config.sample_from_anchor),
         speculative_slots_for_draft(draft_model),
         sequential_head,
-        bool(getattr(draft_config, "correction_lm_head_fusion", False)),
-        bool(
-            draft_config.speculators_model_type == "dflash2"
-            or getattr(draft_config, "dflash2_dynamic_conv", False)
-        ),
-        getattr(draft_model, "candidate_selector", None) is not None,
     )
     logger.info(
         "Draft implementation: %s",

@@ -6,10 +6,7 @@ import pytest
 
 from speculators import losses
 from speculators.losses import eager
-from speculators.models.dflash.core import DFlashDraftModel
 from speculators.models.dspark.core import DSparkDraftModel
-from speculators.models.eagle3.core import Eagle3DraftModel
-from speculators.models.peagle.core import PEagleDraftModel
 from speculators.train.config import TrainConfig
 
 
@@ -23,19 +20,9 @@ def _parse(monkeypatch, extra: list[str]) -> argparse.Namespace:
 # ---------------------------------------------------------------------------
 
 
-def test_dflash_default_uses_kl(monkeypatch):
-    args = _parse(monkeypatch, [])
-    train_kw, val_kw = DFlashDraftModel.get_trainer_kwargs(**vars(args))
-    assert "kl_div" in train_kw["loss_config"]
-    assert train_kw["loss_config"]["kl_div"][0] is losses.kl_div_loss
-    assert "kl_div" in val_kw["loss_config"]
-    assert train_kw["gamma"] == 4.0
-    assert val_kw["gamma"] == 4.0
-
-
-def test_dflash_explicit_ce(monkeypatch):
+def test_dspark_explicit_ce(monkeypatch):
     args = _parse(monkeypatch, ["--loss-fn", "ce"])
-    train_kw, val_kw = DFlashDraftModel.get_trainer_kwargs(**vars(args))
+    train_kw, val_kw = DSparkDraftModel.get_trainer_kwargs(**vars(args))
     assert "ce" in train_kw["loss_config"]
     assert train_kw["loss_config"]["ce"][0] is losses.ce_loss
     assert "ce" in val_kw["loss_config"]
@@ -43,60 +30,17 @@ def test_dflash_explicit_ce(monkeypatch):
     assert val_kw["gamma"] == 4.0
 
 
-def test_dflash_explicit_decay_gamma(monkeypatch):
+def test_dspark_explicit_decay_gamma(monkeypatch):
     args = _parse(monkeypatch, ["--dflash-decay-gamma", "7.0"])
-    train_kw, val_kw = DFlashDraftModel.get_trainer_kwargs(**vars(args))
+    train_kw, val_kw = DSparkDraftModel.get_trainer_kwargs(**vars(args))
     assert train_kw["gamma"] == 7.0
     assert val_kw["gamma"] == 7.0
 
 
-def test_dflash_decay_gamma_falls_back_when_omitted():
-    train_kw, val_kw = DFlashDraftModel.get_trainer_kwargs(loss_fn="kl_div")
-    assert train_kw["gamma"] == 4.0
-    assert val_kw["gamma"] == 4.0
-
-
-def test_dflash_compound_loss(monkeypatch):
-    args = _parse(monkeypatch, ["--loss-fn", '{"ce": 0.1, "tv": 0.9}'])
-    train_kw, val_kw = DFlashDraftModel.get_trainer_kwargs(**vars(args))
-    assert "ce" in train_kw["loss_config"]
-    assert "tv" in train_kw["loss_config"]
-    assert train_kw["loss_config"]["ce"][1] == 0.1
-    assert train_kw["loss_config"]["tv"][1] == 0.9
-    assert "ce" in val_kw["loss_config"]
-    assert "tv" in val_kw["loss_config"]
-
-
-def test_eagle3_default_uses_kl(monkeypatch):
-    args = _parse(monkeypatch, [])
-    train_kw, val_kw = Eagle3DraftModel.get_trainer_kwargs(**vars(args))
-    assert "kl_div" in train_kw["loss_config"]
-    assert train_kw["loss_config"]["kl_div"][0] is losses.kl_div_loss
-    assert "kl_div" in val_kw["loss_config"]
-
-
-def test_eagle3_explicit_ce(monkeypatch):
-    args = _parse(monkeypatch, ["--loss-fn", "ce"])
-    train_kw, val_kw = Eagle3DraftModel.get_trainer_kwargs(**vars(args))
-    assert "ce" in train_kw["loss_config"]
-    assert train_kw["loss_config"]["ce"][0] is losses.ce_loss
-    assert "ce" in val_kw["loss_config"]
-
-
-def test_peagle_default_uses_kl(monkeypatch):
-    args = _parse(monkeypatch, [])
-    train_kw, val_kw = PEagleDraftModel.get_trainer_kwargs(**vars(args))
-    assert "kl_div" in train_kw["loss_config"]
-    assert train_kw["loss_config"]["kl_div"][0] is losses.kl_div_loss
-    assert "kl_div" in val_kw["loss_config"]
-
-
-def test_peagle_explicit_ce(monkeypatch):
-    args = _parse(monkeypatch, ["--loss-fn", "ce"])
-    train_kw, val_kw = PEagleDraftModel.get_trainer_kwargs(**vars(args))
-    assert "ce" in train_kw["loss_config"]
-    assert train_kw["loss_config"]["ce"][0] is losses.ce_loss
-    assert "ce" in val_kw["loss_config"]
+def test_dspark_decay_gamma_falls_back_when_omitted():
+    train_kw, val_kw = DSparkDraftModel.get_trainer_kwargs(loss_fn="kl_div")
+    assert train_kw["gamma"] == 7.0
+    assert val_kw["gamma"] == 7.0
 
 
 def test_dspark_default_uses_kl(monkeypatch):
@@ -143,34 +87,9 @@ def test_dspark_confidence_head_alpha(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_eagle3_defaults_to_llama_arch(monkeypatch):
-    args = _parse(monkeypatch, [])
-    assert args.draft_arch == "llama"
-
-
-def test_eagle3_defaults_norm_before_fc_true(monkeypatch):
-    args = _parse(monkeypatch, [])
-    assert args.norm_before_fc is True
-
-
-def test_eagle3_defaults_norm_output_true(monkeypatch):
-    args = _parse(monkeypatch, [])
-    assert args.norm_output is True
-
-
-def test_dflash_defaults_to_qwen3_arch(monkeypatch):
-    args = _parse(monkeypatch, ["--speculator-type", "dflash"])
+def test_dspark_defaults_to_qwen3_arch(monkeypatch):
+    args = _parse(monkeypatch, ["--speculator-type", "dspark"])
     assert args.draft_arch == "qwen3"
-
-
-def test_dflash_defaults_norm_before_fc_false(monkeypatch):
-    args = _parse(monkeypatch, ["--speculator-type", "dflash"])
-    assert args.norm_before_fc is False
-
-
-def test_dflash_defaults_norm_output_false(monkeypatch):
-    args = _parse(monkeypatch, ["--speculator-type", "dflash"])
-    assert args.norm_output is False
 
 
 # ---------------------------------------------------------------------------
@@ -179,24 +98,19 @@ def test_dflash_defaults_norm_output_false(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_dflash_defaults_num_layers_to_5(monkeypatch):
-    args = _parse(monkeypatch, ["--speculator-type", "dflash"])
+def test_dspark_defaults_num_layers_to_5(monkeypatch):
+    args = _parse(monkeypatch, ["--speculator-type", "dspark"])
     assert args.num_layers == 5
 
 
-def test_dflash_defaults_per_position_loss_weight_to_dpace(monkeypatch):
-    args = _parse(monkeypatch, ["--speculator-type", "dflash"])
-    assert args.per_position_loss_weight == "dpace"
+def test_dspark_defaults_per_position_loss_weight_to_exponential(monkeypatch):
+    args = _parse(monkeypatch, ["--speculator-type", "dspark"])
+    assert args.per_position_loss_weight == "fixed-exp-decay"
 
 
-def test_dflash_defaults_loss_fn_to_ce(monkeypatch):
-    args = _parse(monkeypatch, ["--speculator-type", "dflash"])
-    assert args.loss_fn == "ce"
-
-
-def test_dflash_defaults_block_size_to_16(monkeypatch):
-    args = _parse(monkeypatch, ["--speculator-type", "dflash"])
-    assert args.block_size == 16
+def test_dspark_defaults_loss_fn_to_kl(monkeypatch):
+    args = _parse(monkeypatch, ["--speculator-type", "dspark"])
+    assert args.loss_fn == "kl_div"
 
 
 def test_dspark_defaults_block_size_to_8(monkeypatch):
@@ -205,12 +119,12 @@ def test_dspark_defaults_block_size_to_8(monkeypatch):
     assert args.block_size == 8
 
 
-def test_dflash_explicit_flags_override_new_defaults(monkeypatch):
+def test_dspark_explicit_flags_override_new_defaults(monkeypatch):
     args = _parse(
         monkeypatch,
         [
             "--speculator-type",
-            "dflash",
+            "dspark",
             "--num-layers",
             "3",
             "--per-position-loss-weight",
@@ -225,24 +139,6 @@ def test_dflash_explicit_flags_override_new_defaults(monkeypatch):
     assert args.per_position_loss_weight == "fixed-exp-decay"
     assert args.loss_fn == "kl_div"
     assert args.block_size == 8
-
-
-def test_eagle3_num_layers_and_loss_defaults_unchanged(monkeypatch):
-    args = _parse(monkeypatch, [])
-    assert args.num_layers == 1
-    assert args.per_position_loss_weight == "fixed-exp-decay"
-    assert args.loss_fn == "kl_div"
-    assert args.block_size == 8
-
-
-def test_no_norm_before_fc_flag(monkeypatch):
-    args = _parse(monkeypatch, ["--no-norm-before-fc"])
-    assert args.norm_before_fc is False
-
-
-def test_no_norm_output_flag(monkeypatch):
-    args = _parse(monkeypatch, ["--no-norm-output"])
-    assert args.norm_output is False
 
 
 # ---------------------------------------------------------------------------

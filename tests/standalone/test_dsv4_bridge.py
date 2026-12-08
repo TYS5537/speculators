@@ -1149,8 +1149,7 @@ class RecipeTests(unittest.TestCase):
             "--scheduler-type": "linear",
             "--optimizer": "muon",
             "--lr": "4.5e-5",
-            "--correction-gate-bias": "0",
-            "--correction-markov-gate-bias": "-2.0",
+            "--speculator-type": "dspark",
             "--epochs": "10",
             "--block-size": "7",
             "--total-seq-len": "3072",
@@ -1168,24 +1167,10 @@ class RecipeTests(unittest.TestCase):
                 for target in node.targets
             )
         )
-        self.assertIsInstance(field_declaration, ast.Call)
-        self.assertIsInstance(field_declaration.func, ast.Attribute)
-        self.assertEqual(field_declaration.func.attr, "split")
-        self.assertFalse(field_declaration.args)
-        self.assertFalse(field_declaration.keywords)
-        # Check only fields exposed by the legacy parser, not the wider schema.
         declared = {
             "--" + field.replace("_", "-")
-            for field in ast.literal_eval(field_declaration.func.value).split()
+            for field in ast.literal_eval(field_declaration)
         }
-        mmuse_source = ROOT / "src/speculators/train/mmuse_args.py"
-        declared.update(
-            node.value
-            for node in ast.walk(ast.parse(mmuse_source.read_text(encoding="utf-8")))
-            if isinstance(node, ast.Constant)
-            and isinstance(node.value, str)
-            and node.value.startswith("--")
-        )
         # The HS file backend adds this flag outside the training script.
         declared.add("--hidden-states-path")
         for arg in args:

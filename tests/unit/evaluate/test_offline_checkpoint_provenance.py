@@ -22,8 +22,8 @@ def fixture_args(tmp_path):
         (directory / "config.json").write_text(
             json.dumps(
                 {
-                    "speculators_model_type": "leagle",
-                    "num_loops": 3,
+                    "speculators_model_type": "dspark",
+                    "block_size": 15,
                     "transformer_layer_config": {"num_hidden_layers": 2},
                 }
             )
@@ -61,8 +61,7 @@ def test_weights_epoch_and_architecture_are_recorded(tmp_path):
     )
     metadata = json.loads((args.output_dir / "eval_config.json").read_text())
     assert metadata["physical_layers"] == 2
-    assert metadata["num_loops"] == 3
-    assert metadata["effective_depth"] == 6
+    assert metadata["effective_depth"] == 2
     assert metadata["spec_tokens"] == 7
     for name in (
         "checkpoint_sha256.txt",

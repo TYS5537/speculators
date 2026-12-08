@@ -29,20 +29,6 @@ from speculators.data_generation.vllm_client import (
     DEFAULT_REQUEST_TIMEOUT,
 )
 from speculators.losses import resolve_loss_config
-from speculators.models.leagle.options import (
-    RUNTIME_DEFAULTS as LEAGLE_RUNTIME_DEFAULTS,
-)
-from speculators.models.leagle.options import TRAINING_DEFAULTS as LEAGLE_DEFAULTS
-from speculators.models.mmuse.config import MMuseOptions
-from speculators.train.leagle_optimizations import (
-    resolve_optimization_groups,
-    validate_cache_dependencies,
-    validate_optimization_options,
-)
-from speculators.train.model_config import (
-    DEFAULT_FEEDBACK_RANK,
-    validate_leagle_training_options,
-)
 
 # A bool that must render as an argparse ``--x/--no-x`` (``BooleanOptionalAction``)
 # even though it defaults to False. Bools defaulting to True or None get that form
@@ -69,9 +55,7 @@ class _Group(BaseModel):
     model_config = ConfigDict(extra="ignore", validate_assignment=False)
 
 
-def default_max_anchors(algorithm: str, recipe: str | None) -> int:
-    if algorithm == "leagle":
-        return 0
+def default_max_anchors(recipe: str | None) -> int:
     return 3072 if recipe == "legacy" else 512
 
 
@@ -89,8 +73,7 @@ class VerifierArgs(_Group):
 
 
 class DraftArgs(_Group):
-    """The draft model definition: init source, decoder shape, shared
-    normalization hyperparameters, and vocabulary mapping."""
+    """The DSpark draft definition: init source, decoder, and vocabulary."""
 
     target_hidden_state_format: Literal["standard", "deepseek_v4_mean_hc_head"] = (
         "standard"
@@ -107,8 +90,8 @@ class DraftArgs(_Group):
     )
     draft_config: str = Field(
         default="",
-        description="HF id, directory, or JSON path of a decoder config (LlamaConfig "
-        "for eagle3/peagle, Qwen3Config for DFlash-family models) to use as the draft "
+        description="HF id, directory, or JSON path of a Qwen3 decoder config to use "
+        "as the draft "
         "transformer_layer_config; the rest of the speculator is built from the other "
         "CLI args. Mutually exclusive with --from-pretrained and the decoder-shaping "
         "flags (--num-layers, --draft-arch, --draft-hidden-act, --sliding-window, "
@@ -116,84 +99,11 @@ class DraftArgs(_Group):
     )
     num_layers: int | None = Field(
         default=None,
-        description="Number of draft decoder layers to synthesize. "
-        "(default: 5 for dflash/dspark/dflash2, 1 otherwise).",
+        description="Number of draft decoder layers to synthesize. (default: 5).",
     )
-    num_loops: int = Field(
-        default=1,
-        ge=1,
-        description="LEAGLE shared stack/sublayer visits per token; independent of "
-        "--num-layers and --ttt-steps. Other algorithms require 1.",
-    )
-    loop_mode: Literal["full", "attn", "ffn"] = Field(
-        default="full",
-        description="LEAGLE: repeat the full stack, or only attention/FFN within "
-        "each physical layer. Saved as checkpoint architecture.",
-    )
-    leagle_latent_rollout: bool = Field(
-        default=False,
-        description="LEAGLE: advance from hidden states after the anchor and decode "
-        "all proposal positions together. Saved as checkpoint architecture.",
-        json_schema_extra=_CLI_BOOL_OPTIONAL,
-    )
-    leagle_latent_feedback: Literal["identity", "state_projection", "distilled"] = (
-        Field(
-            default="identity",
-            description="Hidden-state transition after the anchor. Choosing "
-            "state_projection or distilled enables LEAGLE latent rollout.",
-        )
-    )
-    leagle_feedback_rank: int = Field(
-        default=DEFAULT_FEEDBACK_RANK,
-        gt=0,
-        description="Bottleneck width for distilled latent feedback.",
-    )
-    candidate_head: bool = Field(
-        default=False,
-        description="LEAGLE: jointly train a low-rank candidate output head.",
-        json_schema_extra=_CLI_BOOL_OPTIONAL,
-    )
-    candidate_rerank: bool = Field(
-        default=True,
-        description="LEAGLE: train auxiliary retrieval for exact rescoring. "
-        "Use --no-candidate-rerank with --candidate-head for a low-rank main loss.",
-        json_schema_extra=_CLI_BOOL_OPTIONAL,
-    )
-    candidate_head_rank: int = Field(default=256, gt=0)
-    candidate_head_top_k: int = Field(default=128, gt=0)
-    candidate_head_loss_weight: float = Field(
-        default=1.0,
-        gt=0,
-        allow_inf_nan=False,
-        description="Weight of detached dense-to-candidate forward KL in LEAGLE.",
-    )
-    candidate_head_chunk_size: int = Field(
-        default=32,
-        gt=0,
-        description="Rows per streamed candidate KL chunk; bounds temporary memory.",
-    )
-    candidate_head_train_stride: int = Field(
-        default=1,
-        gt=0,
-        description="LEAGLE: train auxiliary candidate KL on every Nth eligible "
-        "position; 1 keeps all. Main loss and validation stay complete. "
-        "Changes candidate supervision; saved in run.yaml, not model config.",
-    )
-    candidate_head_only: bool = Field(
-        default=False,
-        description="LEAGLE second stage: freeze the source backbone, train the "
-        "candidate head with KL and, in distilled mode, the feedback MLP with MSE.",
-        json_schema_extra=_CLI_BOOL_OPTIONAL,
-    )
-    candidate_head_init: Literal["svd", "random"] = Field(
-        default="svd",
-        description="Initialization for a missing second-stage candidate head; "
-        "existing checkpoint factors are always retained. Saved in run.yaml only.",
-    )
-    draft_arch: Literal["llama", "qwen3"] | None = Field(
+    draft_arch: Literal["qwen3"] | None = Field(
         default=None,
-        description="Architecture for draft decoder layers "
-        "(default: 'llama' for eagle3, 'qwen3' otherwise).",
+        description="Architecture for draft decoder layers (default: 'qwen3').",
     )
     draft_hidden_act: str = Field(
         default="silu",
@@ -237,55 +147,28 @@ class DraftArgs(_Group):
         description="Token id used to mask positions during training. Resolved from "
         "the verifier tokenizer when unset.",
     )
-    norm_before_residual: bool = Field(
-        default=True,
-        description="Toggle normalization before residual connections (default: True).",
-    )
-    embed_requires_grad: bool = Field(
-        default=False,
-        description="Whether to train embedding layer weights (default: False).",
-        json_schema_extra=_CLI_BOOL_OPTIONAL,
-    )
-    norm_before_fc: bool | None = Field(
-        default=None,
-        description="Apply a single RMSNorm to the concatenated auxiliary hidden "
-        "states before the FC projection (gpt-oss style). See --fc-norm for the "
-        "per-layer alternative from the Eagle 3.1 paper. "
-        "(default: True for eagle3, False otherwise).",
-    )
-    fc_norm: bool = Field(
-        default=False,
-        description="Apply per-layer RMSNorm to each auxiliary hidden state before "
-        "concatenation and FC projection (Eagle 3.1 paper approach).",
-    )
-    norm_output: bool | None = Field(
-        default=None,
-        description="Feed post-norm hidden states back across TTT steps to stabilize "
-        "magnitude drift across speculation depths "
-        "(default: True for eagle3, False otherwise).",
-    )
     sliding_window: int = Field(
         default=2048,
         description="Sliding window size for sliding window attention layers "
-        "(default: 2048). All draft layers use sliding window by default (except mtp).",
+        "(default: 2048). All draft layers use sliding window by default.",
     )
     full_attention_indices: list[int] = Field(
         default_factory=list,
         description="(Optional) space-separated draft layer indices that should use "
         "full attention instead of sliding window. All draft layers use sliding window "
-        "by default (except mtp). (e.g. '--full-attention-indices 0 2' makes layers 0 "
+        "by default. (e.g. '--full-attention-indices 0 2' makes layers 0 "
         "and 2 use full attention; the rest use sliding window).",
     )
     sliding_window_non_causal: bool | None = Field(
         default=None,
         description="Use non-causal (bidirectional) masking within draft blocks for "
         "sliding window attention layers. Full attention layers are always "
-        "bidirectional. Defaults to True for DFlash2 and False otherwise.",
+        "bidirectional. Defaults to False.",
     )
     draft_attn_impl: Literal["simple_flex_attention", "sdpa", "eager"] = Field(
         default="simple_flex_attention",
         description="Attention implementation for draft layers. Use 'sdpa' or 'eager' "
-        "for hardware that doesn't support flex attention. Not supported for MTP.",
+        "for hardware that doesn't support flex attention.",
     )
 
 
@@ -327,9 +210,8 @@ class DataArgs(_Group):
     max_anchors: int = Field(
         default=512,
         ge=0,
-        description="Maximum training anchors per pack. LEAGLE defaults to 0 "
-        "(all positions). DFlash-family and P-EAGLE default to 512 in the "
-        "upstream recipe or 3072 in the legacy recipe.",
+        description="Maximum training anchors per pack: 512 in the upstream recipe "
+        "or 3072 in the legacy recipe.",
     )
 
     @field_validator("hidden_states_dtype")
@@ -413,43 +295,7 @@ class LossArgs(_Group):
         default=None,
         description="Loss function specification. A name (kl_div, rkl, jsd, ce, tv, "
         'nla, lk_hybrid) or a JSON dict for a weighted combination, e.g. \'{"ce": 0.1, '
-        '"tv": 0.9}\'. (default: "ce" for dflash, "kl_div" otherwise).',
-    )
-    ttt_steps: int = Field(
-        default=3,
-        description="Number of test-time-training (TTT) steps the draft is unrolled "
-        "over during training.",
-    )
-    ttt_step_loss_decay: float = Field(
-        default=1.0,
-        description="Multiplicative loss weight decay applied per TTT step "
-        "(1.0 = weight every step equally).",
-    )
-    leagle_loop_hs_loss: bool = Field(
-        default=False,
-        json_schema_extra=_CLI_BOOL_OPTIONAL,
-        description="LEAGLE: align intermediate-loop normalized hidden states "
-        "to the teacher with FP32 MSE. Final-loop token loss stays unchanged. "
-        "Training policy only; saved in run.yaml, not model config.",
-    )
-    leagle_feedback_top_k: int = Field(
-        default=1,
-        gt=0,
-        description="Number of token embeddings in the feedback target; "
-        "1 uses the greedy token.",
-    )
-    leagle_feedback_loss_weight: float = Field(
-        default=1.0,
-        ge=0,
-        allow_inf_nan=False,
-        description="Weight of latent token-feedback distillation during training.",
-    )
-    leagle_loop_hs_loss_weight: float = Field(
-        default=0.1,
-        ge=0,
-        allow_inf_nan=False,
-        description="Weight of loop HS loss, averaged over intermediate loops "
-        "and summed over TTT steps with the existing decay. Zero disables it.",
+        '"tv": 0.9}\'. (default: "kl_div"; legacy: CE=0.1, TV=0.9).',
     )
 
     @field_validator("loss_fn")
@@ -538,154 +384,6 @@ class SchedulerArgs(_Group):
 
 
 class TrainerArgs(_Group):
-    leagle_safe_optimizations: bool | None = Field(
-        default=None,
-        description="Master for LEAGLE optimizations with no extra gradient changes "
-        "observed in CPU tests. Overrides individual settings; unset preserves them. "
-        "Does not enable numerical prerequisites such as chunking/sparse attention.",
-    )
-    leagle_numerical_optimizations: bool | None = Field(
-        default=None,
-        description="Master for LEAGLE execution optimizations that can change "
-        "floating-point gradients. Overrides individual settings; off also disables "
-        "dependent caches and selects native candidate backward recomputation. "
-        "Does not create a candidate head or change the model architecture.",
-    )
-    leagle_reuse_training_kv: bool = Field(
-        default=LEAGLE_DEFAULTS["leagle_reuse_training_kv"],
-        json_schema_extra=_CLI_BOOL_OPTIONAL,
-        description="Experimental LEAGLE target KV reuse across TTT and shared loops, "
-        "with gradients.",
-    )
-    leagle_chunked_loss: bool = Field(
-        default=LEAGLE_DEFAULTS["leagle_chunked_loss"],
-        json_schema_extra=_CLI_BOOL_OPTIONAL,
-        description="Experimental LEAGLE checkpointed vocabulary projection/loss "
-        "chunks.",
-    )
-    leagle_loss_chunk_size: int = Field(
-        default=LEAGLE_DEFAULTS["leagle_loss_chunk_size"], gt=0
-    )
-    leagle_sparse_attention: bool = Field(
-        default=LEAGLE_DEFAULTS["leagle_sparse_attention"],
-        json_schema_extra=_CLI_BOOL_OPTIONAL,
-        description="Experimental LEAGLE compact trajectory attention; requires "
-        "SDPA and zero dropout.",
-    )
-    leagle_attn_chunk_size: int = Field(
-        default=LEAGLE_DEFAULTS["leagle_attn_chunk_size"], gt=0
-    )
-    leagle_candidate_grad_addmm: bool = Field(
-        default=LEAGLE_DEFAULTS["leagle_candidate_grad_addmm"],
-        json_schema_extra=_CLI_BOOL_OPTIONAL,
-        description="Experimental FP32 addmm accumulation for candidate-head "
-        "gradients.",
-    )
-    leagle_candidate_backward_recompute: bool = Field(
-        default=LEAGLE_DEFAULTS["leagle_candidate_backward_recompute"],
-        json_schema_extra=_CLI_BOOL_OPTIONAL,
-        description="Recompute candidate KL chunks in backward with native loss "
-        "scaling and one gradient cast per TTT step. Uses extra projections; "
-        "overrides candidate addmm/compaction, without retaining full logits.",
-    )
-    leagle_teacher_cache: bool = Field(
-        default=LEAGLE_DEFAULTS["leagle_teacher_cache"],
-        json_schema_extra=_CLI_BOOL_OPTIONAL,
-        description="Experimental bounded teacher-probability cache; uses chunked "
-        "eager CE/TV/forward-KL loss.",
-    )
-    leagle_teacher_cache_mb: int = Field(
-        default=LEAGLE_DEFAULTS["leagle_teacher_cache_mb"],
-        gt=0,
-        description="Persistent teacher probability/ID cache budget in MiB per rank.",
-    )
-    leagle_cache_frozen_head_weights: bool = Field(
-        default=LEAGLE_DEFAULTS["leagle_cache_frozen_head_weights"],
-        json_schema_extra=_CLI_BOOL_OPTIONAL,
-        description="Reuse frozen FP32 output-weight casts within a chunked autocast "
-        "forward/backward; retains one low-precision copy per distinct weight.",
-    )
-    leagle_cache_teacher_indices: bool = Field(
-        default=LEAGLE_DEFAULTS["leagle_cache_teacher_indices"],
-        json_schema_extra=_CLI_BOOL_OPTIONAL,
-        description="Plan teacher cache hit/miss indices once per TTT step and reuse "
-        "them during checkpoint replay; requires teacher cache.",
-    )
-    leagle_masked_head: bool = Field(
-        default=LEAGLE_DEFAULTS["leagle_masked_head"],
-        json_schema_extra=_CLI_BOOL_OPTIONAL,
-        description="Experimental chunked output heads on supervised positions only.",
-    )
-    leagle_teacher_cache_supervised: bool = Field(
-        default=LEAGLE_DEFAULTS["leagle_teacher_cache_supervised"],
-        json_schema_extra=_CLI_BOOL_OPTIONAL,
-        description="Cache only supervised teacher positions within the memory budget.",
-    )
-    leagle_shared_loss_normalization: bool = Field(
-        default=LEAGLE_DEFAULTS["leagle_shared_loss_normalization"],
-        json_schema_extra=_CLI_BOOL_OPTIONAL,
-        description="Share normalization across eager CE/TV/KL and candidate KL "
-        "only in FP32; BF16/FP16/autocast use reference loss kernels.",
-    )
-    leagle_align_candidate_chunks: bool = Field(
-        default=LEAGLE_DEFAULTS["leagle_align_candidate_chunks"],
-        json_schema_extra=_CLI_BOOL_OPTIONAL,
-        description="Enlarge main loss chunks to at least the candidate chunk size; "
-        "automatically enables chunked loss and uses more temporary memory.",
-    )
-    leagle_stream_main_loss: bool = Field(
-        default=LEAGLE_DEFAULTS["leagle_stream_main_loss"],
-        json_schema_extra=_CLI_BOOL_OPTIONAL,
-        description="Precompute first-order main loss hidden gradients per chunk; "
-        "requires FP32, frozen output heads and eager CE/TV/forward KL; "
-        "BF16/FP16/autocast use reference checkpointed chunks.",
-    )
-    leagle_selective_checkpoint: bool = Field(
-        default=LEAGLE_DEFAULTS["leagle_selective_checkpoint"],
-        json_schema_extra=_CLI_BOOL_OPTIONAL,
-        description="Recompute only MLPs around checkpointed sparse attention; "
-        "requires sparse attention and activation checkpointing, uses more memory.",
-    )
-    leagle_cache_attention_masks: bool = Field(
-        default=LEAGLE_DEFAULTS["leagle_cache_attention_masks"],
-        json_schema_extra=_CLI_BOOL_OPTIONAL,
-        description="Reuse bounded sparse attention masks within one forward/backward.",
-    )
-    leagle_attention_mask_cache_mb: int = Field(
-        default=LEAGLE_DEFAULTS["leagle_attention_mask_cache_mb"],
-        gt=0,
-        description="Retained attention mask budget in MiB per rank; workspace extra.",
-    )
-    leagle_fsdp_keep_forward_params: bool = Field(
-        default=LEAGLE_RUNTIME_DEFAULTS["leagle_fsdp_keep_forward_params"],
-        json_schema_extra=_CLI_BOOL_OPTIONAL,
-        description=(
-            "Retain unsharded LEAGLE layer weights across forward calls; "
-            "uses more device memory."
-        ),
-    )
-    leagle_share_output_head: bool = Field(
-        default=LEAGLE_RUNTIME_DEFAULTS["leagle_share_output_head"],
-        json_schema_extra=_CLI_BOOL_OPTIONAL,
-        description="Share exactly identical frozen draft and teacher output weights.",
-    )
-    leagle_ddp_gradient_as_bucket_view: bool = Field(
-        default=LEAGLE_RUNTIME_DEFAULTS["leagle_ddp_gradient_as_bucket_view"],
-        json_schema_extra=_CLI_BOOL_OPTIONAL,
-        description="Use DDP gradient bucket views; requires non-FSDP training.",
-    )
-    leagle_ddp_batched_grad_copy: bool = Field(
-        default=LEAGLE_RUNTIME_DEFAULTS["leagle_ddp_batched_grad_copy"],
-        json_schema_extra=_CLI_BOOL_OPTIONAL,
-        description="Batch DDP gradient copies/divisions when supported by PyTorch; "
-        "unsupported runtimes warn and record a disabled value.",
-    )
-    leagle_ddp_bucket_cap_mb: int | None = Field(
-        default=LEAGLE_RUNTIME_DEFAULTS["leagle_ddp_bucket_cap_mb"],
-        gt=0,
-        description="Optional DDP bucket size in MiB. Unset uses the PyTorch default; "
-        "the numerical master set to false clears this override.",
-    )
     max_grad_norm: float = Field(
         default=1.0,
         gt=0.0,
@@ -782,13 +480,12 @@ class DFlashArgs(_Group):
 
     block_size: int | None = Field(
         default=None,
-        description="Block size for DFlash model (default: 16 for dflash, 8 "
-        "otherwise).",
+        description="DSpark proposal block size (default: 8; legacy: 7).",
     )
     sample_from_anchor: bool | None = Field(
         default=None,
         description="Sample from the anchor position (all positions predict). "
-        "Default: False for dflash/dflash2, True for dspark.",
+        "Default: True.",
     )
     dflash_decay_gamma: float = Field(
         default=4.0, description="Decay gamma for DFlash-family loss weighting."
@@ -796,40 +493,12 @@ class DFlashArgs(_Group):
     per_position_loss_weight: Literal["fixed-exp-decay", "dpace"] | None = Field(
         default=None,
         description="Per-position loss weight option for D-PACE support "
-        "(default: dpace for dflash, fixed-exp-decay otherwise).",
+        "(default: fixed-exp-decay).",
     )
     dpace_alpha: float = Field(
         default=0.5,
         description="Smoothing constant for the D-PACE loss (default: 0.5). Must be in "
         "(0, 1] when --per-position-loss-weight=dpace.",
-    )
-
-
-class DFlash2Args(_Group):
-    """DFlash2-exclusive local-convolution and candidate-selector knobs."""
-
-    conv_kernel_size: int = Field(
-        default=2, ge=1, description="DFlash2: local convolution kernel size."
-    )
-    conv_group_size: int = Field(
-        default=16,
-        ge=1,
-        description="DFlash2: channel group size for local convolution.",
-    )
-    selector_rank: int = Field(
-        default=256,
-        ge=1,
-        description="DFlash2: low-rank dimension of the candidate selector.",
-    )
-    selector_top_k: int = Field(
-        default=16,
-        ge=1,
-        description="DFlash2: number of candidates retained per position.",
-    )
-    selector_loss_alpha: float = Field(
-        default=1.0,
-        ge=0.0,
-        description="DFlash2: weight of the candidate-selector K-way CE term.",
     )
 
 
@@ -869,43 +538,11 @@ class DSparkArgs(_Group):
     )
 
 
-class PEagleArgs(_Group):
-    num_depths: int = Field(
-        default=8,
-        description="Number of parallel prediction depths for P-EAGLE (default: 8).",
-    )
-    down_sample_ratio: float = Field(
-        default=0.7, description="Geometric decay ratio for COD sampling in P-EAGLE."
-    )
-    down_sample_ratio_min: float = Field(
-        default=0.2, description="Minimum retention ratio for COD sampling in P-EAGLE."
-    )
-
-
-class MTPArgs(_Group):
-    num_speculative_steps: int = Field(
-        default=3, description="Number of MTP prediction steps (default: 3)."
-    )
-    step_weight_beta: float = Field(
-        default=0.6,
-        description="Exponential decay factor for MTP step weights; higher weights "
-        "earlier prediction steps more. Only used with MTP.",
-    )
-
-
 # Group attribute name -> group model. Order defines both the flatten() key order
 # (after the root scalars) and a dumped run.yaml's group layout.
-class MMuseArgs(MMuseOptions, _Group):
-    """Architecture fields shared with saved MMuse configs, without duplication."""
-
-
-for _field in MMuseArgs.model_fields.values():
-    if _field.annotation is bool:
-        _field.json_schema_extra = _CLI_BOOL_OPTIONAL
 
 
 _GROUPS: dict[str, type[_Group]] = {
-    "mmuse": MMuseArgs,
     "verifier": VerifierArgs,
     "draft": DraftArgs,
     "data": DataArgs,
@@ -916,10 +553,7 @@ _GROUPS: dict[str, type[_Group]] = {
     "trainer": TrainerArgs,
     "logging": LoggingArgs,
     "dflash": DFlashArgs,
-    "dflash2": DFlash2Args,
     "dspark": DSparkArgs,
-    "peagle": PEagleArgs,
-    "mtp": MTPArgs,
 }
 
 
@@ -1000,15 +634,12 @@ class TrainConfig(BaseSettings):
 
     training_recipe: Literal["legacy", "upstream"] | None = Field(
         default=None,
-        description="Default policy: legacy for MMuse, upstream otherwise. "
-        "Explicit values always win.",
+        description="Default policy: upstream. Explicit values always win.",
     )
-    mmuse: MMuseArgs = Field(default_factory=MMuseArgs)
 
-    speculator_type: str = Field(
-        default="eagle3",
-        description="Type of speculator model to train "
-        "(eagle3, dflash, dflash2, dspark, peagle, mtp).",
+    speculator_type: Literal["dspark"] = Field(
+        default="dspark",
+        description="Draft algorithm supported by this branch: DSpark.",
     )
     dry_run: bool = Field(
         default=False,
@@ -1033,51 +664,15 @@ class TrainConfig(BaseSettings):
     trainer: TrainerArgs = Field(default_factory=TrainerArgs)
     logging: LoggingArgs = Field(default_factory=LoggingArgs)
     dflash: DFlashArgs = Field(default_factory=DFlashArgs)
-    dflash2: DFlash2Args = Field(default_factory=DFlash2Args)
     dspark: DSparkArgs = Field(default_factory=DSparkArgs)
-    peagle: PEagleArgs = Field(default_factory=PEagleArgs)
-    mtp: MTPArgs = Field(default_factory=MTPArgs)
 
     @model_validator(mode="after")
     def _resolve_derived_defaults(self) -> "TrainConfig":
-        """Fill defaults that derive from other fields, mirroring the tail of the
-        pre-refactor ``parse_args``: unset ``draft_arch`` -> ``llama`` for eagle3 else
-        ``qwen3``; unset ``norm_before_fc`` / ``norm_output`` -> ``True`` for eagle3
-        else ``False``; unset ``muon_lr`` -> ``lr``; unset ``num_layers`` -> ``5``
-        for dflash/dspark/dflash2 else ``1``; unset ``per_position_loss_weight`` ->
-        ``dpace`` for dflash else ``fixed-exp-decay``; unset ``loss_fn`` -> ``ce`` for
-        dflash else ``kl_div``; unset ``block_size`` -> ``16`` for dflash else
-        ``8``.
-
-        The dflash-conditional defaults reflect the recipe from
-        https://github.com/vllm-project/speculators/issues/979: this combination
-        (5 layers, D-PACE, cross-entropy, block_size=16) consistently
-        outperformed the prior defaults (1 layer, fixed-exp-decay, kl_div,
-        block_size=8) across every DFlash configuration tested, and is now the
-        out-of-the-box behavior for ``--speculator-type dflash`` rather than
-        something users need to separately discover and opt into. DSpark
-        (which shares the ``dflash`` group) keeps ``block_size=8``, since that
-        combination was never tested there. DFlash2 shares the ``dflash`` group
-        and uses five layers, while keeping ``block_size=8``, fixed exponential
-        position weights, and KL loss for direct comparison with DSpark.
-        ``--muon-lr`` / ``--lr`` are
-        deliberately left as-is: the right learning rate depends on effective
-        batch size (anchor count, sequence length, GPU count), which varies by
-        setup, so we did not want to bake in a single "recommended" value.
-
-        Idempotent: a concrete value (as produced by :meth:`flatten`) is left
-        untouched, so :meth:`from_flat` round-trips.
-        """
-        if self.speculator_type == "muse":
-            self.speculator_type = "mmuse"
+        """Resolve DSpark defaults while retaining explicit flags and YAML values."""
         if self.training_recipe is None:
-            self.training_recipe = (
-                "legacy" if self.speculator_type == "mmuse" else "upstream"
-            )
+            self.training_recipe = "upstream"
         if "max_anchors" not in self.data.model_fields_set:
-            self.data.max_anchors = default_max_anchors(
-                self.speculator_type, self.training_recipe
-            )
+            self.data.max_anchors = default_max_anchors(self.training_recipe)
         if self.training_recipe == "legacy":
             self._apply_legacy_defaults()
         if self.loss.loss_implementation is None:
@@ -1095,15 +690,7 @@ class TrainConfig(BaseSettings):
             self.optimizer.muon_lr = 10 * self.optimizer.lr
         if self.dflash.per_position_loss_weight is None:
             self.dflash.per_position_loss_weight = "fixed-exp-decay"
-        if self.speculator_type not in {"dspark", "mmuse"}:
-            if self.dflash.block_size is None:
-                self.dflash.block_size = 8
-            if self.loss.loss_fn is None:
-                self.loss.loss_fn = "kl_div"
-            if self.draft.num_layers is None:
-                self.draft.num_layers = 5 if self.speculator_type == "dflash2" else 1
-        if self.speculator_type in {"dspark", "mmuse"}:
-            self._apply_legacy_dspark_defaults()
+        self._apply_legacy_dspark_defaults()
 
     def _apply_legacy_dspark_defaults(self) -> None:
         if self.dflash.block_size is None:
@@ -1118,74 +705,22 @@ class TrainConfig(BaseSettings):
             self.draft.num_layers = 5
 
     def _resolve_model_defaults(self) -> None:
-        is_eagle3 = self.speculator_type == "eagle3"
-        is_leagle = self.speculator_type == "leagle"
-        if self.draft.num_loops != 1 and not is_leagle:
-            raise ValueError(
-                "--num-loops is only supported by --speculator-type leagle"
-            )
         if self.draft.draft_arch is None:
-            self.draft.draft_arch = "llama" if is_eagle3 else "qwen3"
-        if self.draft.norm_before_fc is None:
-            self.draft.norm_before_fc = is_eagle3
-        if self.draft.norm_output is None:
-            self.draft.norm_output = is_eagle3 or is_leagle
-        if is_leagle:
-            if "ttt_steps" not in self.loss.model_fields_set:
-                self.loss.ttt_steps = 7
-            if self.draft.draft_arch != "qwen3":
-                raise ValueError("LEAGLE requires --draft-arch qwen3")
-            if (
-                self.draft.norm_before_fc
-                or self.draft.fc_norm
-                or self.draft.embed_requires_grad
-            ):
-                raise ValueError(
-                    "LEAGLE uses FC then RMSNorm target fusion and frozen embeddings; "
-                    "norm-before-fc, fc-norm and embed-requires-grad are unsupported"
-                )
+            self.draft.draft_arch = "qwen3"
         if self.draft.sliding_window_non_causal is None:
-            self.draft.sliding_window_non_causal = self.speculator_type == "dflash2"
+            self.draft.sliding_window_non_causal = False
 
     def _resolve_loss_defaults(self) -> None:
-        is_dflash = self.speculator_type == "dflash"
-        is_dflash_family = self.speculator_type in {
-            "dflash",
-            "dspark",
-            "dflash2",
-            "mmuse",
-        }
         if self.optimizer.muon_lr is None:
             self.optimizer.muon_lr = self.optimizer.lr
         if self.draft.num_layers is None:
-            self.draft.num_layers = 5 if is_dflash_family else 1
+            self.draft.num_layers = 5
         if self.dflash.per_position_loss_weight is None:
-            self.dflash.per_position_loss_weight = (
-                "dpace" if is_dflash else "fixed-exp-decay"
-            )
+            self.dflash.per_position_loss_weight = "fixed-exp-decay"
         if self.loss.loss_fn is None:
-            self.loss.loss_fn = "ce" if is_dflash else "kl_div"
+            self.loss.loss_fn = "kl_div"
         if self.dflash.block_size is None:
-            self.dflash.block_size = 16 if is_dflash else 8
-
-    @model_validator(mode="after")
-    def _validate_leagle_training(self) -> "TrainConfig":
-        validate_leagle_training_options(self.speculator_type, self.draft, self.loss)
-        return self
-
-    @model_validator(mode="after")
-    def _validate_leagle_optimizations(self) -> "TrainConfig":
-        for name, value in resolve_optimization_groups(self.flatten()).items():
-            setattr(self.trainer, name, value)
-        validate_optimization_options(
-            self.trainer, self.speculator_type, self.draft.draft_attn_impl
-        )
-        from speculators.train.ddp_options import validate_ddp_options  # noqa: PLC0415
-
-        # The typed CLI reports backend errors before DDP and cache errors afterwards.
-        validate_ddp_options(self.trainer)
-        validate_cache_dependencies(self.trainer)
-        return self
+            self.dflash.block_size = 8
 
     @model_validator(mode="after")
     def _validate_dpace(self) -> "TrainConfig":
@@ -1202,31 +737,6 @@ class TrainConfig(BaseSettings):
                     f"--dpace-alpha must be in (0, 1], got {self.dflash.dpace_alpha}"
                 )
         return self
-
-    def with_checkpoint_recipe(
-        self, speculator_type: str, training_recipe: Literal["legacy", "upstream"]
-    ) -> "TrainConfig":
-        """Re-derive implicit defaults for a saved model without dropping overrides."""
-        supplied = {
-            key: value
-            for key, value in self.flatten().items()
-            if self.provenance.get(key, "default") != "default"
-        }
-        resolved = type(self).from_flat(
-            {
-                **supplied,
-                "speculator_type": speculator_type,
-                "training_recipe": training_recipe,
-            }
-        )
-        resolved._provenance = {  # noqa: SLF001 -- clone this class's source metadata.
-            **self.provenance,
-            "speculator_type": "checkpoint",
-            "training_recipe": "checkpoint",
-        }
-        resolved._argv = list(self.argv)  # noqa: SLF001
-        resolved._backend_args = dict(self._backend_args)  # noqa: SLF001
-        return resolved
 
     def flatten(self) -> dict[str, Any]:
         """The flat ``vars(args)``-shaped dict the ``SpeculatorModel`` classes

@@ -23,7 +23,7 @@ include = ["*"]
 [project]
 dynamic = ["version", "dependencies"]
 name = "speculators"
-description = "A unified library for creating, representing, and storing speculative decoding algorithms for LLM serving such as in vLLM."
+description = "DSpark speculative draft-model training, evaluation, and vLLM integration."
 readme = { file = "README.md", content-type = "text/markdown" }
 requires-python = ">=3.10"
 license = "Apache-2.0"
@@ -307,6 +307,7 @@ known-first-party = ["speculators", "tests"]
 [tool.pytest.ini_options]
 addopts = '-s -vvv --cache-clear'
 markers = [
+    "network: requires live external model downloads",
     "smoke: quick tests to check basic functionality",
     "sanity: detailed tests to ensure major functions work correctly",
     "regression: tests to ensure that new changes do not break existing functionality",

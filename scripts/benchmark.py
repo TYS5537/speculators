@@ -48,8 +48,6 @@ import torch.distributed as dist
 
 from hs_connectors import HiddenStatesBackend
 from speculators.model import SpeculatorModel
-from speculators.models.eagle3.data import shift_batch
-from speculators.models.mtp.data import shift_batch_mtp
 from speculators.train.cli import (
     build_draft_model,
     parse_vocab_mappings,
@@ -291,12 +289,7 @@ def _build_train_loader(
         )
         return _SyntheticLoader(synth_batch, total_steps), True
 
-    preprocess_fns = {
-        "eagle3": shift_batch,
-        "peagle": shift_batch,
-        "mtp": shift_batch_mtp,
-    }
-    preprocess = preprocess_fns.get(train_args.speculator_type)
+    preprocess = None
 
     backend_registry = HiddenStatesBackend.registry
     backend_cls = backend_registry[train_args.hidden_states_backend]
@@ -344,11 +337,7 @@ def run_benchmark(bench_args, train_args) -> dict:
     hidden_states_dtype = getattr(torch, train_args.hidden_states_dtype)
 
     # --- Build model ---
-    if train_args.speculator_type == "mtp":
-        d2t, t2d, draft_vocab_size = None, None, None
-        train_args.mask_token_id = None
-    else:
-        d2t, t2d, draft_vocab_size = parse_vocab_mappings(train_args)
+    d2t, t2d, draft_vocab_size = parse_vocab_mappings(train_args)
 
     model_class = SpeculatorModel.registry[train_args.speculator_type]
     draft_model = build_draft_model(train_args, model_class, t2d, d2t, draft_vocab_size)

@@ -6,7 +6,7 @@ from copy import deepcopy
 
 import transformers
 from packaging import version
-from transformers import LlamaConfig, PretrainedConfig
+from transformers import PretrainedConfig
 from transformers.models.auto.configuration_auto import AutoConfig
 from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
 
@@ -18,7 +18,6 @@ from speculators.models.utils import (
 _LOGGER = logging.getLogger(__name__)
 
 DRAFT_ARCH_CONFIGS: dict[str, type] = {
-    "llama": LlamaConfig,
     "qwen3": Qwen3Config,
 }
 MROPE_INVERSE_TOLERANCE = 1e-6
@@ -230,9 +229,8 @@ def load_draft_transformer_layer_config(
 
     ``draft_config`` may be a HF hub id, a local directory containing a
     ``config.json``, or a path to a config JSON file. It is expected to hold a
-    plain decoder config (``LlamaConfig`` for eagle3/peagle, ``Qwen3Config`` for
-    dflash). If a full speculator config is given instead, its nested
-    ``transformer_layer_config`` is extracted as a convenience.
+    plain decoder config (``Qwen3Config`` for DSpark). If a full speculator config
+    is given instead, its nested ``transformer_layer_config`` is extracted.
 
     The decoder is reconciled against the verifier: ``hidden_size`` must match
     (draft/verifier hidden-size mismatch is not yet supported) and ``vocab_size``
@@ -248,8 +246,8 @@ def load_draft_transformer_layer_config(
     model_type = config_dict.get("model_type")
     if not model_type:
         raise ValueError(
-            "--draft-config must define a 'model_type' (e.g. 'llama' for "
-            "eagle3/peagle, 'qwen3' for dflash); none was found in the config "
+            "--draft-config must define model_type='qwen3' for DSpark; "
+            "none was found in the config "
             f"loaded from '{draft_config}'."
         )
     config_class: type[PretrainedConfig] = type(AutoConfig.for_model(model_type))

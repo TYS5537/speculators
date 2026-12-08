@@ -46,9 +46,7 @@ def dump_yaml(cfg: "TrainConfig") -> str:
         # A from_flat config carries no layer provenance, so "customized" is
         # defined as "differs from the default-constructed config".
         baseline = type(cfg)().flatten()
-        baseline["max_anchors"] = default_max_anchors(
-            cfg.speculator_type, cfg.training_recipe
-        )
+        baseline["max_anchors"] = default_max_anchors(cfg.training_recipe)
         provided = {
             dest: value
             for dest, value in resolved.items()

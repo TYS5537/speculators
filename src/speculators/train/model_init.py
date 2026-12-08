@@ -7,13 +7,11 @@ import torch
 
 from speculators.config import SpeculatorModelConfig
 from speculators.model import SpeculatorModel
-from speculators.models.utils import get_verifier_config
 from speculators.train.draft_config import (
     create_transformer_layer_config,
     load_draft_transformer_layer_config,
 )
 from speculators.train.model_config import (
-    leagle_feedback_conversion,
     reconcile_pretrained_config_args,
 )
 from speculators.train.utils import resolve_mask_token_id
@@ -25,8 +23,13 @@ _LOGGER = logging.getLogger(__name__)
 def _checkpoint_config(
     path: str, config: SpeculatorModelConfig | None
 ) -> SpeculatorModelConfig:
-    """Reuse the config already reconciled for logging when invoked by the CLI."""
-    return config if config is not None else SpeculatorModelConfig.from_pretrained(path)
+    """Resolve a DSpark checkpoint before constructing any model."""
+    resolved = (
+        config if config is not None else SpeculatorModelConfig.from_pretrained(path)
+    )
+    if resolved.speculators_model_type != "dspark":
+        raise ValueError("This branch trains DSpark checkpoints only")
+    return resolved
 
 
 def build_from_config_only(
@@ -75,25 +78,6 @@ def build_from_config_only(
     return model
 
 
-def _load_feedback_source(args, config, planned, conversion, t2d, d2t):
-    model, info = SpeculatorModel.from_pretrained(
-        args.from_pretrained,
-        config=config,
-        t2d=t2d,
-        d2t=d2t,
-        verifier=args.verifier_name_or_path,
-        output_loading_info=True,
-    )
-    if any(
-        info.get(key) for key in ("missing_keys", "unexpected_keys", "mismatched_keys")
-    ):
-        raise ValueError("Cannot convert incomplete or incompatible LEAGLE weights")
-    planned.transformer_layer_config._attn_implementation = args.draft_attn_impl  # noqa: SLF001
-    model.config = planned
-    model.configure_latent_feedback(*conversion)
-    return model
-
-
 def build_draft_model(
     args: argparse.Namespace,
     model_class: type[SpeculatorModel],
@@ -113,21 +97,8 @@ def build_draft_model(
       config file; build the rest of the speculator from the other CLI args.
     * neither: synthesize the decoder from the verifier config + CLI flags.
 
-    MTP is special-cased: when not loading ``--from-pretrained``, it reuses the
-    verifier's own decoder config as the draft ``transformer_layer_config`` and
-    extracts the native MTP head weights from the verifier, so the decoder-shaping
-    flags and ``--draft-config`` do not apply.
     """
     logger = _LOGGER if logger is None else logger
-    if getattr(args, "candidate_head_only", False):
-        from speculators.train.leagle_candidate import (  # noqa: PLC0415
-            build_candidate_training_model,
-        )
-
-        if not args.from_pretrained:
-            raise ValueError("Candidate-only training requires --from-pretrained")
-        config = _checkpoint_config(args.from_pretrained, pretrained_config)
-        return build_candidate_training_model(args, config, t2d, d2t)
     if args.from_pretrained:
         if is_config_only_dir(args.from_pretrained):
             logger.info(
@@ -141,38 +112,15 @@ def build_draft_model(
                 t2d=t2d,
                 d2t=d2t,
                 verifier_name_or_path=args.verifier_name_or_path,
-                draft_attn_impl=(
-                    args.draft_attn_impl if args.speculator_type != "mtp" else None
-                ),
+                draft_attn_impl=args.draft_attn_impl,
                 training_args=args,
                 logger=logger,
                 config=pretrained_config,
             )
         config = _checkpoint_config(args.from_pretrained, pretrained_config)
-        conversion = leagle_feedback_conversion(args, config)
-        planned = type(config).from_dict(config.to_dict()) if conversion else config
-        reconcile_pretrained_config_args(args, planned, logger=logger)
-        if args.speculator_type != "mtp":
-            # _attn_implementation is never serialized by HF configs, so re-apply
-            # the CLI selection before construction -- mirroring from_training_args.
-            # MTP is skipped: its from_training_args never sets the field and its
-            # __init__ resolves its own default ("eager") when it is absent.
-            config.transformer_layer_config._attn_implementation = (  # noqa: SLF001
-                args.draft_attn_impl
-            )
-            if conversion:
-                return _load_feedback_source(
-                    args, config, planned, conversion, t2d, d2t
-                )
-            return SpeculatorModel.from_pretrained(
-                args.from_pretrained,
-                config=config,
-                t2d=t2d,
-                d2t=d2t,
-                verifier=args.verifier_name_or_path,
-            )
-        # MTP keeps its own attention default, but it still needs the same saved
-        # architecture/explicit-override checks as the other checkpoint paths.
+        reconcile_pretrained_config_args(args, config, logger=logger)
+        # HF does not serialize its runtime attention backend.
+        config.transformer_layer_config._attn_implementation = args.draft_attn_impl  # noqa: SLF001
         return model_class.from_pretrained(
             args.from_pretrained,
             config=config,
@@ -181,13 +129,11 @@ def build_draft_model(
             verifier=args.verifier_name_or_path,
         )
 
-    if args.speculator_type == "mtp":
-        # MTP uses the verifier's own decoder config as the draft
-        # transformer_layer_config and extracts the native MTP head weights from
-        # the verifier; the decoder-shaping flags and --draft-config do not apply,
-        # and there is no draft mask token to resolve.
-        transformer_layer_config = get_verifier_config(
+    if args.draft_config:
+        transformer_layer_config = load_draft_transformer_layer_config(
+            args.draft_config,
             args.verifier_name_or_path,
+            logger=logger,
             **(
                 {"trust_remote_code": True}
                 if getattr(args, "trust_remote_code", False)
@@ -195,54 +141,42 @@ def build_draft_model(
             ),
         )
     else:
-        if args.draft_config:
-            transformer_layer_config = load_draft_transformer_layer_config(
-                args.draft_config,
-                args.verifier_name_or_path,
-                logger=logger,
-                **(
-                    {"trust_remote_code": True}
-                    if getattr(args, "trust_remote_code", False)
-                    else {}
-                ),
-            )
-        else:
-            full_attention_indices = args.full_attention_indices
-            if not full_attention_indices:
-                logger.info(
-                    "All %d draft layers using sliding window attention "
-                    "(window=%d). To use full attention on specific layers, "
-                    "pass '--full-attention-indices <layer_ids>'.",
-                    args.num_layers,
-                    args.sliding_window,
-                )
-
-            transformer_layer_config = create_transformer_layer_config(
-                verifier_name_or_path=args.verifier_name_or_path,
-                num_layers=args.num_layers,
-                draft_arch=args.draft_arch,
-                hidden_act=args.draft_hidden_act,
-                sliding_window=args.sliding_window,
-                full_attention_indices=full_attention_indices,
-                mrope_full_head_hack=args.draft_mrope_full_head_hack,
-                **(
-                    {"trust_remote_code": True}
-                    if getattr(args, "trust_remote_code", False)
-                    else {}
-                ),
-                logger=logger,
+        full_attention_indices = args.full_attention_indices
+        if not full_attention_indices:
+            logger.info(
+                "All %d draft layers using sliding window attention "
+                "(window=%d). To use full attention on specific layers, "
+                "pass '--full-attention-indices <layer_ids>'.",
+                args.num_layers,
+                args.sliding_window,
             )
 
-        args.mask_token_id = resolve_mask_token_id(
-            args.verifier_name_or_path,
-            transformer_layer_config.vocab_size,
-            args.mask_token_id,
+        transformer_layer_config = create_transformer_layer_config(
+            verifier_name_or_path=args.verifier_name_or_path,
+            num_layers=args.num_layers,
+            draft_arch=args.draft_arch,
+            hidden_act=args.draft_hidden_act,
+            sliding_window=args.sliding_window,
+            full_attention_indices=full_attention_indices,
+            mrope_full_head_hack=args.draft_mrope_full_head_hack,
             **(
                 {"trust_remote_code": True}
                 if getattr(args, "trust_remote_code", False)
                 else {}
             ),
+            logger=logger,
         )
+
+    args.mask_token_id = resolve_mask_token_id(
+        args.verifier_name_or_path,
+        transformer_layer_config.vocab_size,
+        args.mask_token_id,
+        **(
+            {"trust_remote_code": True}
+            if getattr(args, "trust_remote_code", False)
+            else {}
+        ),
+    )
 
     args.draft_vocab_size = draft_vocab_size
     return model_class.from_training_args(

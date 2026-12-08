@@ -39,11 +39,6 @@ __all__ = [
 _LEGACY_ARCHITECTURES = {
     "DFlashSpeculator": "DFlashDraftModel",
     "DSparkSpeculator": "DSparkDraftModel",
-    "MMuseSpeculator": "MMuseDraftModel",
-    "MuseSpeculator": "MMuseDraftModel",
-    "MuseDraftModel": "MMuseDraftModel",
-    "Eagle3Speculator": "Eagle3DraftModel",
-    "PEagleSpeculator": "PEagleDraftModel",
 }
 
 
@@ -265,16 +260,6 @@ class SpeculatorModelConfig(PydanticClassRegistryMixin, PretrainedConfig):
         :return: A SpeculatorModelConfig instance of the appropriate subclass
         """
         dict_obj = {**config_dict, **kwargs}
-
-        from speculators.models.mmuse.compat import (  # noqa: PLC0415
-            migrate_legacy_model_config,
-        )
-
-        migrated = migrate_legacy_model_config(dict_obj)
-        if migrated is not dict_obj:
-            # A legacy concrete DSpark loader must also resolve the new config
-            # class, rather than validate MMuse's discriminator as DSpark.
-            return SpeculatorModelConfig.model_validate(migrated)
 
         if "speculators_model_type" not in dict_obj:
             raise ValueError(

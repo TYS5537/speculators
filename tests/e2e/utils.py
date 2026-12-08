@@ -29,7 +29,6 @@ __all__ = [
     "purge_newfiles",
     "run_data_generation_offline",
     "run_prepare_data",
-    "run_stitch_mtp",
     "run_training",
     "run_vllm_engine",
     "stop_mooncake_master",
@@ -401,109 +400,6 @@ def run_data_generation_offline(
     )
 
 
-def run_training(
-    model: str,
-    data_path: Path,
-    save_path: Path,
-    seq_length: int = 512,
-    port: int = 8321,
-    draft_vocab_size: int | None = 8192,
-    epochs: int = 1,
-    lr: float = 3e-4,
-    online: bool = True,
-    hidden_states_path: Path | None = None,
-    timeout: float | None = None,
-    speculator_type: str = "eagle3",
-    extra_train_args: list[str] | None = None,
-    target_layer_ids: list[int] | None = None,
-    num_layers: int | None = None,
-    log_freq: int = 1,
-    hidden_states_backend: str = "file",
-    mooncake_master: str | None = None,
-    mooncake_metadata_server: str | None = None,
-    mooncake_protocol: str | None = None,
-):
-    train_cmd = [
-        sys.executable,
-        str(SCRIPTS_DIR / "train.py"),
-        "--verifier-name-or-path",
-        model,
-        "--data-path",
-        str(data_path),
-        "--vllm-endpoint",
-        f"http://localhost:{port}/v1",
-        "--save-path",
-        str(save_path),
-        "--epochs",
-        str(epochs),
-        "--lr",
-        str(lr),
-        "--total-seq-len",
-        str(seq_length),
-        "--speculator-type",
-        speculator_type,
-        "--log-freq",
-        str(log_freq),
-        "--hidden-states-backend",
-        hidden_states_backend,
-    ]
-    if draft_vocab_size is not None:
-        train_cmd += ["--draft-vocab-size", str(draft_vocab_size)]
-    if mooncake_master is not None:
-        train_cmd += ["--mooncake-master", mooncake_master]
-    if mooncake_metadata_server is not None:
-        train_cmd += ["--mooncake-metadata-server", mooncake_metadata_server]
-    if mooncake_protocol is not None:
-        train_cmd += ["--mooncake-protocol", mooncake_protocol]
-    if online:
-        train_cmd += [
-            "--on-missing",
-            "generate",
-            "--on-generate",
-            "delete",
-        ]
-    else:
-        train_cmd += [
-            "--on-missing",
-            "raise",
-        ]
-    if hidden_states_path is not None:
-        train_cmd += ["--hidden-states-path", str(hidden_states_path)]
-    if target_layer_ids is not None:
-        train_cmd += ["--target-layer-ids"] + [str(lid) for lid in target_layer_ids]
-    if num_layers is not None:
-        train_cmd += ["--num-layers", str(num_layers)]
-    if extra_train_args:
-        train_cmd += extra_train_args
-
-    logger.info("Running training: {}", " ".join(train_cmd))
-    result = subprocess.run(  # noqa: S603
-        train_cmd, stderr=subprocess.PIPE, text=True, check=False, timeout=timeout
-    )
-    assert result.returncode == 0, f"train.py failed:\n{result.stderr}"
-
-
-def run_stitch_mtp(
-    finetuned_checkpoint: Path,
-    verifier_path: str,
-    output_path: Path,
-    timeout: float | None = None,
-):
-    cmd = [
-        sys.executable,
-        str(SCRIPTS_DIR / "stitch_mtp.py"),
-        str(finetuned_checkpoint),
-        verifier_path,
-        "--output-path",
-        str(output_path),
-    ]
-    logger.info("Stitching MTP weights: {}", " ".join(cmd))
-    result = subprocess.run(  # noqa: S603
-        cmd, capture_output=True, text=True, check=False, timeout=timeout
-    )
-    assert result.returncode == 0, f"stitch_mtp.py failed:\n{result.stderr}"
-
-
 def run_vllm_engine(
     model_path: str,
     tmp_path: Path,
@@ -601,3 +497,85 @@ def run_vllm_engine(
             assert acci >= thresholdi, (
                 f"Acceptance {acci} at token {i} is less than threshold {thresholdi}"
             )
+
+
+def run_training(
+    model: str,
+    data_path: Path,
+    save_path: Path,
+    seq_length: int = 512,
+    port: int = 8321,
+    draft_vocab_size: int | None = 8192,
+    epochs: int = 1,
+    lr: float = 3e-4,
+    online: bool = True,
+    hidden_states_path: Path | None = None,
+    timeout: float | None = None,
+    speculator_type: str = "dspark",
+    extra_train_args: list[str] | None = None,
+    target_layer_ids: list[int] | None = None,
+    num_layers: int | None = None,
+    log_freq: int = 1,
+    hidden_states_backend: str = "file",
+    mooncake_master: str | None = None,
+    mooncake_metadata_server: str | None = None,
+    mooncake_protocol: str | None = None,
+):
+    train_cmd = [
+        sys.executable,
+        str(SCRIPTS_DIR / "train.py"),
+        "--verifier-name-or-path",
+        model,
+        "--data-path",
+        str(data_path),
+        "--vllm-endpoint",
+        f"http://localhost:{port}/v1",
+        "--save-path",
+        str(save_path),
+        "--epochs",
+        str(epochs),
+        "--lr",
+        str(lr),
+        "--total-seq-len",
+        str(seq_length),
+        "--speculator-type",
+        speculator_type,
+        "--log-freq",
+        str(log_freq),
+        "--hidden-states-backend",
+        hidden_states_backend,
+    ]
+    if draft_vocab_size is not None:
+        train_cmd += ["--draft-vocab-size", str(draft_vocab_size)]
+    if mooncake_master is not None:
+        train_cmd += ["--mooncake-master", mooncake_master]
+    if mooncake_metadata_server is not None:
+        train_cmd += ["--mooncake-metadata-server", mooncake_metadata_server]
+    if mooncake_protocol is not None:
+        train_cmd += ["--mooncake-protocol", mooncake_protocol]
+    if online:
+        train_cmd += [
+            "--on-missing",
+            "generate",
+            "--on-generate",
+            "delete",
+        ]
+    else:
+        train_cmd += [
+            "--on-missing",
+            "raise",
+        ]
+    if hidden_states_path is not None:
+        train_cmd += ["--hidden-states-path", str(hidden_states_path)]
+    if target_layer_ids is not None:
+        train_cmd += ["--target-layer-ids"] + [str(lid) for lid in target_layer_ids]
+    if num_layers is not None:
+        train_cmd += ["--num-layers", str(num_layers)]
+    if extra_train_args:
+        train_cmd += extra_train_args
+
+    logger.info("Running training: {}", " ".join(train_cmd))
+    result = subprocess.run(  # noqa: S603
+        train_cmd, stderr=subprocess.PIPE, text=True, check=False, timeout=timeout
+    )
+    assert result.returncode == 0, f"train.py failed:\n{result.stderr}"

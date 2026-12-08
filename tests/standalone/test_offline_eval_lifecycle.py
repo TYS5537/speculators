@@ -30,7 +30,6 @@ class _Model:
         self.dtype = dtype
         self.config = case.config
         self.block_size = 3
-        self.correction_head = None
         self.markov_head = None
 
     def to(self, *args, **kwargs):
@@ -50,13 +49,12 @@ class _Case:
         self.failure = RuntimeError("injected failure")
         self.clients = []
         self.config = SimpleNamespace(
-            speculators_model_type="mmuse",
+            speculators_model_type="dspark",
             speculators_config=SimpleNamespace(
                 verifier=SimpleNamespace(name_or_path="training-target")
             ),
             sample_from_anchor=True,
             transformer_layer_config=SimpleNamespace(_attn_implementation="saved"),
-            correction_output_mode="logits",
             markov_head_type="gated",
         )
         self.report = {
@@ -307,26 +305,6 @@ class OfflineEvalLifecycleTests(unittest.TestCase):
                 self.assertEqual(self.evaluator.logger.warning.call_count, int(measure))
                 self.assert_dataset_contract(case)
 
-    def test_standalone_dflash2_loads_without_dspark_heads(self):
-        for backend in ("hf", "dsv4-vllm"):
-            with self.subTest(backend=backend), self.case(backend) as case:
-                case.config.speculators_model_type = "dflash2"
-                case.config.sample_from_anchor = False
-                del case.draft.correction_head
-                del case.draft.markov_head
-                case.draft.candidate_selector = object()
-
-                self.evaluator.run(case.args)
-
-                self.assertIs(case.event("draft_load")[1]["config"], case.config)
-                self.assertEqual(case.event("draft_load")[0], ("local-draft",))
-                log_args = self.evaluator.logger.info.call_args_list[0].args
-                self.assertEqual(log_args[1], "dflash2")
-                self.assertEqual(log_args[4], 2)
-                self.assertEqual(log_args[5], "none")
-                self.assertEqual(log_args[-2:], (True, True))
-                self.assert_dataset_contract(case)
-
     def test_dsv4_order_transport_arguments_and_client_lifetime(self):
         for mode, http in itertools.product(("reference", "block"), (False, True)):
             with (
@@ -502,19 +480,11 @@ class OfflineEvalLifecycleTests(unittest.TestCase):
             self.assertEqual(case.names[-2:], ["close1", "close0"])
 
     def test_anchor_attention_and_sequential_head_contracts(self):
-        for correction, markov, anchor in itertools.product(
-            (False, True), (False, True), (None, "true", "false")
-        ):
+        for markov, anchor in itertools.product((False, True), (None, "true", "false")):
             with (
-                self.subTest(correction=correction, markov=markov, anchor=anchor),
-                self.case(
-                    sample_from_anchor=anchor,
-                    device="npu:0",
-                ) as case,
+                self.subTest(markov=markov, anchor=anchor),
+                self.case(sample_from_anchor=anchor, device="npu:0") as case,
             ):
-                case.draft.correction_head = (
-                    SimpleNamespace(position_embedding=object()) if correction else None
-                )
                 case.draft.markov_head = object() if markov else None
                 self.evaluator.run(case.args)
                 self.assertEqual(case.config.sample_from_anchor, anchor != "false")
@@ -522,16 +492,7 @@ class OfflineEvalLifecycleTests(unittest.TestCase):
                     case.config.transformer_layer_config._attn_implementation, "sdpa"
                 )
                 log_args = self.evaluator.logger.info.call_args_list[0].args
-                expected = "correction:logits" if correction else ""
-                if markov:
-                    expected += ("+" if correction else "") + "markov:gated"
-                self.assertEqual(log_args[5], expected or "none")
-        with self.case("dsv4-vllm") as case:
-            case.draft.correction_head = object()
-            with self.assertRaisesRegex(RuntimeError, "native causal CorrectionHead"):
-                self.evaluator.run(case.args)
-            self.assertNotIn("runner", case.names)
-            self.assertEqual(case.names[-2:], ["close1", "close0"])
+                self.assertEqual(log_args[5], "markov:gated" if markov else "none")
 
 
 if __name__ == "__main__":

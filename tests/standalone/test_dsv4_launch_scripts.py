@@ -293,7 +293,7 @@ class LaunchScriptTests(unittest.TestCase):
             ("--hidden-states-path", "/fixture/local-downloads"),
             ("--hs-http-endpoints", "http://80.48.17.187:8002"),
             ("--vllm-endpoint", "http://80.48.17.187:8001/v1"),
-            ("--save-path", "./output/mmuse_dsv4_flash_bestArch_lr4.5e-5/checkpoints"),
+            ("--save-path", "./output/dspark_dsv4_flash/checkpoints"),
             ("--lr", "4.5e-5"),
             ("--epochs", "10"),
             ("--optimizer", "muon"),
@@ -301,7 +301,7 @@ class LaunchScriptTests(unittest.TestCase):
             ("--total-seq-len", "3072"),
             ("--block-size", "7"),
             ("--max-anchors", "512"),
-            ("--correction-gate-bias", "0"),
+            ("--speculator-type", "dspark"),
         ):
             self.assertEqual(args[args.index(flag) + 1], expected)
         self.assertIn("--dsv4-external-arrow", args)
@@ -318,7 +318,7 @@ class LaunchScriptTests(unittest.TestCase):
             ("mmuse", self.output.as_posix()),
         ):
             with self.subTest(model_type=model_type, override=override):
-                expected_type = "mmuse" if model_type == "muse" else model_type
+                expected_type = "dspark"
                 output = (
                     override or f"./output/{expected_type}_qwen3_8b_sharegpt_ascend"
                 )
@@ -576,7 +576,7 @@ class LaunchScriptTests(unittest.TestCase):
             ),
             "DRAFT_MODEL": (
                 "--draft-model",
-                "output/mmuse_dsv4_flash_bestArch_lr4.5e-5/checkpoints/9/",
+                "output/dspark_dsv4_flash/checkpoints/9/",
                 "/fixture/other draft",
             ),
             "DATASETS_ROOT": (
@@ -975,7 +975,7 @@ exec() {
         for flag, expected in (
             (
                 "--provenance-dir",
-                "./output/mmuse_dsv4_flash_bestArch_lr4.5e-5/target-0",
+                "./output/dspark_dsv4_flash/target-0",
             ),
             ("--hidden-states-path", "/home/s00969542/DSV4F/tmp_hs"),
             ("--host", "80.48.17.187"),

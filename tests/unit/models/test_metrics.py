@@ -1,7 +1,5 @@
 """Tests for shared metrics primitives (speculators.models.metrics)."""
 
-from functools import partial
-
 import pytest
 import torch
 
@@ -26,42 +24,6 @@ from speculators.models.metrics import (
 
 
 class TestLossFunction:
-    def test_decay_scales_loss(self):
-        """Decay at different positions must scale the loss, not cancel out.
-
-        This is the critical invariant for eagle3: exp_loss_decay applied
-        at ttt_step=2 with gamma=0.5 should produce loss * 0.25 compared
-        to ttt_step=0 (where decay=1.0).
-        """
-        B, T, V = 1, 16, 8
-        torch.manual_seed(42)
-        logits = torch.randn(B, T, V)
-        targets = torch.randn(B, T, V)
-        loss_mask = torch.ones(B, T)
-        gamma = 0.5
-
-        pos_idx_step0 = torch.zeros(B, T, dtype=torch.long)
-        pos_idx_step2 = torch.full((B, T), 2, dtype=torch.long)
-
-        loss_step0 = loss_function(
-            logits,
-            targets,
-            loss_mask,
-            pos_idx_step0,
-            loss_fn=kl_div_loss,
-            decay_fn=partial(exp_loss_decay, gamma=gamma),
-        )
-        loss_step2 = loss_function(
-            logits,
-            targets,
-            loss_mask,
-            pos_idx_step2,
-            loss_fn=kl_div_loss,
-            decay_fn=partial(exp_loss_decay, gamma=gamma),
-        )
-
-        assert torch.isclose(loss_step2, loss_step0 * gamma**2, rtol=1e-4)
-
     def test_loss_mask_zeros_out(self):
         """All-zero loss_mask must produce zero loss."""
         logits = torch.randn(1, 8, 5)

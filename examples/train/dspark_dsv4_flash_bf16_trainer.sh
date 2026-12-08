@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Experimental DSV4 target adapter + user's Qwen3-4B recipe, corrGate=0.
+# DSpark training with the DSV4 target adapter.
 # Run in the trainer environment from the repository root, after starting the HS server.
 # Historical filename: target weights may be quantized; exported HS stay BF16.
 set -euo pipefail
@@ -29,8 +29,7 @@ TRAIN_NPUS="${TRAIN_NPUS:-0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15}"
 NUM_TRAIN_NPUS="${NUM_TRAIN_NPUS:-16}"
 TARGET_MASTER_IP="${TARGET_MASTER_IP:-80.48.17.187}"
 VLLM_ENDPOINT="${VLLM_ENDPOINT:-http://${TARGET_MASTER_IP}:8001/v1}"
-# The script name is a compatibility entry point; this recipe trains MMuse.
-OUTPUT_DIR="${OUTPUT_DIR:-./output/mmuse_dsv4_flash_bestArch_lr4.5e-5}"
+OUTPUT_DIR="${OUTPUT_DIR:-./output/dspark_dsv4_flash}"
 LOG_DIR="$OUTPUT_DIR/logs"
 source "$(dirname "${BASH_SOURCE[0]}")/common/dsv4_hs_transport.sh"
 configure_dsv4_hs_transport trainer
@@ -90,24 +89,11 @@ TRAIN_CMD=(env -u LOCAL_RANK -u RANK -u WORLD_SIZE \
   --draft-config examples/train/dsv4_flash_dense_config.json \
   --target-layer-ids 1 11 21 30 40 \
   --mask-token-id 128799 \
-  --speculator-type mmuse \
+  --speculator-type dspark \
   --epochs 10 --lr 4.5e-5 --optimizer muon --scheduler-type linear \
   --logger tensorboard --log-dir "$LOG_DIR/tensorboard" --total-seq-len 3072 \
   --block-size 7 --max-anchors 512 --draft-attn-impl sdpa \
   --markov-rank 256 --markov-head-type vanilla \
-  --enable-correction-head --correction-output-mode logits \
-  --correction-hidden-size 768 --correction-rank 256 \
-  --no-correction-lm-head-fusion \
-  --correction-num-layers 1 --correction-num-heads 8 --correction-gate-bias 0 \
-  --correction-hidden-aux-loss --correction-hidden-aux-weight 0.1 \
-  --correction-hidden-feedback --selector-correction-feedback corrected \
-  --no-correction-project-corrected-hidden \
-  --correction-with-markov --correction-markov-gate-bias -2.0 \
-  --no-correction-rollout-metrics --no-correction-base-diagnostics \
-  --dflash-context-residual --dflash-block-position-embedding --dflash-gated-layer-fusion \
-  --dflash2-dynamic-conv --dflash2-conv-kernel-size 2 --dflash2-conv-group-size 16 \
-  --dflash2-candidate-selector --dflash2-selector-rank 256 --dflash2-selector-top-k 16 \
-  --dflash2-selector-greedy --dflash2-selector-loss-weight 0.1 \
   --enable-confidence-head --confidence-head-with-markov \
   --loss-fn '{"ce": 0.1, "tv": 0.9}' \
   --confidence-head-alpha 1.0 --confidence-length-alpha 0.0 \
@@ -116,7 +102,7 @@ TRAIN_CMD=(env -u LOCAL_RANK -u RANK -u WORLD_SIZE \
   --no-ssal-curriculum --ssal-curriculum-start 0.1 --ssal-curriculum-end 0.6 \
   --on-missing generate --on-generate delete)
 if [[ "$RECOMPUTE" == 1 ]]; then
-  # Recompute backbone layers only; keep Correction and the training recipe unchanged.
+  # Recompute the DSpark backbone layers.
   TRAIN_CMD+=(--activation-checkpointing)
 fi
 if [[ "$DSV4_EXTERNAL_ARROW" == 1 ]]; then

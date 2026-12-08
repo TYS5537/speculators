@@ -1,27 +1,19 @@
-"""
-Speculators CLI — unified command-line interface for speculative decoding.
-
-Commands are grouped into two panels:
-- Pipeline: steps in the speculator training workflow
-- Tools: standalone utilities
-"""
+"""DSpark data preparation and training command-line interface."""
 
 from importlib.metadata import version as pkg_version
 
 import typer
 
-from speculators.cli.convert import convert
 from speculators.cli.generate_offline_data import generate_offline_data
 from speculators.cli.prepare_data import prepare_data
 from speculators.cli.regenerate_responses import regenerate_responses
-from speculators.cli.stitch import stitch_command
 from speculators.cli.train import train_command
 
 __all__ = ["app"]
 
 app = typer.Typer(
     name="speculators",
-    help="Speculators - speculative decoding for vLLM",
+    help="DSpark - speculative decoding for vLLM",
     no_args_is_help=True,
 )
 
@@ -44,7 +36,6 @@ def _main(
 
 
 app.command(rich_help_panel="Pipeline")(prepare_data)
-app.command(name="stitch-mtp", rich_help_panel="Pipeline")(stitch_command)
 app.command(rich_help_panel="Pipeline")(generate_offline_data)
 app.command(rich_help_panel="Pipeline")(regenerate_responses)
 app.command(
@@ -57,4 +48,3 @@ app.command(
         "help_option_names": [],
     },
 )(train_command)
-app.command(rich_help_panel="Tools")(convert)

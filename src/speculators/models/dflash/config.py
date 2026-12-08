@@ -13,7 +13,6 @@ __all__ = [
 ]
 
 
-@SpeculatorModelConfig.register("dflash")
 class DFlashSpeculatorConfig(SpeculatorModelConfig):
     """
     Configuration for DFlash speculator with vocabulary mapping.

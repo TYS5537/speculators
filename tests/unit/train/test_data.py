@@ -9,7 +9,6 @@ from datasets import Dataset
 from safetensors.torch import save_file
 
 import speculators.train.data as data_module
-from speculators.models.eagle3.data import shift_batch
 from speculators.train.data import (
     ArrowDataset,
     CollateFn,
@@ -19,44 +18,6 @@ from speculators.train.recovery import (
     RecoveryMetadata,
     SampleUnavailable,
 )
-
-
-def test_shift_batch():
-    """Test shift_batch function."""
-    batch = {
-        "input_ids": torch.tensor([0, 1, 2, 3, 4], dtype=torch.long),
-        "hidden_states": torch.tensor(
-            [
-                [0.0, 0.1, 0.2],
-                [1.0, 1.1, 1.2],
-                [2.0, 2.1, 2.2],
-                [3.0, 3.1, 3.2],
-                [4.0, 4.1, 4.2],
-            ]
-        ),
-        "verifier_last_hidden_states": torch.tensor(
-            [[10.0], [11.0], [12.0], [13.0], [14.0]]
-        ),
-        "loss_mask": torch.tensor([0, 0, 1, 1, 1], dtype=torch.long),
-        "lengths": torch.tensor([5], dtype=torch.long),
-        "position_ids": torch.tensor([0, 1, 2, 3, 4], dtype=torch.long),
-    }
-
-    expected_output = {
-        "input_ids": torch.tensor([1, 2, 3, 4], dtype=torch.long),
-        "hidden_states": torch.tensor(
-            [[0.0, 0.1, 0.2], [1.0, 1.1, 1.2], [2.0, 2.1, 2.2], [3.0, 3.1, 3.2]]
-        ),
-        "verifier_last_hidden_states": torch.tensor([[11.0], [12.0], [13.0], [14.0]]),
-        "loss_mask": torch.tensor([0, 1, 1, 1], dtype=torch.long),
-        "lengths": torch.tensor([4], dtype=torch.long),
-        "position_ids": torch.tensor([1, 2, 3, 4], dtype=torch.long),
-    }
-
-    shifted = shift_batch(batch)
-
-    for key, value in shifted.items():
-        assert torch.allclose(value, expected_output[key])
 
 
 def test_collate_fn_basic():

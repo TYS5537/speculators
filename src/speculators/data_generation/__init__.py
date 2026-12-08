@@ -1,1 +1,1 @@
-"""Data generation utilities for EAGLE-style speculative decoding training."""
+"""Data generation utilities for DSpark speculative decoding training."""

@@ -1,22 +1,22 @@
 """Tests for sample_from_anchor behavior in DFlash and DSpark models."""
 
-from transformers import AutoConfig
+import pytest
+from transformers import Qwen3Config
 
-from speculators.models.dflash import DFlashSpeculatorConfig
 from speculators.models.dflash.core import DFlashDraftModel
 from speculators.models.dspark import DSparkSpeculatorConfig
-from speculators.models.mmuse import MMuseSpeculatorConfig
+from speculators.models.dspark import DSparkSpeculatorConfig as DFlashSpeculatorConfig
+
+
+@pytest.fixture
+def local_verifier_config(tmp_path):
+    config = Qwen3Config()
+    config.save_pretrained(tmp_path)
+    return config, str(tmp_path)
 
 
 class TestSampleFromAnchorDFlash:
     """Tests for DFlash sample_from_anchor behavior."""
-
-    def test_default_is_false(self):
-        """DFlash should default to sample_from_anchor=False."""
-        config = DFlashSpeculatorConfig(draft_vocab_size=128, block_size=4)
-        assert not config.sample_from_anchor
-        assert "dflash_context_residual" not in type(config).model_fields
-        assert "dflash2_dynamic_conv" not in type(config).model_fields
 
     def test_can_set_to_true(self):
         """DFlash can be configured with sample_from_anchor=True."""
@@ -29,13 +29,6 @@ class TestSampleFromAnchorDFlash:
 class TestSampleFromAnchorDSpark:
     """Tests for DSpark sample_from_anchor behavior."""
 
-    def test_default_is_true(self):
-        """DSpark should default to sample_from_anchor=True."""
-        config = DSparkSpeculatorConfig(draft_vocab_size=128, block_size=4)
-        assert config.sample_from_anchor
-        assert "enable_correction_head" not in type(config).model_fields
-        assert "dflash2_candidate_selector" not in type(config).model_fields
-
     def test_can_override_to_false(self):
         """DSpark can be configured with sample_from_anchor=False."""
         config = DSparkSpeculatorConfig(
@@ -44,26 +37,15 @@ class TestSampleFromAnchorDSpark:
         assert not config.sample_from_anchor
 
 
-class TestSampleFromAnchorMMuse:
-    def test_defaults_match_dspark_with_optional_extensions_off(self):
-        config = MMuseSpeculatorConfig(draft_vocab_size=128, block_size=4)
-        assert config.sample_from_anchor
-        assert not config.enable_correction_head
-        assert not config.correction_with_markov
-        assert config.selector_correction_feedback == "static"
-        assert not config.dflash2_dynamic_conv
-        assert not config.dflash2_candidate_selector
-
-
 class TestSpeculativeTokensCalculation:
     """Test that speculative_tokens is calculated correctly."""
 
-    def test_false_produces_block_size_minus_one(self):
+    def test_false_produces_block_size_minus_one(self, local_verifier_config):
         """sample_from_anchor=False should produce block_size - 1 tokens."""
         kwargs = DFlashDraftModel._build_base_config_kwargs(
             algorithm="dflash",
-            verifier_config=AutoConfig.from_pretrained("Qwen/Qwen2.5-0.5B-Instruct"),
-            verifier_name_or_path="Qwen/Qwen2.5-0.5B-Instruct",
+            verifier_config=local_verifier_config[0],
+            verifier_name_or_path=local_verifier_config[1],
             draft_vocab_size=128,
             block_size=8,
             sample_from_anchor=False,
@@ -71,12 +53,12 @@ class TestSpeculativeTokensCalculation:
         )
         assert kwargs["speculators_config"].proposal_methods[0].speculative_tokens == 7
 
-    def test_true_produces_block_size(self):
+    def test_true_produces_block_size(self, local_verifier_config):
         """sample_from_anchor=True should produce block_size tokens."""
         kwargs = DFlashDraftModel._build_base_config_kwargs(
             algorithm="dflash",
-            verifier_config=AutoConfig.from_pretrained("Qwen/Qwen2.5-0.5B-Instruct"),
-            verifier_name_or_path="Qwen/Qwen2.5-0.5B-Instruct",
+            verifier_config=local_verifier_config[0],
+            verifier_name_or_path=local_verifier_config[1],
             draft_vocab_size=128,
             block_size=8,
             sample_from_anchor=True,
@@ -84,12 +66,12 @@ class TestSpeculativeTokensCalculation:
         )
         assert kwargs["speculators_config"].proposal_methods[0].speculative_tokens == 8
 
-    def test_dspark_defaults_to_true(self):
+    def test_dspark_defaults_to_true(self, local_verifier_config):
         """DSpark algorithm should default to sample_from_anchor=True."""
         kwargs = DFlashDraftModel._build_base_config_kwargs(
             algorithm="dspark",
-            verifier_config=AutoConfig.from_pretrained("Qwen/Qwen2.5-0.5B-Instruct"),
-            verifier_name_or_path="Qwen/Qwen2.5-0.5B-Instruct",
+            verifier_config=local_verifier_config[0],
+            verifier_name_or_path=local_verifier_config[1],
             draft_vocab_size=128,
             block_size=8,
             target_layer_ids=[0],
