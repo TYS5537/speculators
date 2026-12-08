@@ -18,6 +18,7 @@ export GLOO_SOCKET_IFNAME=lo
 
 # ============ Configuration ============
 MODEL="../../Qwen3-4B"
+DRAFT_MODEL="${DRAFT_MODEL:-}"  # Optional compatible DSpark checkpoint, including bs7.
 DATA_PATH="../../datasets/open_perfectblend_qwen3_4b_700k"
 OUTPUT_DIR="./output/qwen3_4b_dspark_bs15"
 RUN_NAME="dspark_bs15"
@@ -43,7 +44,20 @@ DRAFT_ATTN_IMPL="sdpa"
 MARKOV_RANK=256
 MARKOV_HEAD_TYPE="vanilla"
 LOSS_FN='{"ce": 0.1, "tv": 0.9}'
-LOSS_CHUNK_SIZE="${LOSS_CHUNK_SIZE:-128}"
+LOSS_CHUNK_SIZE="${LOSS_CHUNK_SIZE:-512}"
+
+# Model architecture comes from the checkpoint when finetuning existing weights.
+if [[ -n "$DRAFT_MODEL" ]]; then
+    MODEL_INIT_ARGS=(--from-pretrained "$DRAFT_MODEL")
+else
+    MODEL_INIT_ARGS=(
+        --num-layers "$NUM_LAYERS"
+        --target-layer-ids "${TARGET_LAYER_IDS[@]}"
+        --full-attention-indices "${FULL_ATTENTION_INDICES[@]}"
+        --markov-rank "$MARKOV_RANK" --markov-head-type "$MARKOV_HEAD_TYPE"
+        --enable-confidence-head --confidence-head-with-markov
+    )
+fi
 
 # ============ Launch ============
 # Fresh-run comparisons: never resume a different optimizer's state.
@@ -91,11 +105,7 @@ nohup env ASCEND_RT_VISIBLE_DEVICES="$TRAIN_NPUS" torchrun \
     --seed "$SEED" --epochs "$EPOCHS" --logger "$LOGGER" \
     --total-seq-len "$SEQ_LENGTH" --speculator-type dspark \
     --block-size "$BLOCK_SIZE" --max-anchors "$MAX_ANCHORS" \
-    --num-layers "$NUM_LAYERS" --draft-attn-impl "$DRAFT_ATTN_IMPL" \
-    --target-layer-ids "${TARGET_LAYER_IDS[@]}" \
-    --full-attention-indices "${FULL_ATTENTION_INDICES[@]}" \
-    --markov-rank "$MARKOV_RANK" --markov-head-type "$MARKOV_HEAD_TYPE" \
-    --enable-confidence-head --confidence-head-with-markov \
+    "${MODEL_INIT_ARGS[@]}" --draft-attn-impl "$DRAFT_ATTN_IMPL" \
     --loss-fn "$LOSS_FN" \
     --confidence-head-alpha 1.0 \
     --on-missing generate --on-generate delete \

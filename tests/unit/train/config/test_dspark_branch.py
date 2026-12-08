@@ -22,7 +22,7 @@ def test_bs15_script_resolves_without_changing_recipe():
         assert values["block_size"] == 15
         assert values["num_layers"] == 5
         assert values["max_anchors"] == 512
-        assert values["loss_chunk_size"] == 128
+        assert values["loss_chunk_size"] == 512
         assert values["activation_checkpointing"] is True
         assert values["lr"] == pytest.approx(6e-4)
         loss = values["loss_fn"]
@@ -31,6 +31,21 @@ def test_bs15_script_resolves_without_changing_recipe():
             "tv": 0.9,
         }
     assert typed["dflash_decay_gamma"] == 15
+
+
+def test_bs7_finetune_script_resolves_in_both_clis():
+    args = training_arguments(draft_model="/models/dspark bs7")
+    typed = TrainConfig.resolve(args).flatten()
+    legacy_args = list(args)
+    for option in ("--training-recipe", "--loss-implementation"):
+        index = legacy_args.index(option)
+        del legacy_args[index : index + 2]
+    legacy = vars(legacy_cli.parse_train_args(legacy_args))
+    for values in (typed, legacy):
+        assert values["from_pretrained"] == "/models/dspark bs7"
+        assert values["block_size"] == 15
+        assert values["dflash_decay_gamma"] == 15
+        assert values["no_resume_from_checkpoint"] is True
 
 
 @pytest.mark.parametrize("size", [0, 1, 128, 129])

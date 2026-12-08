@@ -26,7 +26,9 @@ TRAINERS = ("train_dspark.sh",)
 LAUNCH_MARKER = "# ============ Launch ============"
 
 
-def training_arguments(name="train_dspark.sh", *, loss_chunk_size=None):
+def training_arguments(
+    name="train_dspark.sh", *, loss_chunk_size=None, draft_model=None
+):
     if not BASH:
         raise unittest.SkipTest("Bash required")
     source = (RECIPES / name).read_text(encoding="utf-8")
@@ -44,6 +46,9 @@ def training_arguments(name="train_dspark.sh", *, loss_chunk_size=None):
     capture = "\ncapture() { printf '%s\\0' \"$@\"; }\ncapture " + command
     env = dict(os.environ)
     env.pop("LOSS_CHUNK_SIZE", None)
+    env.pop("DRAFT_MODEL", None)
+    if draft_model is not None:
+        env["DRAFT_MODEL"] = str(draft_model)
     if loss_chunk_size is not None:
         env["LOSS_CHUNK_SIZE"] = str(loss_chunk_size)
     result = subprocess.run(
@@ -70,12 +75,30 @@ class DSparkLauncherTests(unittest.TestCase):
             "--epochs": "5",
             "--lr": "6e-4",
             "--optimizer": "adamw",
-            "--loss-chunk-size": "128",
+            "--loss-chunk-size": "512",
         }
         for option, value in expected.items():
             self.assertEqual(args[args.index(option) + 1], value)
         self.assertIn("--no-resume-from-checkpoint", args)
         self.assertIn("--activation-checkpointing", args)
+
+    def test_pretrained_command_keeps_bs15_and_inherits_checkpoint_architecture(self):
+        args = training_arguments(draft_model="/models/dspark bs7")
+        self.assertEqual(
+            args[args.index("--from-pretrained") + 1], "/models/dspark bs7"
+        )
+        self.assertEqual(args[args.index("--block-size") + 1], "15")
+        self.assertIn("--no-resume-from-checkpoint", args)
+        for option in (
+            "--num-layers",
+            "--full-attention-indices",
+            "--target-layer-ids",
+            "--markov-rank",
+            "--markov-head-type",
+            "--enable-confidence-head",
+            "--confidence-head-with-markov",
+        ):
+            self.assertNotIn(option, args)
 
     def test_chunk_budget_override_preserves_decoder_checkpointing(self):
         for value in (0, 64, 129):

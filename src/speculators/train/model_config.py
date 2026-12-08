@@ -17,7 +17,8 @@ DECODER_SHAPING_FLAGS: dict[str, str] = {
 
 # Model-config options that would otherwise be silently ignored when a complete
 # checkpoint is restored via --from-pretrained. These change parameter shapes or
-# learned proposal semantics and therefore must match the checkpoint.
+# learned proposal semantics and therefore must match the checkpoint. Block size
+# alone may change for an explicit weights-only finetune (no optimizer resume).
 PRETRAINED_MODEL_CONFIG_FLAGS: dict[str, str] = {
     "target_hidden_state_format": "--target-hidden-state-format",
     "block_size": "--block-size",
@@ -54,6 +55,20 @@ def plan_pretrained_config_overrides(
             continue
         if cli_value == checkpoint_value:
             continue
+        if dest == "block_size" and getattr(args, "no_resume_from_checkpoint", False):
+            if (
+                not isinstance(cli_value, int)
+                or isinstance(cli_value, bool)
+                or cli_value <= 0
+            ):
+                raise ValueError("--block-size must be a positive integer")
+            if not getattr(config, "sample_from_anchor", True) and cli_value <= 1:
+                raise ValueError(
+                    "--block-size must be at least 2 when sample_from_anchor=False"
+                )
+            # DSpark shares all learned parameters across draft positions. The
+            # new length changes masks and training blocks, not parameter shapes.
+            continue
         incompatible.append(f"{flag}={cli_value!r} (checkpoint: {checkpoint_value!r})")
 
     if incompatible:
@@ -61,7 +76,8 @@ def plan_pretrained_config_overrides(
             "--from-pretrained cannot change checkpoint architecture or learned "
             f"proposal semantics: {', '.join(incompatible)}. Remove the conflicting "
             "option(s), use matching values, or start a fresh model without "
-            "--from-pretrained."
+            "--from-pretrained. To finetune at a different --block-size, use "
+            "--no-resume-from-checkpoint and a new --save-path."
         )
     return inherited_args
 
@@ -75,6 +91,25 @@ def reconcile_pretrained_config_args(
     """Validate the checkpoint/CLI merge, then inherit saved model options."""
     provided = set(getattr(args, "_provided_model_config_dests", set()))
     inherited_args = plan_pretrained_config_overrides(args, config, provided)
+
+    # Validate every option before mutating the config. Constructing the model
+    # with this value keeps self.block_size, masks and the saved config aligned.
+    if "block_size" in provided and args.block_size != config.block_size:
+        logger.info(
+            "Finetuning pretrained DSpark weights with block size %s -> %s; "
+            "optimizer and scheduler start fresh.",
+            config.block_size,
+            args.block_size,
+        )
+        config.block_size = args.block_size
+        speculators_config = getattr(config, "speculators_config", None)
+        if speculators_config is not None:
+            speculative_tokens = args.block_size - (
+                not getattr(config, "sample_from_anchor", True)
+            )
+            for proposal in speculators_config.proposal_methods:
+                if hasattr(proposal, "speculative_tokens"):
+                    proposal.speculative_tokens = speculative_tokens
 
     for dest, value in inherited_args.items():
         setattr(args, dest, value)
