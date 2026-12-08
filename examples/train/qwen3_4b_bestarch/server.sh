@@ -23,7 +23,7 @@ TARGET_LAYER_IDS=(1 9 17 25 33)
 VLLM_NPUS="0,1"
 VLLM_EXTRA_ARGS=(--data-parallel-size 2)
 SERVER_READY_TIMEOUT=600
-SERVER_PROVENANCE_DIR="./output/qwen3_4b_dspark_bs15/server/$(date +%Y%m%d_%H%M%S)_$$"
+SERVER_PROVENANCE_DIR="./output/qwen3_4b_dspark_bs15_2stage/server/$(date +%Y%m%d_%H%M%S)_$$"
 
 # ============ Launch ============
 if [[ ! "$SERVER_READY_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then

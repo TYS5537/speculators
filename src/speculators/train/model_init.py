@@ -121,13 +121,22 @@ def build_draft_model(
         reconcile_pretrained_config_args(args, config, logger=logger)
         # HF does not serialize its runtime attention backend.
         config.transformer_layer_config._attn_implementation = args.draft_attn_impl  # noqa: SLF001
-        return model_class.from_pretrained(
+        # Match scratch training: keep parameters, gradients and new AdamW
+        # states in FP32. A BF16 checkpoint must not silently change optimizer
+        # precision; the trainer controls forward precision through autocast.
+        model = model_class.from_pretrained(
             args.from_pretrained,
             config=config,
+            dtype=torch.float32,
             t2d=t2d,
             d2t=d2t,
             verifier=args.verifier_name_or_path,
         )
+        logger.info(
+            "Loaded pretrained draft for training with FP32 parameters; "
+            "forward autocast follows --hidden-states-dtype."
+        )
+        return model
 
     if args.draft_config:
         transformer_layer_config = load_draft_transformer_layer_config(

@@ -20,10 +20,17 @@ def test_bs15_script_resolves_without_changing_recipe():
     for values in (typed, legacy):
         assert values["speculator_type"] == "dspark"
         assert values["block_size"] == 15
-        assert values["num_layers"] == 5
         assert values["max_anchors"] == 512
-        assert values["loss_chunk_size"] == 512
-        assert values["activation_checkpointing"] is True
+        assert values["loss_chunk_size"] == 0
+        assert values["activation_checkpointing"] is False
+        assert values["hidden_states_dtype"] == "bfloat16"
+        assert values["from_pretrained"] == (
+            "/mnt/s00969542/Dspark_next/speculators/output/"
+            "dspark_qwen3_4b_perfectblend_ascend_dspark_wholevocab/checkpoints/4"
+        )
+        assert values["save_path"] == "./output/qwen3_4b_dspark_bs15_2stage/checkpoints"
+        assert values["run_name"] == "dspark_bs15_2stage"
+        assert values["no_resume_from_checkpoint"] is True
         assert values["lr"] == pytest.approx(6e-4)
         loss = values["loss_fn"]
         assert (json.loads(loss) if isinstance(loss, str) else loss) == {

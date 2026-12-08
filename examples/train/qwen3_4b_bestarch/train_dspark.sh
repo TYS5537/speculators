@@ -1,5 +1,5 @@
 #!/bin/bash
-# DSpark: AdamW, paper LR/decay/schedule, and full attention.
+# DSpark: bs7-to-bs15 finetuning with AdamW and BF16 autocast.
 # Run from the repository root. Edit this file directly; no shared settings.
 set -euo pipefail
 
@@ -18,10 +18,10 @@ export GLOO_SOCKET_IFNAME=lo
 
 # ============ Configuration ============
 MODEL="../../Qwen3-4B"
-DRAFT_MODEL="${DRAFT_MODEL:-}"  # Optional compatible DSpark checkpoint, including bs7.
+DRAFT_MODEL="${DRAFT_MODEL:-/mnt/s00969542/Dspark_next/speculators/output/dspark_qwen3_4b_perfectblend_ascend_dspark_wholevocab/checkpoints/4}"
 DATA_PATH="../../datasets/open_perfectblend_qwen3_4b_700k"
-OUTPUT_DIR="./output/qwen3_4b_dspark_bs15"
-RUN_NAME="dspark_bs15"
+OUTPUT_DIR="./output/qwen3_4b_dspark_bs15_2stage"
+RUN_NAME="dspark_bs15_2stage"
 VLLM_PORT=8001
 VLLM_ENDPOINT="http://127.0.0.1:${VLLM_PORT}/v1"
 TRAIN_NPUS="2,3,4,5,6,7"
@@ -44,7 +44,7 @@ DRAFT_ATTN_IMPL="sdpa"
 MARKOV_RANK=256
 MARKOV_HEAD_TYPE="vanilla"
 LOSS_FN='{"ce": 0.1, "tv": 0.9}'
-LOSS_CHUNK_SIZE="${LOSS_CHUNK_SIZE:-512}"
+LOSS_CHUNK_SIZE="${LOSS_CHUNK_SIZE:-0}"
 
 # Model architecture comes from the checkpoint when finetuning existing weights.
 if [[ -n "$DRAFT_MODEL" ]]; then
@@ -92,7 +92,7 @@ nohup env ASCEND_RT_VISIBLE_DEVICES="$TRAIN_NPUS" torchrun \
     --training-recipe legacy \
     --loss-implementation legacy \
     --loss-chunk-size "$LOSS_CHUNK_SIZE" \
-    --activation-checkpointing \
+    --hidden-states-dtype bfloat16 \
     --optimizer adamw \
     --lr "$LR" --weight-decay "$WEIGHT_DECAY" \
     --scheduler-type "$SCHEDULER_TYPE" --scheduler-warmup-ratio "$WARMUP_RATIO" \

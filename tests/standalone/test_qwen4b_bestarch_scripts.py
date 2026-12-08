@@ -71,16 +71,23 @@ class DSparkLauncherTests(unittest.TestCase):
             "--speculator-type": "dspark",
             "--block-size": "15",
             "--max-anchors": "512",
-            "--num-layers": "5",
             "--epochs": "5",
             "--lr": "6e-4",
             "--optimizer": "adamw",
-            "--loss-chunk-size": "512",
+            "--loss-chunk-size": "0",
+            "--hidden-states-dtype": "bfloat16",
+            "--from-pretrained": (
+                "/mnt/s00969542/Dspark_next/speculators/output/"
+                "dspark_qwen3_4b_perfectblend_ascend_dspark_wholevocab/checkpoints/4"
+            ),
+            "--save-path": "./output/qwen3_4b_dspark_bs15_2stage/checkpoints",
+            "--log-dir": "./output/qwen3_4b_dspark_bs15_2stage/tensorboard",
+            "--run-name": "dspark_bs15_2stage",
         }
         for option, value in expected.items():
             self.assertEqual(args[args.index(option) + 1], value)
         self.assertIn("--no-resume-from-checkpoint", args)
-        self.assertIn("--activation-checkpointing", args)
+        self.assertNotIn("--activation-checkpointing", args)
 
     def test_pretrained_command_keeps_bs15_and_inherits_checkpoint_architecture(self):
         args = training_arguments(draft_model="/models/dspark bs7")
@@ -100,12 +107,12 @@ class DSparkLauncherTests(unittest.TestCase):
         ):
             self.assertNotIn(option, args)
 
-    def test_chunk_budget_override_preserves_decoder_checkpointing(self):
+    def test_chunk_budget_override_keeps_decoder_checkpointing_off(self):
         for value in (0, 64, 129):
             with self.subTest(value=value):
                 args = training_arguments(loss_chunk_size=value)
                 self.assertEqual(args[args.index("--loss-chunk-size") + 1], str(value))
-                self.assertIn("--activation-checkpointing", args)
+                self.assertNotIn("--activation-checkpointing", args)
 
     def test_launchers_resolve_checkout_and_override_stale_pythonpath(self):
         for name in (*TRAINERS, "server.sh"):
@@ -138,6 +145,10 @@ class DSparkLauncherTests(unittest.TestCase):
     def test_server_records_provenance(self):
         source = (RECIPES / "server.sh").read_text(encoding="utf-8")
         self.assertIn('--provenance-dir "$SERVER_PROVENANCE_DIR"', source)
+        self.assertIn(
+            'SERVER_PROVENANCE_DIR="./output/qwen3_4b_dspark_bs15_2stage/server/',
+            source,
+        )
 
 
 if __name__ == "__main__":

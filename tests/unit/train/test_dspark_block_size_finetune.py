@@ -1,11 +1,12 @@
 """Changing DSpark block length for a new run preserves pretrained parameters."""
 
 import argparse
+import hashlib
 import logging
 
 import pytest
 import torch
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 from transformers import Qwen3Config
 
 from speculators import (
@@ -163,17 +164,28 @@ def test_typed_config_preserves_explicit_block_size_and_new_run_flag():
     assert args.markov_rank == saved.markov_rank == 4
 
 
+def _checkpoint_digests(directory):
+    return {
+        str(path.relative_to(directory)): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in directory.rglob("*")
+        if path.is_file()
+    }
+
+
 @pytest.mark.parametrize("draft_vocab_size", [16, 32])
-def test_real_bs7_checkpoint_finetunes_as_bs15_and_reloads(tmp_path, draft_vocab_size):
+@pytest.mark.parametrize("checkpoint_dtype", [torch.float32, torch.bfloat16])
+def test_real_bs7_checkpoint_finetunes_as_bs15_and_reloads(
+    tmp_path, draft_vocab_size, checkpoint_dtype
+):
     torch.manual_seed(64)
     verifier = tmp_path / "verifier"
     source_config = _config(verifier, draft_vocab_size)
     source_config.transformer_layer_config.save_pretrained(verifier)
     save_file(
         {
-            "model.embed_tokens.weight": torch.randn(32, 16),
-            "lm_head.weight": torch.randn(32, 16),
-            "model.norm.weight": torch.ones(16),
+            "model.embed_tokens.weight": torch.randn(32, 16).to(checkpoint_dtype),
+            "lm_head.weight": torch.randn(32, 16).to(checkpoint_dtype),
+            "model.norm.weight": torch.ones(16).to(checkpoint_dtype),
         },
         verifier / "model.safetensors",
     )
@@ -182,8 +194,18 @@ def test_real_bs7_checkpoint_finetunes_as_bs15_and_reloads(tmp_path, draft_vocab
     d2t = torch.zeros(draft_vocab_size, dtype=torch.long) if t2d is not None else None
     source.load_vocab_mappings(t2d, d2t)
     source.load_verifier_weights()
+    source.to(dtype=checkpoint_dtype)
     checkpoint = tmp_path / "checkpoint-bs7"
     source.save_pretrained(checkpoint)
+    source_digests = _checkpoint_digests(checkpoint)
+    stored = load_file(checkpoint / "model.safetensors")
+    assert stored["markov_head.markov_w2.weight"].dtype == checkpoint_dtype
+    assert stored["confidence_head.proj.weight"].dtype == checkpoint_dtype
+    assert all(
+        value.dtype == checkpoint_dtype
+        for value in stored.values()
+        if value.is_floating_point()
+    )
     assert (
         SpeculatorModelConfig.from_pretrained(
             checkpoint, local_files_only=True
@@ -200,9 +222,14 @@ def test_real_bs7_checkpoint_finetunes_as_bs15_and_reloads(tmp_path, draft_vocab
     assert model.config.speculators_config.proposal_methods[0].speculative_tokens == 15
     assert source.state_dict().keys() == model.state_dict().keys()
     for name, value in source.state_dict().items():
+        expected = value.float() if value.is_floating_point() else value
         torch.testing.assert_close(
-            model.state_dict()[name], value, rtol=0, atol=0, msg=name
+            model.state_dict()[name], expected, rtol=0, atol=0, msg=name
         )
+    assert all(parameter.dtype == torch.float32 for parameter in model.parameters())
+    for head in (model.markov_head, model.confidence_head):
+        assert head is not None
+        assert all(parameter.requires_grad for parameter in head.parameters())
     # The source checkpoint is an immutable initializer, not a resumed run.
     assert (
         SpeculatorModelConfig.from_pretrained(
@@ -223,9 +250,26 @@ def test_real_bs7_checkpoint_finetunes_as_bs15_and_reloads(tmp_path, draft_vocab
         "loss_config": resolve_loss_config('{"ce": 0.1, "tv": 0.9}', "eager"),
     }
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
-    _, loss, _ = model(**batch)
+    confidence_output_dtypes = []
+    handle = model.confidence_head.register_forward_hook(
+        lambda _module, _args, output: confidence_output_dtypes.append(output.dtype)
+    )
+    try:
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            _, loss, _ = model(**batch)
+    finally:
+        handle.remove()
+    assert confidence_output_dtypes == [torch.bfloat16]
     assert torch.isfinite(loss)
     loss.backward()
+    trainable_parameters = {
+        name: parameter
+        for name, parameter in model.named_parameters()
+        if parameter.requires_grad
+    }
+    for name, parameter in trainable_parameters.items():
+        assert parameter.grad is not None, name
+        assert parameter.grad.dtype == torch.float32, name
     for prefix in ("layers.", "markov_head.", "confidence_head."):
         gradients = [
             parameter.grad
@@ -236,6 +280,11 @@ def test_real_bs7_checkpoint_finetunes_as_bs15_and_reloads(tmp_path, draft_vocab
         assert all(torch.isfinite(grad).all() for grad in gradients), prefix
         assert any(grad.abs().sum() > 0 for grad in gradients), prefix
     optimizer.step()
+    for name, parameter in trainable_parameters.items():
+        state = optimizer.state[parameter]
+        for moment in ("exp_avg", "exp_avg_sq"):
+            assert state[moment].dtype == torch.float32, (name, moment)
+            assert torch.isfinite(state[moment]).all(), (name, moment)
     assert any(
         not torch.equal(value, source.state_dict()[name])
         for name, value in model.state_dict().items()
@@ -265,6 +314,7 @@ def test_real_bs7_checkpoint_finetunes_as_bs15_and_reloads(tmp_path, draft_vocab
         torch.manual_seed(19)
         actual = restored(**batch)[1]
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert _checkpoint_digests(checkpoint) == source_digests
 
 
 def test_context_only_anchor_keeps_its_semantics_when_resizing_blocks():
