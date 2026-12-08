@@ -8,4 +8,4 @@ bash examples/train/qwen3_4b_bestarch/server.sh
 bash examples/train/qwen3_4b_bestarch/train_dspark.sh
 ```
 
-This preset uses block size 15, 512 anchors, five layers, ten epochs and AdamW LR 6e-4. Outputs use `output/qwen3_4b_bestarch/dspark_bs15`. Keep the server and training provenance with results. See the [CLI](../../cli/train.md) for custom YAML runs.
+This preset uses block size 15, 512 anchors, five layers, five epochs and AdamW LR 6e-4. Outputs use `output/qwen3_4b_dspark_bs15`. Keep the server and training provenance with results. See the [CLI](../../cli/train.md) for custom YAML runs.

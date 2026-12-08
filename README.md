@@ -17,9 +17,9 @@ bash examples/train/qwen3_4b_bestarch/server.sh
 bash examples/train/qwen3_4b_bestarch/train_dspark.sh
 ```
 
-The preset uses Qwen3-4B, the prepared 700k dataset, block size 15, 512 anchors, five full-attention draft layers, sequence length 3072 and ten epochs. AdamW uses LR 6e-4, zero weight decay, cosine scheduling and 4% warmup. The main loss is 0.1 CE + 0.9 TV. Target NPUs are 0–1 and training NPUs are 2–7; the target endpoint is port 8001.
+The preset uses Qwen3-4B, the prepared 700k dataset, block size 15, 512 anchors, five full-attention draft layers, sequence length 3072 and five epochs. AdamW uses LR 6e-4, zero weight decay, cosine scheduling and 4% warmup. The main loss is 0.1 CE + 0.9 TV. Target NPUs are 0–1 and training NPUs are 2–7; the target endpoint is port 8001.
 
-The launchers resolve this checkout and explicitly set its source paths before Python runs. Settings are literal assignments inside each script. The trainer launches in the background and refuses an existing checkpoint/PID directory. Outputs go to `output/qwen3_4b_bestarch/dspark_bs15`. Model weights and prepared data are external inputs, not included in Git.
+The launchers resolve this checkout and explicitly set its source paths before Python runs. Settings are literal assignments inside each script. The trainer launches in the background and refuses an existing checkpoint/PID directory. Outputs go to `output/qwen3_4b_dspark_bs15`. Model weights and prepared data are external inputs, not included in Git.
 
 ## Included workflows
 

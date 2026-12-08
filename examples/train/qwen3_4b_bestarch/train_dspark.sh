@@ -19,7 +19,7 @@ export GLOO_SOCKET_IFNAME=lo
 # ============ Configuration ============
 MODEL="../../Qwen3-4B"
 DATA_PATH="../../datasets/open_perfectblend_qwen3_4b_700k"
-OUTPUT_DIR="./output/qwen3_4b_bestarch/dspark_bs15"
+OUTPUT_DIR="./output/qwen3_4b_dspark_bs15"
 RUN_NAME="dspark_bs15"
 VLLM_PORT=8001
 VLLM_ENDPOINT="http://127.0.0.1:${VLLM_PORT}/v1"
@@ -27,7 +27,7 @@ TRAIN_NPUS="2,3,4,5,6,7"
 NUM_TRAIN_NPUS=6  # Must match the number of devices in TRAIN_NPUS.
 
 SEQ_LENGTH=3072
-EPOCHS=10
+EPOCHS=5
 SEED=42
 LOGGER="tensorboard"
 LR=6e-4

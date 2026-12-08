@@ -67,7 +67,7 @@ class DSparkLauncherTests(unittest.TestCase):
             "--block-size": "15",
             "--max-anchors": "512",
             "--num-layers": "5",
-            "--epochs": "10",
+            "--epochs": "5",
             "--lr": "6e-4",
             "--optimizer": "adamw",
             "--loss-chunk-size": "128",
