@@ -144,6 +144,8 @@ def test_baseline_uses_paper_adamw_without_changing_local_data_and_losses():
         for key in baseline
         if baseline[key] != original[key] and key not in metadata | inactive
     } == {
+        "block_size",
+        "dflash_decay_gamma",
         "optimizer",
         "lr",
         "weight_decay",
@@ -162,7 +164,7 @@ def test_baseline_uses_paper_adamw_without_changing_local_data_and_losses():
     assert baseline["total_seq_len"] == 3072
     assert json.loads(baseline["loss_fn"]) == {"ce": 0.1, "tv": 0.9}
     assert baseline["loss_implementation"] == "legacy"
-    assert baseline["dflash_decay_gamma"] == 7
+    assert baseline["block_size"] == baseline["dflash_decay_gamma"] == 15
     assert baseline["noise_std"] == 0.05
     assert baseline["train_data_ratio"] == 0.9
     assert baseline["draft_vocab_size"] is None

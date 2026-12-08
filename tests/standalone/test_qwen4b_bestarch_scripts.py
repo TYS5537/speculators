@@ -495,7 +495,8 @@ nohup() {
         self.assertIn("../../datasets/open_perfectblend_qwen3_4b_700k", command)
         start = command.index("--full-attention-indices") + 1
         self.assertEqual(command[start : start + 5], ["0", "1", "2", "3", "4"])
-        self.assertTrue(any("dspark_custom/checkpoints" in arg for arg in command))
+        self.assertEqual(command[command.index("--block-size") + 1], "15")
+        self.assertIn("./output/qwen3_4b_bestarch/dspark_bs15/checkpoints", command)
         twelve = preview_command(
             TRAINERS[0],
             TRAIN_NPUS=",".join(str(i) for i in range(12)),

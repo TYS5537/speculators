@@ -15,7 +15,7 @@ The defaults are Qwen3-4B, NPUs `0,1`, DP=2, port `8001`, and target layers `1 9
 In the training script you want to run, set `MODEL`, `DATA_PATH`, `OUTPUT_DIR`, `VLLM_ENDPOINT`, `TRAIN_NPUS` and `NUM_TRAIN_NPUS`. Both model and target layers must match the server. The device count is explicit, just like the original script: when changing `TRAIN_NPUS`, change `NUM_TRAIN_NPUS` too. Choose **one**:
 
 ```bash
-# DSpark baseline, AdamW:
+# DSpark, block size 15, AdamW:
 bash examples/train/qwen3_4b_bestarch/train_dspark.sh
 
 # MMuse bestarch, legacy Muon/AdamW grouping:
@@ -132,7 +132,7 @@ The two MMuse commands differ only in `--muon-parameter-policy legacy/upstream` 
 
 ## Preserved local training budget
 
-The DSpark and two MMuse trainers retain `--training-recipe legacy`, `--loss-implementation legacy`, the original prepared 700k dataset, sequence length 3072, ten epochs, seed 42, six training devices, one update per packed batch (no gradient accumulation), 90% training / 10% validation, block size 7, at most 512 anchors, five draft layers, SDPA, rank-256 vanilla Markov, confidence head, CE/TV=0.1/0.9, noise std 0.05, and position weighting `exp(-position/7)`. All five draft layers use full attention. DFlash2's matched budget, CE loss and architecture differences are described below.
+The DSpark and two MMuse trainers retain `--training-recipe legacy`, `--loss-implementation legacy`, the original prepared 700k dataset, sequence length 3072, ten epochs, seed 42, six training devices, one update per packed batch (no gradient accumulation), 90% training / 10% validation, at most 512 anchors, five draft layers, SDPA, rank-256 vanilla Markov, confidence head, CE/TV=0.1/0.9, noise std 0.05, and exponential position weighting. On this branch DSpark uses block size 15 and writes to `./output/qwen3_4b_bestarch/dspark_bs15`. The two local MMuse trainers use block size 7. Each uses its block size as the decay gamma. All five draft layers use full attention. DFlash2's matched budget, CE loss and architecture differences are described below.
 
 There is no fixed global batch of 512 sequences. On six devices the packed text-token capacity is 6 * 3072 = 18,432 per update, including padding capacity but excluding synthetic draft anchor positions. The number of original samples depends on their lengths.
 
@@ -182,7 +182,7 @@ Unset the variable or use `MMUSE_PROFILE_FORWARD=0` for normal training (the def
 
 `train_dflash2.sh` matches `train_dspark.sh` in target server, prepared 700k dataset, six training NPUs, sequence length 3072, ten epochs and seed 42. It also matches AdamW (LR 6e-4, weight decay 0), cosine scheduling with 4% warmup, five full-attention layers, SDPA, 512 anchors and noise std 0.05. The existing trainer clips gradients at 1.0. The legacy recipe and loss implementation remain explicit for Ascend runs.
 
-DFlash2 reserves slot 0 for the verified anchor, so block size 8 proposes seven tokens, matching DSpark's block-7 budget. Fixed exponential decay keeps gamma 7 for the same prediction-position weights. Only the unary objective changes from CE/TV=0.1/0.9 to CE, following the [DFlash paper, Section 4.2](https://arxiv.org/html/2602.06036v1). The paper's six-epoch, block-16 Qwen3 training setup is not adopted here.
+DFlash2 reserves slot 0 for the verified anchor, so block size 8 proposes seven tokens, matching the original block-7 DSpark run. Fixed exponential decay keeps gamma 7 for the same prediction-position weights. Only the unary objective changes from CE/TV=0.1/0.9 to CE, following the [DFlash paper, Section 4.2](https://arxiv.org/html/2602.06036v1). The paper's six-epoch, block-16 Qwen3 training setup is not adopted here.
 
 The model remains DFlash2: convolution uses kernel size 2 and group size 16, and the rank-256 selector reranks 16 candidates. Its additional K-way CE loss keeps the local weight 0.1. The total training loss is unary CE plus 0.1 times selector CE, with position weighting; TV is no longer a training-loss term. TV-based acceptance diagnostics may still be reported. DFlash has no selector, and DFlash2's public article does not specify its training loss, so selector CE/weight 0.1 remain experimental. These are the standalone `--conv-*` / `--selector-*` options, not MMuse's `--dflash2-*` extensions.
 

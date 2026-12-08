@@ -14,7 +14,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def test_dflash2_recipe_matches_dspark_budget_with_ce():
+def test_dflash2_recipe_shares_dspark_training_settings_with_its_own_horizon():
     draft = TrainConfig.resolve(training_arguments(DFLASH2_TRAINER)).flatten()
     baseline = TrainConfig.resolve(training_arguments("train_dspark.sh")).flatten()
     for field in (
@@ -37,11 +37,11 @@ def test_dflash2_recipe_matches_dspark_budget_with_ce():
         "full_attention_indices",
         "draft_attn_impl",
         "noise_std",
-        "dflash_decay_gamma",
     ):
         assert draft[field] == baseline[field], field
     assert draft["speculator_type"] == "dflash2"
-    assert draft["block_size"] == baseline["block_size"] + 1 == 8
+    assert draft["block_size"] == 8
+    assert baseline["block_size"] == baseline["dflash_decay_gamma"] == 15
     assert draft["loss_fn"] == "ce"
     assert draft["per_position_loss_weight"] == "fixed-exp-decay"
     assert draft["dflash_decay_gamma"] == 7.0
