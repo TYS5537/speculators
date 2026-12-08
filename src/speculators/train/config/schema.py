@@ -286,6 +286,13 @@ class GenerationArgs(_Group):
 
 
 class LossArgs(_Group):
+    loss_chunk_size: int = Field(
+        default=128,
+        ge=0,
+        description="DSpark draft positions per checkpointed head/loss chunk. "
+        "Positive values round down to whole blocks, with at least one block; "
+        "0 disables chunking for dense-path diagnostics. Default: 128.",
+    )
     loss_implementation: Literal["legacy", "fused", "eager"] | None = Field(
         default=None,
         description="Loss implementation to use; eager is for compatibility and "

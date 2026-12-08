@@ -22,6 +22,8 @@ def test_bs15_script_resolves_without_changing_recipe():
         assert values["block_size"] == 15
         assert values["num_layers"] == 5
         assert values["max_anchors"] == 512
+        assert values["loss_chunk_size"] == 128
+        assert values["activation_checkpointing"] is True
         assert values["lr"] == pytest.approx(6e-4)
         loss = values["loss_fn"]
         assert (json.loads(loss) if isinstance(loss, str) else loss) == {
@@ -29,6 +31,36 @@ def test_bs15_script_resolves_without_changing_recipe():
             "tv": 0.9,
         }
     assert typed["dflash_decay_gamma"] == 15
+
+
+@pytest.mark.parametrize("size", [0, 1, 128, 129])
+def test_loss_chunk_size_is_available_in_both_clis(size):
+    args = ["--verifier-name-or-path", "dummy", "--loss-chunk-size", str(size)]
+    assert TrainConfig.resolve(args).loss.loss_chunk_size == size
+    assert legacy_cli.parse_train_args(args).loss_chunk_size == size
+
+
+def test_negative_loss_chunk_size_is_rejected_by_both_clis(capsys):
+    args = ["--verifier-name-or-path", "dummy", "--loss-chunk-size", "-1"]
+    for parse in (TrainConfig.resolve, legacy_cli.parse_train_args):
+        with pytest.raises(SystemExit) as exc:
+            parse(args)
+        assert exc.value.code == 2
+        assert "loss" in capsys.readouterr().err
+
+
+def test_loss_chunk_yaml_and_dense_cli_override(tmp_path):
+    path = tmp_path / "chunked.yaml"
+    path.write_text(
+        "train:\n  verifier:\n    verifier_name_or_path: dummy\n"
+        "  loss:\n    loss_chunk_size: 64\n",
+        encoding="utf-8",
+    )
+    assert TrainConfig.resolve(["--config", str(path)]).loss.loss_chunk_size == 64
+    cfg = TrainConfig.resolve(["--config", str(path), "--loss-chunk-size", "0"])
+    assert cfg.loss.loss_chunk_size == 0
+    path.write_text(cfg.dump_yaml(), encoding="utf-8")
+    assert TrainConfig.resolve(["--config", str(path)]).flatten() == cfg.flatten()
 
 
 def test_dspark_config_round_trip(tmp_path):

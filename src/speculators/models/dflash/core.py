@@ -478,6 +478,7 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         position_ids: torch.Tensor | None = None,  # [1, total_seq_len]
         *,
         project_logits: bool = True,
+        project_targets: bool = True,
         **kwargs,
     ):
         """Run the anchored-block draft transformer and optionally project logits.
@@ -486,8 +487,10 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         anchored_block_indices, target_log_normalizer, target_argmax_ids)``.
         The last two entries are only needed with a pruned vocabulary; otherwise
         they are ``None``. ``logits`` is ``None`` when
-        ``project_logits=False`` so DSpark can correct hidden states before the
-        single draft-vocabulary projection.
+        ``project_logits=False``. With ``project_targets=False``, the third
+        result is aligned, normalized teacher hidden states instead of logits,
+        and both target statistics are ``None``. DSpark then projects both
+        vocabularies inside its checkpointed loss chunks.
         """
         device = hidden_states.device
         total_seq_len = hidden_states.shape[1]
@@ -548,22 +551,27 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
                     self.verifier_norm.weight.dtype
                 )
             )
-            if self.use_draft_vocab:
-                if self.d2t is None:
-                    raise RuntimeError(
-                        "Pruned target statistics require vocabulary mappings"
-                    )
-                draft_token_ids = self.d2t + torch.arange(
-                    self.draft_vocab_size, device=self.d2t.device
-                )
-                verifier_logits, target_log_normalizer, target_argmax_ids = (
-                    project_target_distribution(
-                        verifier_pre_lm_hidden, self.verifier_lm_head, draft_token_ids
-                    )
-                )
+            if not project_targets:
+                targets = verifier_pre_lm_hidden
             else:
-                verifier_logits = self.verifier_lm_head(verifier_pre_lm_hidden)
-            targets = verifier_logits
+                if self.use_draft_vocab:
+                    if self.d2t is None:
+                        raise RuntimeError(
+                            "Pruned target statistics require vocabulary mappings"
+                        )
+                    draft_token_ids = self.d2t + torch.arange(
+                        self.draft_vocab_size, device=self.d2t.device
+                    )
+                    verifier_logits, target_log_normalizer, target_argmax_ids = (
+                        project_target_distribution(
+                            verifier_pre_lm_hidden,
+                            self.verifier_lm_head,
+                            draft_token_ids,
+                        )
+                    )
+                else:
+                    verifier_logits = self.verifier_lm_head(verifier_pre_lm_hidden)
+                targets = verifier_logits
 
         for layer_idx, layer in enumerate(self.layers):
             layer_kwargs = dict(

@@ -72,6 +72,7 @@ _LEGACY_FIELDS = [
     "t2d_path",
     "mask_token_id",
     "loss_fn",
+    "loss_chunk_size",
     "seed",
     "hidden_states_dtype",
     "deterministic_cuda",
@@ -219,6 +220,8 @@ def _validate_training_args(
         parser.error("This branch supports --speculator-type dspark only")
     if args.max_anchors < 0:
         parser.error("--max-anchors must be nonnegative")
+    if args.loss_chunk_size < 0:
+        parser.error("--loss-chunk-size must be nonnegative")
     resolve_loss_config(args.loss_fn)
     if args.per_position_loss_weight == "dpace":
         if args.loss_fn != "ce":

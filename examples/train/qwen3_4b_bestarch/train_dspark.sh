@@ -43,6 +43,7 @@ DRAFT_ATTN_IMPL="sdpa"
 MARKOV_RANK=256
 MARKOV_HEAD_TYPE="vanilla"
 LOSS_FN='{"ce": 0.1, "tv": 0.9}'
+LOSS_CHUNK_SIZE="${LOSS_CHUNK_SIZE:-128}"
 
 # ============ Launch ============
 # Fresh-run comparisons: never resume a different optimizer's state.
@@ -76,6 +77,8 @@ nohup env ASCEND_RT_VISIBLE_DEVICES="$TRAIN_NPUS" torchrun \
     -m speculators.train \
     --training-recipe legacy \
     --loss-implementation legacy \
+    --loss-chunk-size "$LOSS_CHUNK_SIZE" \
+    --activation-checkpointing \
     --optimizer adamw \
     --lr "$LR" --weight-decay "$WEIGHT_DECAY" \
     --scheduler-type "$SCHEDULER_TYPE" --scheduler-warmup-ratio "$WARMUP_RATIO" \

@@ -14,4 +14,8 @@ The trainer uses block size 15, 512 anchors, five full-attention layers, SDPA, a
 
 Outputs are isolated under `output/qwen3_4b_bestarch/dspark_bs15`. Existing checkpoint/PID directories are refused; change the output directory for a new run. The script starts training with `nohup` and prints the PID and log. Check that log for successful startup. Stopping training does not stop the separately running target server.
 
-The server records provenance in the path it prints. Publish those files with training and evaluation provenance. The default trainer does not explicitly enable FSDP sharding or activation checkpointing; validate memory on the actual training hardware.
+The script enables decoder activation checkpointing and defaults `LOSS_CHUNK_SIZE` to 128 draft positions. Draft/teacher vocabulary projections, the Markov head and the CE/TV objective run in complete-block chunks, with checkpointed intermediates recomputed during backward. The confidence head and its BCE reduction remain outside these chunks. At block size 15, the effective chunk is 120 positions (eight blocks); positive values below 15 still process one complete block. This preserves the TV term, CE/TV weights 0.1/0.9, all 512 anchors, sequence length 3072 and the existing position-decay gamma. Recomputing intermediates trades additional compute for lower peak activation memory; FSDP remains disabled.
+
+Override the chunk budget without editing the script, for example `LOSS_CHUNK_SIZE=64 bash examples/train/qwen3_4b_bestarch/train_dspark.sh`. Set `LOSS_CHUNK_SIZE=0` only to diagnose or compare the dense head/loss path; it can require substantially more memory. Decoder checkpointing remains enabled independently.
+
+The server records provenance in the path it prints. Publish those files with training and evaluation provenance. Check the resolved `run.yaml` and `train_command.txt` in the checkpoint directory to confirm the runtime settings used for a run.

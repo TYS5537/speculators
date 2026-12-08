@@ -1,14 +1,22 @@
 """Baseline DSpark: DFlash with Markov and confidence heads."""
 
+from collections.abc import Callable
 from typing import ClassVar
 
 import torch
+from torch.utils.checkpoint import checkpoint
 from transformers import PretrainedConfig
 
 from speculators.model import SpeculatorModel
 from speculators.models.dflash.core import DFlashDraftModel
+from speculators.models.dflash.target_distribution import project_target_distribution
 from speculators.models.dspark.config import DSparkSpeculatorConfig
-from speculators.models.dspark.metrics import compute_metrics, select_logged_metrics
+from speculators.models.dspark.metrics import (
+    TokenOutputs,
+    compute_metrics,
+    compute_token_outputs,
+    select_logged_metrics,
+)
 from speculators.models.dspark.model_definitions import ConfidenceHead, MarkovHead
 from speculators.models.metrics import (
     LossConfig,
@@ -110,6 +118,7 @@ class DSparkDraftModel(DFlashDraftModel):
             "loss_config": loss_config,
             "gamma": gamma,
             "max_anchors": max_anchors,
+            "loss_chunk_size": kwargs.get("loss_chunk_size", 128),
             "confidence_head_alpha": confidence_head_alpha,
             "per_position_loss_weight": per_position_loss_weight,
             "dpace_alpha": dpace_alpha,
@@ -132,6 +141,110 @@ class DSparkDraftModel(DFlashDraftModel):
             [hidden_states, sequential_states.to(hidden_states.dtype)], dim=-1
         )
 
+    def _project_token_outputs(
+        self,
+        hidden_blocks: torch.Tensor,
+        prev_token_ids: torch.Tensor,
+        prev_emb: torch.Tensor | None,
+        teacher_hidden: torch.Tensor,
+        loss_config: LossConfig,
+        tv_loss_fn: Callable | None,
+    ) -> tuple:
+        """Project one complete block group; retain only small token outputs."""
+        logits = self.lm_head(hidden_blocks)
+        if self.markov_head is not None:
+            logits = logits + self.markov_head.block_bias(
+                prev_token_ids=prev_token_ids,
+                hidden_states=hidden_blocks,
+                prev_emb=prev_emb,
+            )
+        logits = logits.reshape(1, -1, self.draft_vocab_size)
+        target_log_normalizer = target_argmax_ids = None
+        # Teacher projection belongs inside the checkpoint too: passing its
+        # vocabulary-sized result as an input would retain every chunk's logits.
+        with torch.no_grad():
+            if self.use_draft_vocab:
+                if self.d2t is None:
+                    raise RuntimeError(
+                        "Pruned target statistics require vocabulary mappings"
+                    )
+                draft_token_ids = self.d2t + torch.arange(
+                    self.draft_vocab_size, device=self.d2t.device
+                )
+                targets, target_log_normalizer, target_argmax_ids = (
+                    project_target_distribution(
+                        teacher_hidden,
+                        self.verifier_lm_head,
+                        draft_token_ids,
+                        token_chunk_size=teacher_hidden.shape[1],
+                    )
+                )
+            else:
+                targets = self.verifier_lm_head(teacher_hidden)
+        outputs = compute_token_outputs(
+            logits,
+            targets,
+            loss_config,
+            tv_loss_fn=tv_loss_fn,
+            target_log_normalizer=target_log_normalizer,
+            target_argmax_ids=target_argmax_ids,
+        )
+        # Non-reentrant checkpoint supports the dtype metadata as well as tensors.
+        return (
+            *(outputs.losses[name] for name in loss_config),
+            outputs.accept_rate,
+            outputs.pred_ids,
+            outputs.target_ids,
+            outputs.logits_dtype,
+        )
+
+    def _chunked_token_outputs(
+        self,
+        hidden_blocks: torch.Tensor,
+        prev_token_ids: torch.Tensor,
+        prev_emb: torch.Tensor | None,
+        teacher_hidden: torch.Tensor,
+        loss_config: LossConfig,
+        tv_loss_fn: Callable | None,
+        loss_chunk_size: int,
+    ) -> TokenOutputs:
+        # A recurrent Markov head carries state only within one complete block.
+        blocks_per_chunk = max(1, loss_chunk_size // self.block_size)
+        chunks = []
+        for start in range(0, hidden_blocks.shape[0], blocks_per_chunk):
+            end = start + blocks_per_chunk
+            inputs = (
+                hidden_blocks[start:end],
+                prev_token_ids[start:end],
+                prev_emb[start:end] if prev_emb is not None else None,
+                teacher_hidden[:, start * self.block_size : end * self.block_size],
+                loss_config,
+                tv_loss_fn,
+            )
+            if torch.is_grad_enabled():
+                # Bind tensors directly, without a loop closure or cached weights.
+                # Device inputs preserve NPU autocast; these heads use no RNG.
+                chunk = checkpoint(
+                    self._project_token_outputs,
+                    *inputs,
+                    use_reentrant=False,
+                    preserve_rng_state=False,
+                )
+            else:
+                chunk = self._project_token_outputs(*inputs)
+            chunks.append(chunk)
+        losses = {
+            name: torch.cat([chunk[index] for chunk in chunks], dim=1)
+            for index, name in enumerate(loss_config)
+        }
+        return TokenOutputs(
+            losses=losses,
+            accept_rate=torch.cat([chunk[-4] for chunk in chunks], dim=1),
+            pred_ids=torch.cat([chunk[-3] for chunk in chunks], dim=1),
+            target_ids=torch.cat([chunk[-2] for chunk in chunks], dim=1),
+            logits_dtype=chunks[0][-1],
+        )
+
     @conditional_torch_compile
     def forward(
         self,
@@ -144,12 +257,16 @@ class DSparkDraftModel(DFlashDraftModel):
         loss_config: LossConfig | None = None,
         gamma: float = 7.0,
         max_anchors: int = 3072,
+        loss_chunk_size: int = 128,
         confidence_head_alpha: float = 1.0,
         per_position_loss_weight: str = "fixed-exp-decay",
         dpace_alpha: float = 0.5,
         **kwargs,
     ):
+        if loss_chunk_size < 0:
+            raise ValueError("loss_chunk_size must be nonnegative")
         tv_loss_fn = kwargs.pop("tv_loss_fn", None)
+        loss_config = loss_config or _DEFAULT_LOSS_CONFIG
         (
             hidden,
             logits,
@@ -166,14 +283,13 @@ class DSparkDraftModel(DFlashDraftModel):
             document_ids,
             position_ids,
             max_anchors=max_anchors,
+            project_logits=loss_chunk_size == 0,
+            project_targets=loss_chunk_size == 0,
             **kwargs,
         )
-        if logits is None:
-            raise RuntimeError("DSpark forward requires projected draft logits")
         num_blocks = hidden.shape[1] // self.block_size
         block = self.block_size
         mask_tokens_size = num_blocks * block
-        base_logits = logits
         block_tokens = input_ids[0, anchored_block_indices].view(num_blocks, block)
         prev_token_ids = (
             block_tokens
@@ -184,14 +300,30 @@ class DSparkDraftModel(DFlashDraftModel):
         prev_emb = None
         if self.markov_head is not None:
             prev_emb = self.markov_head.prev_embeddings(prev_token_ids)
-            markov_bias = self.markov_head.block_bias(
-                prev_token_ids=prev_token_ids,
-                hidden_states=hidden_blocks,
-                prev_emb=prev_emb,
+        token_outputs = None
+        if loss_chunk_size:
+            token_outputs = self._chunked_token_outputs(
+                hidden_blocks,
+                prev_token_ids,
+                prev_emb,
+                targets,
+                loss_config,
+                tv_loss_fn,
+                loss_chunk_size,
             )
-            logits = (logits.view(num_blocks, block, -1) + markov_bias).view(
-                1, mask_tokens_size, -1
-            )
+            targets = None
+        else:
+            if logits is None:
+                raise RuntimeError("Dense DSpark forward requires projected logits")
+            if self.markov_head is not None:
+                logits = (
+                    logits.view(num_blocks, block, -1)
+                    + self.markov_head.block_bias(
+                        prev_token_ids=prev_token_ids,
+                        hidden_states=hidden_blocks,
+                        prev_emb=prev_emb,
+                    )
+                ).view(1, mask_tokens_size, -1)
         confidence_logits = None
         if self.confidence_head is not None:
             features = self._confidence_features(
@@ -207,10 +339,9 @@ class DSparkDraftModel(DFlashDraftModel):
             confidence_logits,
             aligned_loss_mask,
             block,
-            loss_config=loss_config or _DEFAULT_LOSS_CONFIG,
+            loss_config=loss_config,
             gamma=gamma,
             confidence_head_alpha=confidence_head_alpha,
-            base_logits=base_logits if self.markov_head is not None else None,
             per_position_loss_weight=per_position_loss_weight,
             dpace_alpha=dpace_alpha,
             sample_from_anchor=self.config.sample_from_anchor,
@@ -218,5 +349,6 @@ class DSparkDraftModel(DFlashDraftModel):
             target_log_normalizer=target_log_normalizer,
             target_argmax_ids=target_argmax_ids,
             confidence_diagnostics=False,
+            token_outputs=token_outputs,
         )
         return None, loss, select_logged_metrics(metrics)

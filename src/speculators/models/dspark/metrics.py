@@ -8,6 +8,7 @@ Optional base-logit diagnostics measure the effect of the Markov head.
 """
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -16,6 +17,7 @@ from torch.nn.functional import (
     softmax,
 )
 
+from speculators.losses.utils import reduce_masked_loss
 from speculators.models.metrics import (
     LossConfig,
     compound_loss,
@@ -27,7 +29,9 @@ from speculators.models.metrics import (
 )
 
 __all__ = [
+    "TokenOutputs",
     "compute_metrics",
+    "compute_token_outputs",
     "select_logged_metrics",
 ]
 
@@ -102,9 +106,68 @@ def _change_outcome_metrics(
     }
 
 
+@dataclass
+class TokenOutputs:
+    """Small per-token outputs retained after checkpointed vocabulary projection."""
+
+    losses: dict[str, torch.Tensor]
+    accept_rate: torch.Tensor
+    pred_ids: torch.Tensor
+    target_ids: torch.Tensor
+    logits_dtype: torch.dtype
+
+
+def compute_token_outputs(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    loss_config: LossConfig,
+    *,
+    tv_loss_fn: Callable | None = None,
+    target_log_normalizer: torch.Tensor | None = None,
+    target_argmax_ids: torch.Tensor | None = None,
+) -> TokenOutputs:
+    """Evaluate unchanged loss functions before reducing across complete blocks.
+
+    Call inside the head checkpoint so neither logits nor FP32 probability
+    tensors survive the forward pass. Pruned-vocabulary KD remains conditional;
+    acceptance and confidence use the verifier's full distribution.
+    """
+    if (target_log_normalizer is None) != (target_argmax_ids is None):
+        raise ValueError(
+            "Full target normalizer and argmax IDs must be provided together"
+        )
+    if target_log_normalizer is not None and (
+        target_log_normalizer.shape != targets.shape[:-1]
+        or target_argmax_ids.shape != targets.shape[:-1]
+    ):
+        raise ValueError("Full target statistics must align with target positions")
+    # Put differentiable work first: checkpoint early-stop can skip diagnostics
+    # during backward recomputation once all saved loss tensors are rebuilt.
+    losses = {name: fn(logits, targets) for name, (fn, _) in loss_config.items()}
+    with torch.no_grad():
+        target_ids = (
+            targets.argmax(dim=-1) if target_argmax_ids is None else target_argmax_ids
+        )
+        pred_ids = logits.argmax(dim=-1)
+        if tv_loss_fn is not None and target_log_normalizer is None:
+            accept_rate = (1.0 - tv_loss_fn(logits, targets)).clamp(0.0, 1.0)
+        else:
+            target_p = (
+                softmax(targets.float(), dim=-1)
+                if target_log_normalizer is None
+                else torch.exp(
+                    targets.float() - target_log_normalizer.float().unsqueeze(-1)
+                )
+            )
+            draft_p = softmax(logits.float(), dim=-1)
+            accept_rate = torch.minimum(draft_p, target_p).sum(dim=-1)
+            del draft_p, target_p
+    return TokenOutputs(losses, accept_rate, pred_ids, target_ids, logits.dtype)
+
+
 def compute_metrics(  # noqa: C901
-    logits: torch.Tensor,  # [1, T, draft_vocab_size]
-    targets: torch.Tensor,  # [1, T, draft_vocab_size]
+    logits: torch.Tensor | None,  # [1, T, draft_vocab_size]
+    targets: torch.Tensor | None,  # [1, T, draft_vocab_size]
     confidence_logits: torch.Tensor | None,  # [1, T] or None
     loss_mask: torch.Tensor,  # [1, T]
     block_size: int,
@@ -120,52 +183,67 @@ def compute_metrics(  # noqa: C901
     target_log_normalizer: torch.Tensor | None = None,
     target_argmax_ids: torch.Tensor | None = None,
     confidence_diagnostics: bool = True,
+    token_outputs: TokenOutputs | None = None,
 ) -> tuple[torch.Tensor, dict]:
     """Compute the DSpark loss and a metrics dict (``*_sum``/``*_total`` pairs)."""
 
-    device = logits.device
-    seq_len = logits.shape[1]
+    if token_outputs is None:
+        if logits is None or targets is None:
+            raise ValueError("Dense metrics require logits and targets")
+        device, seq_len, logits_dtype = logits.device, logits.shape[1], logits.dtype
+    else:
+        if logits is not None or targets is not None or base_logits is not None:
+            raise ValueError("Precomputed token outputs cannot use dense logits")
+        if set(token_outputs.losses) != set(loss_config):
+            raise ValueError("Precomputed losses must match the loss configuration")
+        device, seq_len = loss_mask.device, loss_mask.shape[1]
+        logits_dtype = token_outputs.logits_dtype
     pos_idx = (torch.arange(seq_len, device=device) % block_size).unsqueeze(0)
     start_pos = 0 if sample_from_anchor else 1
-    if (target_log_normalizer is None) != (target_argmax_ids is None):
-        raise ValueError(
-            "Full target normalizer and argmax IDs must be provided together"
-        )
-    if (
-        target_log_normalizer is not None
-        and target_argmax_ids is not None
-        and (
-            target_log_normalizer.shape != targets.shape[:-1]
-            or target_argmax_ids.shape != targets.shape[:-1]
-        )
-    ):
-        raise ValueError("Full target statistics must align with target positions")
-    # Analytical overlap is the target for confidence and acceptance metrics.
-    with torch.no_grad():
-        target_p = (
-            softmax(targets.float(), dim=-1)
-            if target_log_normalizer is None
-            else torch.exp(
-                targets.float() - target_log_normalizer.float().unsqueeze(-1)
+    if token_outputs is not None:
+        accept_rate = token_outputs.accept_rate
+        pred_ids = token_outputs.pred_ids
+        target_ids = token_outputs.target_ids
+    else:
+        if (target_log_normalizer is None) != (target_argmax_ids is None):
+            raise ValueError(
+                "Full target normalizer and argmax IDs must be provided together"
             )
-        )
-        target_ids = (
-            torch.argmax(targets, dim=-1)
-            if target_argmax_ids is None
-            else target_argmax_ids
-        )
-        draft_p = softmax(logits.float(), dim=-1)
-        accept_rate = (
-            (1.0 - tv_loss_fn(logits, targets)).clamp(0.0, 1.0)
-            if tv_loss_fn is not None and target_log_normalizer is None
-            else torch.minimum(draft_p, target_p).sum(dim=-1)
-        )
-        pred_ids = torch.argmax(logits, dim=-1)
-        del draft_p
-        # Only optional base diagnostics need these full-vocabulary probabilities
-        # after this point. Do not retain them while building the loss graph.
-        if base_logits is None:
-            del target_p
+        if (
+            target_log_normalizer is not None
+            and target_argmax_ids is not None
+            and (
+                target_log_normalizer.shape != targets.shape[:-1]
+                or target_argmax_ids.shape != targets.shape[:-1]
+            )
+        ):
+            raise ValueError("Full target statistics must align with target positions")
+        # Analytical overlap is the target for confidence and acceptance metrics.
+        with torch.no_grad():
+            target_p = (
+                softmax(targets.float(), dim=-1)
+                if target_log_normalizer is None
+                else torch.exp(
+                    targets.float() - target_log_normalizer.float().unsqueeze(-1)
+                )
+            )
+            target_ids = (
+                torch.argmax(targets, dim=-1)
+                if target_argmax_ids is None
+                else target_argmax_ids
+            )
+            draft_p = softmax(logits.float(), dim=-1)
+            accept_rate = (
+                (1.0 - tv_loss_fn(logits, targets)).clamp(0.0, 1.0)
+                if tv_loss_fn is not None and target_log_normalizer is None
+                else torch.minimum(draft_p, target_p).sum(dim=-1)
+            )
+            pred_ids = torch.argmax(logits, dim=-1)
+            del draft_p
+            # Only optional base diagnostics need these full-vocabulary probabilities
+            # after this point. Do not retain them while building the loss graph.
+            if base_logits is None:
+                del target_p
 
     confidence_dpace_weights = None
     if per_position_loss_weight == "dpace":
@@ -188,15 +266,31 @@ def compute_metrics(  # noqa: C901
         draft_weights = None
     else:
         draft_weights = dflash_loss_decay(
-            pos_idx.to(logits.dtype),
+            pos_idx.to(logits_dtype),
             gamma=gamma,
             sample_from_anchor=sample_from_anchor,
         )
         decay_fn = lambda _pos, **_kw: draft_weights  # noqa: E731
 
-    final_draft_loss, term_losses = compound_loss(
-        logits, targets, loss_mask, pos_idx, loss_config=loss_config, decay_fn=decay_fn
-    )
+    if token_outputs is None:
+        final_draft_loss, term_losses = compound_loss(
+            logits,
+            targets,
+            loss_mask,
+            pos_idx,
+            loss_config=loss_config,
+            decay_fn=decay_fn,
+        )
+    else:
+        final_draft_loss = torch.tensor(0.0, device=device, dtype=torch.float32)
+        term_losses = {}
+        for name, (_, weight) in loss_config.items():
+            term = reduce_masked_loss(
+                token_outputs.losses[name], loss_mask, pos_idx, decay_fn
+            )
+            if len(loss_config) > 1:
+                term_losses[f"{name}_loss"] = term.detach()
+            final_draft_loss = final_draft_loss + weight * term
     loss = final_draft_loss
     base_loss = None
     if base_logits is not None:

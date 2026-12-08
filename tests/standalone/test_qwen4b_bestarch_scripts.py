@@ -26,7 +26,7 @@ TRAINERS = ("train_dspark.sh",)
 LAUNCH_MARKER = "# ============ Launch ============"
 
 
-def training_arguments(name="train_dspark.sh"):
+def training_arguments(name="train_dspark.sh", *, loss_chunk_size=None):
     if not BASH:
         raise unittest.SkipTest("Bash required")
     source = (RECIPES / name).read_text(encoding="utf-8")
@@ -42,8 +42,13 @@ def training_arguments(name="train_dspark.sh"):
         r"^nohup (env .*?) \\\n    >", launch, re.MULTILINE | re.DOTALL
     ).group(1)
     capture = "\ncapture() { printf '%s\\0' \"$@\"; }\ncapture " + command
+    env = dict(os.environ)
+    env.pop("LOSS_CHUNK_SIZE", None)
+    if loss_chunk_size is not None:
+        env["LOSS_CHUNK_SIZE"] = str(loss_chunk_size)
     result = subprocess.run(
         [BASH, "--noprofile", "--norc"],
+        env=env,
         input=config + capture,
         capture_output=True,
         text=True,
@@ -65,10 +70,19 @@ class DSparkLauncherTests(unittest.TestCase):
             "--epochs": "10",
             "--lr": "6e-4",
             "--optimizer": "adamw",
+            "--loss-chunk-size": "128",
         }
         for option, value in expected.items():
             self.assertEqual(args[args.index(option) + 1], value)
         self.assertIn("--no-resume-from-checkpoint", args)
+        self.assertIn("--activation-checkpointing", args)
+
+    def test_chunk_budget_override_preserves_decoder_checkpointing(self):
+        for value in (0, 64, 129):
+            with self.subTest(value=value):
+                args = training_arguments(loss_chunk_size=value)
+                self.assertEqual(args[args.index("--loss-chunk-size") + 1], str(value))
+                self.assertIn("--activation-checkpointing", args)
 
     def test_launchers_resolve_checkout_and_override_stale_pythonpath(self):
         for name in (*TRAINERS, "server.sh"):
