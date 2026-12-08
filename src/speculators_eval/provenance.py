@@ -224,12 +224,6 @@ def write_eval_provenance(args, metadata=None, *, argv=None):
         loop_mode = config.get("loop_mode", "full")
         record.update(
             loop_mode=loop_mode,
-            latent_rollout=bool(
-                getattr(args, "leagle_latent_feedback", None)
-                or config.get("latent_rollout", False)
-            ),
-            latent_feedback=getattr(args, "leagle_latent_feedback", None)
-            or config.get("latent_feedback", "identity"),
             attention_depth=layers * (1 if loop_mode == "ffn" else loops)
             if layers is not None
             else None,

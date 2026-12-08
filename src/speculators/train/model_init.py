@@ -12,10 +12,7 @@ from speculators.train.draft_config import (
     create_transformer_layer_config,
     load_draft_transformer_layer_config,
 )
-from speculators.train.model_config import (
-    leagle_feedback_conversion,
-    reconcile_pretrained_config_args,
-)
+from speculators.train.model_config import reconcile_pretrained_config_args
 from speculators.train.utils import resolve_mask_token_id
 from speculators.utils.loading import is_config_only_dir
 
@@ -75,25 +72,6 @@ def build_from_config_only(
     return model
 
 
-def _load_feedback_source(args, config, planned, conversion, t2d, d2t):
-    model, info = SpeculatorModel.from_pretrained(
-        args.from_pretrained,
-        config=config,
-        t2d=t2d,
-        d2t=d2t,
-        verifier=args.verifier_name_or_path,
-        output_loading_info=True,
-    )
-    if any(
-        info.get(key) for key in ("missing_keys", "unexpected_keys", "mismatched_keys")
-    ):
-        raise ValueError("Cannot convert incomplete or incompatible LEAGLE weights")
-    planned.transformer_layer_config._attn_implementation = args.draft_attn_impl  # noqa: SLF001
-    model.config = planned
-    model.configure_latent_feedback(*conversion)
-    return model
-
-
 def build_draft_model(
     args: argparse.Namespace,
     model_class: type[SpeculatorModel],
@@ -149,9 +127,7 @@ def build_draft_model(
                 config=pretrained_config,
             )
         config = _checkpoint_config(args.from_pretrained, pretrained_config)
-        conversion = leagle_feedback_conversion(args, config)
-        planned = type(config).from_dict(config.to_dict()) if conversion else config
-        reconcile_pretrained_config_args(args, planned, logger=logger)
+        reconcile_pretrained_config_args(args, config, logger=logger)
         if args.speculator_type != "mtp":
             # _attn_implementation is never serialized by HF configs, so re-apply
             # the CLI selection before construction -- mirroring from_training_args.
@@ -160,10 +136,6 @@ def build_draft_model(
             config.transformer_layer_config._attn_implementation = (  # noqa: SLF001
                 args.draft_attn_impl
             )
-            if conversion:
-                return _load_feedback_source(
-                    args, config, planned, conversion, t2d, d2t
-                )
             return SpeculatorModel.from_pretrained(
                 args.from_pretrained,
                 config=config,

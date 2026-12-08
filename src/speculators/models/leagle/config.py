@@ -2,10 +2,23 @@
 
 from typing import Any, Literal
 
-from pydantic import Field, field_serializer, field_validator, model_validator
+from pydantic import (
+    Field,
+    field_serializer,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 from transformers import PretrainedConfig, Qwen3Config
 
 from speculators.config import SpeculatorModelConfig
+
+
+def validate_leagle_rollout(rollout: object, feedback: object) -> None:
+    if feedback != "identity":
+        raise ValueError(f"Unsupported LEAGLE latent_feedback={feedback!r}")
+    if rollout is not False:
+        raise ValueError(f"Unsupported LEAGLE latent_rollout={rollout!r}")
 
 
 @SpeculatorModelConfig.register("leagle")
@@ -25,13 +38,6 @@ class LEagleSpeculatorConfig(SpeculatorModelConfig):
         description="full repeats the decoder stack; attn/ffn repeat that sublayer "
         "inside each physical layer, running the other sublayer once.",
     )
-    latent_rollout: bool = Field(
-        default=False,
-        description="After the anchor, advance from the previous hidden state alone "
-        "and decode all proposal positions together.",
-    )
-    latent_feedback: Literal["identity", "state_projection", "distilled"] = "identity"
-    feedback_rank: int = Field(default=256, gt=0)
     norm_output: bool = Field(
         default=True,
         description="Feed normalized hidden states into the next token step.",
@@ -64,9 +70,11 @@ class LEagleSpeculatorConfig(SpeculatorModelConfig):
 
     @model_validator(mode="after")
     def validate_architecture(self) -> "LEagleSpeculatorConfig":
+        validate_leagle_rollout(
+            getattr(self, "latent_rollout", False),
+            getattr(self, "latent_feedback", "identity"),
+        )
         decoder = self.transformer_layer_config
-        if self.latent_feedback != "identity" and not self.latent_rollout:
-            raise ValueError("LEAGLE latent feedback requires latent_rollout")
         if decoder.model_type != "qwen3":
             raise ValueError("LEAGLE currently requires a Qwen3 draft decoder")
         if decoder.num_hidden_layers < 1:
@@ -88,6 +96,14 @@ class LEagleSpeculatorConfig(SpeculatorModelConfig):
         ):
             raise ValueError("Auxiliary layer IDs must be nonempty, distinct and >= 0")
         return self
+
+    @model_serializer(mode="wrap")
+    def serialize_config(self, handler):
+        config = handler(self)
+        config.pop("latent_rollout", None)
+        config.pop("latent_feedback", None)
+        config.pop("feedback_rank", None)
+        return config
 
     @property
     def target_vocab_size(self) -> int:

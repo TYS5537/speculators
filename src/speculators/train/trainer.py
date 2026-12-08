@@ -40,7 +40,7 @@ from speculators.train.graceful_shutdown import (
     TrainingInterruptedError,
     with_graceful_shutdown,
 )
-from speculators.train.model_config import RESUME_ROLLOUT_FIELDS, resolve_resume_rollout
+from speculators.train.model_config import resolve_resume_rollout
 from speculators.train.optimizers import build_optimizers
 from speculators.train.recovery import BatchRecoveryCoordinator
 from speculators.train.rng import capture_rng_states, restore_rng_states
@@ -324,9 +324,7 @@ class Trainer:
             == "deepseek_v4_mean_hc_head"
         )
         algorithm = getattr(model_config, "speculators_model_type", None)
-        check_rollout = (
-            self.resume_from_checkpoint and algorithm in RESUME_ROLLOUT_FIELDS
-        )
+        check_rollout = self.resume_from_checkpoint and algorithm in ("leagle", "mmuse")
         if not (dsv4 or check_rollout):
             return
         from speculators_dsv4.training_contract import (  # noqa: PLC0415
@@ -345,12 +343,7 @@ class Trainer:
                 resolve_resume_rollout(
                     checkpoint_path,
                     algorithm,
-                    {
-                        dest: getattr(model_config, field, default)
-                        for field, (dest, default) in RESUME_ROLLOUT_FIELDS[
-                            algorithm
-                        ].items()
-                    },
+                    getattr(model_config, "correction_logit_feedback", True),
                 )
 
         distributed_validation(validate, dist if self.is_distributed else None)

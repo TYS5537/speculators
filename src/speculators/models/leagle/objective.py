@@ -67,7 +67,6 @@ class TrainingObjective:
         anchor_indices=None,
     ):
         self.model, self.docs, self.decay = model, docs, decay
-        self.feedback = None
         self.anchor_indices = anchor_indices
         # Combining CE/TV adjoints before a low-precision cast changes gradients.
         # Keep native loss kernels in BF16/FP16, including FP32-input autocast.
@@ -160,15 +159,6 @@ class TrainingObjective:
         if self.probe is not None:
             self.loss_config = self.probe.loss_config
 
-    @property
-    def batch_latent_chunks(self):
-        return not (
-            self.masked_head
-            or self.teacher_cache is not None
-            or self.stream_main_loss
-            or self.candidate_loss is not None
-        )
-
     def step(self, logits, hidden, step):
         if step >= self.docs.shape[1]:
             if not self.need_predictions:
@@ -224,8 +214,6 @@ class TrainingObjective:
         return ids
 
     def _dense_step(self, logits, hidden, step, mask, rows):
-        if self.feedback is not None:
-            self.feedback.add(step, hidden, logits)
         ids = (
             logits.argmax(-1) if self.need_predictions or self.collect_metrics else None
         )
@@ -327,5 +315,4 @@ class TrainingObjective:
                     "candidate_recall_total": self.candidate_counts["total"],
                 }
             )
-        result = predictions, total_loss, counts
-        return self.feedback.finish(result) if self.feedback is not None else result
+        return predictions, total_loss, counts

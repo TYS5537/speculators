@@ -182,9 +182,14 @@ def test_production_trainer_passes_only_supported_requested_ddp_options(
         seen.append(kwargs)
         return module
 
+    def gather(outputs, value):
+        outputs[0] = value
+
     wrap.__signature__ = inspect.signature(new_ddp if supported else old_ddp)
     monkeypatch.setattr("speculators.train.trainer.DistributedDataParallel", wrap)
     monkeypatch.setattr("speculators.train.trainer.dist.get_rank", lambda: 0)
+    monkeypatch.setattr("speculators.train.trainer.dist.get_world_size", lambda: 1)
+    monkeypatch.setattr("speculators.train.trainer.dist.all_gather_object", gather)
     Trainer._setup_model_ddp(trainer, load_checkpoint=True)
     expected = {"gradient_as_bucket_view": True, "bucket_cap_mb": 64}
     if supported:

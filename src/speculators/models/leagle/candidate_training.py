@@ -10,7 +10,7 @@ from speculators.models.leagle.training import trajectory_targets
 
 
 def prepare_candidate_training(model, *, initialization="svd"):
-    """Freeze the draft backbone while fitting the retrieval and feedback heads.
+    """Initialize a missing head, then freeze everything except its two factors.
 
     The caller has explicitly loaded and validated the source checkpoint before
     updating its candidate configuration. Existing candidate weights are retained.
@@ -42,8 +42,6 @@ def prepare_candidate_training(model, *, initialization="svd"):
     model.candidate_head.validate_weights()
     model.requires_grad_(False)
     model.candidate_head.requires_grad_(True)
-    if model.feedback_mlp is not None:
-        model.feedback_mlp.requires_grad_(True)
     model.candidate_head_only = True
     model.svd_candidate_head = None
     model.set_candidate_head(True, rerank=True)
@@ -77,8 +75,6 @@ class CandidateOnlyObjective:
         )
         self.stride, self.collect = stride, collect
         self.need_predictions = need_predictions
-        self.feedback = None
-        self.share_feedback_teacher = stride == 1 and not backward_recompute
         self.accumulator = model.candidate_head.loss_accumulator(
             grad_addmm=grad_addmm,
             valid_only=True,
@@ -90,8 +86,6 @@ class CandidateOnlyObjective:
         }
 
     def step(self, _logits, hidden, step):
-        if self.feedback is not None and not self.share_feedback_teacher:
-            self.feedback.add(step, hidden)
         _, valid = trajectory_targets(self.docs, self.valid, self.anchor_indices, step)
         width = valid.shape[1]
         if width > 0:
@@ -103,15 +97,6 @@ class CandidateOnlyObjective:
             valid = valid.reshape(-1)
             indices = valid.nonzero(as_tuple=True)[0]
             selected = indices if indices.numel() else slice(0, 1)
-            # With stride one every valid transition also has a candidate KL
-            # row. Reuse its teacher projection without changing KL reductions.
-            feedback_options = (
-                {"observe_teacher": self.feedback.candidate_observer(step, indices)}
-                if self.share_feedback_teacher
-                and self.feedback is not None
-                and self.feedback.active(step)
-                else {}
-            )
             values = self.accumulator.add(
                 rows[selected],
                 self.model.lm_head.weight,
@@ -121,7 +106,6 @@ class CandidateOnlyObjective:
                 normalize=True,
                 loss_scale=self.decay**step,
                 collect_recall=self.collect,
-                **feedback_options,
             )
             if self.collect:
                 for name, value in zip(self.counts, values, strict=True):
@@ -149,5 +133,4 @@ class CandidateOnlyObjective:
                 candidate_recall_sum=self.counts["recall"],
                 candidate_recall_total=self.counts["total"],
             )
-        result = (predictions, loss, metrics)
-        return self.feedback.finish(result) if self.feedback is not None else result
+        return predictions, loss, metrics

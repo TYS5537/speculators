@@ -17,12 +17,7 @@ from speculators.models.leagle.attention import rollout_mask, trajectory_mask
 from speculators.models.leagle.cache import ReusableDraftKV, StaticDraftKV
 from speculators.models.leagle.candidate_head import LowRankCandidateHead
 from speculators.models.leagle.candidate_training import CandidateOnlyObjective
-from speculators.models.leagle.chunked_loss import chunked_latent_rollout
 from speculators.models.leagle.config import LEagleSpeculatorConfig
-from speculators.models.leagle.latent_feedback import (
-    FeedbackDistillation,
-    LatentFeedback,
-)
 from speculators.models.leagle.model_definitions import DraftKV, LEagleDecoderLayer
 from speculators.models.leagle.objective import TrainingObjective
 from speculators.models.leagle.options import TRAINING_DEFAULTS
@@ -117,27 +112,6 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
         self.static_target_kv = False
         self.selective_target_hidden_states = False
         self._inference_shared_output = False
-        self.feedback_mlp = None
-        if config.latent_feedback == "distilled":
-            self.configure_latent_feedback(config.latent_feedback, config.feedback_rank)
-
-    def configure_latent_feedback(self, mode, rank):
-        """Enable a latent recipe after loading the original draft weights."""
-        if mode not in {"identity", "state_projection", "distilled"} or rank < 1:
-            raise ValueError("Invalid LEAGLE latent feedback mode or rank")
-        if self.feedback_mlp is not None and (
-            mode != "distilled" or rank != self.config.feedback_rank
-        ):
-            raise ValueError("Cannot replace a trained feedback MLP")
-        if mode == "distilled" and self.feedback_mlp is None:
-            with torch.random.fork_rng(devices=[]):
-                self.feedback_mlp = LatentFeedback(self.hidden_size, rank).to(
-                    self.input_fc.weight
-                )
-            self.feedback_mlp.train(self.training)
-        self.config.latent_rollout = True
-        self.config.latent_feedback = mode
-        self.config.feedback_rank = rank
 
     def set_inference_optimizations(
         self,
@@ -183,7 +157,7 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
         super().train(mode)
         if getattr(self, "candidate_head_only", False):
             for name, module in self.named_children():
-                if name not in {"candidate_head", "feedback_mlp"}:
+                if name != "candidate_head":
                     module.eval()
         return self
 
@@ -245,53 +219,30 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
         self.candidate_rerank = selected_rerank
 
     def _prepare_missing_checkpoint_weights(self, loading_info):
+        if self.candidate_head is None:
+            if any(
+                key.startswith("candidate_head.")
+                for key in loading_info.get("unexpected_keys", [])
+            ):
+                raise ValueError(
+                    "Candidate head weights require candidate_head=true in config"
+                )
+            return
         missing = loading_info.get("missing_keys", [])
         mismatched = loading_info.get("mismatched_keys", [])
         invalid = [
             *missing,
             *(key[0] if isinstance(key, tuple) else key for key in mismatched),
         ]
-        unexpected = loading_info.get("unexpected_keys", [])
-        for name, head, description in (
-            ("candidate_head", self.candidate_head, "candidate head"),
-            ("feedback_mlp", self.feedback_mlp, "feedback MLP"),
-        ):
-            prefix = name + "."
-            if any(key.startswith(prefix) for key in unexpected):
-                raise ValueError(f"Unexpected {description} weights in checkpoint")
-            if head is not None:
-                if any(key.startswith(prefix) for key in invalid):
-                    raise ValueError(
-                        f"Checkpoint is missing compatible {description} weights"
-                    )
-                head.validate_weights()
-                head.requires_grad_(True)
-
-    def _prepare_checkpoint_state_dict(self, state):
-        # Resume loads tolerate absent verifier weights. A missing trained
-        # feedback matrix must never silently keep its source/initial value.
-        expected = (
-            {f"feedback_mlp.{k}": v for k, v in self.feedback_mlp.named_parameters()}
-            if self.feedback_mlp is not None
-            else {}
-        )
-        if any(k.startswith("feedback_mlp.") and k not in expected for k in state):
-            raise ValueError("Unexpected feedback MLP weights in checkpoint")
-        for key, parameter in expected.items():
-            value = state.get(key)
-            if value is None or value.shape != parameter.shape:
-                raise ValueError(f"Checkpoint is missing compatible {key}")
-            if not torch.isfinite(value).all().item():
-                raise ValueError(f"Checkpoint contains non-finite {key}")
-        return state
+        if any(key.startswith("candidate_head.") for key in invalid):
+            raise ValueError("Checkpoint is missing compatible candidate head weights")
+        self.candidate_head.validate_weights()
+        self.candidate_head.requires_grad_(True)
 
     def gradient_clip_groups(self):
         """Clip the auxiliary head separately so it cannot rescale backbone updates."""
         if self.candidate_head_only:
-            groups = [list(self.candidate_head.parameters())]
-            if self.feedback_mlp is not None:
-                groups.append(list(self.feedback_mlp.parameters()))
-            return groups
+            return [list(self.candidate_head.parameters())]
         if self.candidate_head is None or self.low_rank_main:
             return [list(self.parameters())]
         backbone = [
@@ -344,19 +295,6 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
             return tuple(value[:, :-1] for value in self.rotary_emb(hidden, positions))
         return self.rotary_emb(hidden, positions)
 
-    def _step_input(self, token_ids, state, feedback=None):
-        previous = self.state_norm(state)
-        if token_ids is None:
-            if self.config.latent_feedback == "identity":
-                return previous
-            # The right half of the original AR fusion projects the state.
-            projected = nn.functional.linear(
-                previous, self.input_fc.weight[:, self.hidden_size :]
-            )
-            return projected if feedback is None else projected + feedback
-        embeddings = self.embed_norm(self.embed_tokens(token_ids))
-        return self.input_fc(torch.cat([embeddings, previous], dim=-1))
-
     def _step(
         self,
         token_ids,
@@ -375,9 +313,17 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
         loop_hs_loss=None,
         ttt_step=0,
         sampled=False,
-        feedback=None,
     ):
-        hidden = self._step_input(token_ids, state, feedback)
+        embeddings = self.embed_tokens(token_ids)
+        hidden = self.input_fc(
+            torch.cat(
+                [
+                    self.embed_norm(embeddings),
+                    self.state_norm(state),
+                ],
+                dim=-1,
+            )
+        )
         position_embeddings = self._position_embeddings(
             hidden, context_positions, query_positions, context_kv, sampled, ttt_step
         )
@@ -614,77 +560,6 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
                 "training; candidate-head-only is unsupported"
             )
 
-    def _next_latent_feedback(self, normalized, step, steps, objective=None):
-        if self.config.latent_feedback != "distilled" or step + 1 == steps:
-            return None
-        # Stage two calls g outside the frozen decoder's no_grad region.
-        feedback = self.feedback_mlp(normalized)
-        if objective is not None:
-            objective.feedback.register(feedback)
-        return feedback
-
-    def _prepare_feedback_objective(self, objective, top_k, weight, chunk_size):
-        if objective is not None and self.config.latent_feedback == "distilled":
-            objective.feedback = FeedbackDistillation(
-                self,
-                objective.docs,
-                objective.valid,
-                objective.anchor_indices,
-                top_k=top_k,
-                weight=weight,
-                decay=objective.decay,
-                chunk_size=(
-                    self.config.candidate_head_chunk_size
-                    if self.candidate_head_only
-                    else chunk_size
-                ),
-            )
-
-    def _read_latent_rollout(self, states, objective, chunked_head, return_predictions):
-        predictions = []
-        if (
-            chunked_head
-            and isinstance(objective, TrainingObjective)
-            and objective.batch_latent_chunks
-        ):
-            draft_ids = chunked_latent_rollout(objective, states)
-            if return_predictions:
-                predictions = [
-                    self._target_token_ids(ids).detach() for ids in draft_ids
-                ]
-        else:
-            # Specialized objectives own their chunked projections. The dense
-            # path issues one projection over every position and horizon.
-            horizons = (None,) * len(states)
-            if not chunked_head:
-                hidden = torch.cat(states, dim=1)
-                logits = (
-                    self.candidate_head.coarse_logits(hidden)
-                    if self.low_rank_main
-                    else self.lm_head(hidden)
-                )
-                horizons = logits.split(states[0].shape[1], dim=1)
-            for step, (state, scores) in enumerate(zip(states, horizons, strict=True)):
-                self._read_training_step(
-                    scores, state, step, objective, predictions, return_predictions
-                )
-        return objective.finish(predictions) if objective is not None else predictions
-
-    def _read_training_step(
-        self, logits, normalized, step, objective, predictions, return_predictions
-    ):
-        draft_ids = (
-            objective.step(logits, normalized, step)
-            if objective is not None
-            else logits.argmax(-1)
-        )
-        if draft_ids is None:
-            return None
-        tokens = self._target_token_ids(draft_ids)
-        if return_predictions:
-            predictions.append(tokens.detach())
-        return tokens
-
     def forward(
         self,
         hidden_states,
@@ -699,8 +574,6 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
         teacher_forcing=None,
         collect_metrics=True,
         candidate_head_train_stride=1,
-        leagle_feedback_top_k=1,
-        leagle_feedback_loss_weight=1.0,
         leagle_loop_hs_loss=False,
         leagle_loop_hs_loss_weight=0.1,
         leagle_reuse_training_kv=TRAINING_DEFAULTS["leagle_reuse_training_kv"],
@@ -740,8 +613,7 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
     ):
         """Run one shared TTT recurrence with optional training execution paths.
 
-        Token-feedback models default to teacher forcing when labels are provided.
-        Latent rollout consumes only the anchor token and decodes the final state stack.
+        With teacher labels, default to ground-truth-token teacher forcing.
         Without labels, return greedy autoregressive predictions only.
         A positive max_anchors caps draft trajectories and keeps the full context.
         collect_metrics=False skips diagnostics without changing the objective.
@@ -803,10 +675,6 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
             document_ids, loss_mask, max_anchors, training=self.training
         )
         teacher_forcing = return_loss if teacher_forcing is None else teacher_forcing
-        latent_rollout = self.config.latent_rollout
-        need_predictions = return_predictions or (
-            not latent_rollout and not teacher_forcing
-        )
         with torch.set_grad_enabled(
             torch.is_grad_enabled() and not self.candidate_head_only
         ):
@@ -826,7 +694,7 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
                 stride=candidate_head_train_stride if self.training else 1,
                 grad_addmm=leagle_candidate_grad_addmm,
                 backward_recompute=leagle_candidate_backward_recompute,
-                need_predictions=need_predictions,
+                need_predictions=return_predictions or not teacher_forcing,
                 anchor_indices=anchor_indices,
             )
             if self.candidate_head_only
@@ -847,7 +715,7 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
                 cache_frozen_head_weights=leagle_cache_frozen_head_weights,
                 cache_teacher_indices=leagle_cache_teacher_indices,
                 masked_head=leagle_masked_head,
-                need_predictions=need_predictions,
+                need_predictions=return_predictions or not teacher_forcing,
                 cache_supervised=leagle_teacher_cache_supervised,
                 shared_normalization=leagle_shared_loss_normalization,
                 stream_main_loss=leagle_stream_main_loss,
@@ -862,22 +730,14 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
             else None
         )
         starts = slice(None) if anchor_indices is None else anchor_indices
-        self._prepare_feedback_objective(
-            objective,
-            leagle_feedback_top_k,
-            leagle_feedback_loss_weight,
-            leagle_loss_chunk_size,
-        )
         state, tokens = context[:, starts], input_ids[:, starts]
         query_positions = positions[:, starts]
         teacher_tokens = (
             nn.functional.pad(input_ids, (0, ttt_steps - 1))
-            if teacher_forcing and not latent_rollout
+            if teacher_forcing
             else None
         )
         predictions = []
-        latent_states = []
-        feedback = None
         caches = [None] * self.config.attention_depth
         context_cache = [None] * len(self.layers) if leagle_reuse_training_kv else None
         windows = {layer.self_attn.sliding_window for layer in self.layers}
@@ -903,7 +763,7 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
                     masks,
                     caches,
                     training_context_cache=context_cache,
-                    compute_logits=not (chunked_head or latent_rollout),
+                    compute_logits=not chunked_head,
                     selective_checkpoint=leagle_selective_checkpoint,
                     low_rank_output=self.low_rank_main,
                     loop_hs_loss=objective.loop_hs
@@ -911,27 +771,21 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
                     else None,
                     ttt_step=step,
                     sampled=anchor_indices is not None,
-                    feedback=feedback,
                 )
-            if latent_rollout:
-                latent_states.append(normalized)
-                feedback = self._next_latent_feedback(
-                    normalized, step, ttt_steps, objective
-                )
-                tokens = None
-                continue
-            tokens = self._read_training_step(
-                logits, normalized, step, objective, predictions, return_predictions
+            draft_ids = (
+                objective.step(logits, normalized, step)
+                if objective is not None
+                else logits.argmax(-1)
             )
+            if draft_ids is not None:
+                tokens = self._target_token_ids(draft_ids)
+                if return_predictions:
+                    predictions.append(tokens.detach())
             if teacher_tokens is not None and step + 1 < ttt_steps:
                 next_tokens = teacher_tokens[
                     :, step + 1 : step + 1 + input_ids.shape[1]
                 ]
                 tokens = next_tokens[:, starts]
-        if latent_rollout:
-            return self._read_latent_rollout(
-                latent_states, objective, chunked_head, return_predictions
-            )
         return objective.finish(predictions) if objective is not None else predictions
 
     def _proposal_caches(self, length, num_tokens, prepared_context, rollout_buffers):
@@ -998,9 +852,6 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
     ):
         """Greedy or sampled proposals for one prefix, without teacher forcing.
 
-        Latent rollout consumes the anchor once and reads all draft states
-        through the output head together after the final recurrence.
-
         hidden_states: [1, context_length, auxiliary_count * hidden_size], up to
         the last verified token. anchor_token: [1, 1], the next known/bonus token.
         Returns verifier-vocabulary IDs [1, num_tokens] and draft-vocabulary
@@ -1030,8 +881,6 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
         windows = {layer.self_attn.sliding_window for layer in self.layers}
         tokens = anchor_token
         proposals, all_logits = [], []
-        latent_states = [] if self.config.latent_rollout else None
-        feedback = None
         skip_full_mask = self.static_kv and bool(
             (position_ids <= position_ids[:, -1:] + 1).all()
         )
@@ -1048,7 +897,7 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
                 )
                 for window in windows
             }
-            logits, state, caches, normalized = self._step(
+            logits, state, caches, _ = self._step(
                 tokens,
                 state,
                 context,
@@ -1058,24 +907,11 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
                 caches,
                 context_kv=context_kv,
                 use_candidate_head=self.candidate_head_enabled,
-                compute_logits=latent_states is None,
-                feedback=feedback,
             )
-            if latent_states is not None:
-                latent_states.append(normalized)
-                feedback = self._next_latent_feedback(normalized, step, num_tokens)
-                tokens = None
-                continue
             tokens, logits = self._sample_proposal(logits, temperature)
             proposals.append(tokens)
             if return_logits:
                 all_logits.append(logits)
-        if latent_states is not None:
-            logits = self._output_logits(
-                torch.cat(latent_states, dim=1), self.candidate_head_enabled
-            )
-            tokens, scores = self._sample_proposal(logits, temperature)
-            return tokens, scores if return_logits else None
         scores = (
             None
             if not return_logits
@@ -1106,18 +942,12 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
         verifier_config._attn_implementation = kwargs.get(  # noqa: SLF001
             "draft_attn_impl", "simple_flex_attention"
         )
-        feedback_mode = kwargs.get("leagle_latent_feedback", "identity")
         config = LEagleSpeculatorConfig(
             transformer_layer_config=verifier_config,
             draft_vocab_size=kwargs["draft_vocab_size"],
             aux_hidden_state_layer_ids=target_layers,
             num_loops=kwargs.get("num_loops", 1),
             loop_mode=kwargs.get("loop_mode", "full"),
-            latent_rollout=kwargs.get(
-                "leagle_latent_rollout", feedback_mode != "identity"
-            ),
-            latent_feedback=feedback_mode,
-            feedback_rank=kwargs.get("leagle_feedback_rank", 256),
             norm_output=kwargs.get("norm_output", True),
             candidate_head=kwargs.get("candidate_head", False),
             candidate_rerank=kwargs.get("candidate_rerank", True),
@@ -1162,10 +992,6 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
             "teacher_forcing": True,
             "collect_metrics": True,
             "candidate_head_train_stride": kwargs.get("candidate_head_train_stride", 1),
-            "leagle_feedback_top_k": kwargs.get("leagle_feedback_top_k", 1),
-            "leagle_feedback_loss_weight": kwargs.get(
-                "leagle_feedback_loss_weight", 1.0
-            ),
             "leagle_loop_hs_loss": kwargs.get("leagle_loop_hs_loss", False),
             "leagle_loop_hs_loss_weight": kwargs.get("leagle_loop_hs_loss_weight", 0.1),
             # Predictions are unused by the trainer, even on metric steps.

@@ -37,7 +37,7 @@ from speculators.proposals.greedy import GreedyTokenProposalConfig
 from speculators.train import checkpointer as checkpointer_module
 from speculators.train import trainer as trainer_module
 from speculators.train.checkpointer import SingleGPUCheckpointer
-from speculators.train.cli import _resolve_mmuse_resume_feedback
+from speculators.train.cli import _resolve_checkpoint_rollout
 from speculators.train.config import TrainConfig
 from speculators.train.rng import capture_rng_states
 from speculators.train.trainer import Trainer, TrainerConfig
@@ -212,7 +212,7 @@ def test_auto_resume_preserves_logit_feedback(tmp_path, cpu_training, legacy):
         "logits",
     ]
     implicit = TrainConfig.resolve(flags)
-    _resolve_mmuse_resume_feedback(implicit)
+    _resolve_checkpoint_rollout(implicit)
     assert implicit.mmuse.correction_logit_feedback is saved_value
     if not saved_value:
         assert implicit.provenance["correction_logit_feedback"] == "checkpoint"
@@ -228,7 +228,7 @@ def test_auto_resume_preserves_logit_feedback(tmp_path, cpu_training, legacy):
     )
     explicit = TrainConfig.resolve([*flags, conflicting])
     with pytest.raises(ValueError, match="Cannot resume .*correction_logit_feedback"):
-        _resolve_mmuse_resume_feedback(explicit)
+        _resolve_checkpoint_rollout(explicit)
     config.correction_logit_feedback = not saved_value
     with pytest.raises(ValueError, match="Cannot resume .*correction_logit_feedback"):
         _trainer(tmp_path, config, epochs=2, resume=True)

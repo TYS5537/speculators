@@ -334,6 +334,7 @@ def build_from_sources(
     yaml_dests: set[str] = set()
     if config_path is not None:
         yaml_nested = _unwrap_stage(_load_config_file(config_path))
+        _migrate_leagle_rollout(yaml_nested)
         yaml_dests, unknown = _partition_yaml_keys(yaml_nested)
         if unknown:
             warnings.warn(
@@ -452,6 +453,28 @@ def _unwrap_stage(data: dict[str, Any]) -> dict[str, Any]:
     """
     stage = data.get("train")
     return stage if isinstance(stage, dict) else data
+
+
+def _migrate_leagle_rollout(stage: dict[str, Any]) -> None:
+    """Read inactive settings from older run.yaml files without changing the rollout."""
+    draft = stage.get("draft")
+    if isinstance(draft, dict):
+        from speculators.models.leagle.config import (  # noqa: PLC0415
+            validate_leagle_rollout,
+        )
+
+        try:
+            validate_leagle_rollout(
+                draft.pop("leagle_latent_rollout", False),
+                draft.pop("leagle_latent_feedback", "identity"),
+            )
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from exc
+        draft.pop("leagle_feedback_rank", None)
+    loss = stage.get("loss")
+    if isinstance(loss, dict):
+        loss.pop("leagle_feedback_top_k", None)
+        loss.pop("leagle_feedback_loss_weight", None)
 
 
 def _partition_yaml_keys(yaml_nested: dict[str, Any]) -> tuple[set[str], set[str]]:

@@ -321,12 +321,9 @@ def test_both_cli_paths_parse_loop_count_and_protect_checkpoint_policy():
     assert inherited["num_loops"] == 4
 
 
-@pytest.mark.parametrize(
-    ("loop_mode", "latent"),
-    [("full", False), ("attn", False), ("ffn", False), ("full", True)],
-)
+@pytest.mark.parametrize("loop_mode", ["full", "attn", "ffn"])
 def test_optimizer_step_and_real_checkpoint_reload_with_local_verifier(
-    tmp_path, loop_mode, latent
+    tmp_path, loop_mode
 ):
     template = make_model(loops=2)
     verifier = tmp_path / "verifier"
@@ -350,7 +347,6 @@ def test_optimizer_step_and_real_checkpoint_reload_with_local_verifier(
         draft_attn_impl="eager",
         num_loops=2,
         loop_mode=loop_mode,
-        leagle_latent_rollout=latent,
         ttt_steps=7,
     )
     optimizer = torch.optim.AdamW(
@@ -386,6 +382,5 @@ def test_optimizer_step_and_real_checkpoint_reload_with_local_verifier(
         torch.testing.assert_close(before, after)
     assert restored.config.num_loops == 2
     assert restored.config.loop_mode == loop_mode
-    assert restored.config.latent_rollout is latent
     assert not restored.embed_tokens.weight.requires_grad
     assert not restored.lm_head.weight.requires_grad

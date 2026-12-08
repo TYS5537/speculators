@@ -25,34 +25,6 @@ def launcher(monkeypatch):
     return module
 
 
-def test_feedback_options_pass_through_to_candidate_training(launcher):
-    args = launcher.build_parser().parse_args(
-        [
-            "--from-pretrained",
-            "ar-source",
-            "--leagle-latent-feedback",
-            "distilled",
-            "--leagle-feedback-rank",
-            "16",
-            "--leagle-feedback-top-k",
-            "4",
-            "--leagle-feedback-loss-weight",
-            "0.25",
-        ]
-    )
-    cfg = TrainConfig.resolve(launcher.training_arguments(args))
-    assert cfg.draft.candidate_head_only
-    assert cfg.draft.leagle_latent_rollout
-    assert cfg.draft.leagle_feedback_rank == 16
-    assert cfg.loss.leagle_feedback_top_k == 4
-    assert cfg.loss.leagle_feedback_loss_weight == 0.25
-    args.resume = True
-    replay = launcher.training_arguments(args)
-    assert replay[replay.index("--leagle-feedback-rank") + 1] == "16"
-    assert replay[replay.index("--leagle-latent-feedback") + 1] == "distilled"
-    assert "--leagle-feedback-top-k" not in replay
-
-
 def test_real_dry_run_resolves_stage_two_from_any_working_directory(tmp_path):
     output = tmp_path / "new output"
     result = subprocess.run(  # noqa: S603 -- Model-free dry run of a repo script.

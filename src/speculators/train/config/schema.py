@@ -39,10 +39,7 @@ from speculators.train.leagle_optimizations import (
     validate_cache_dependencies,
     validate_optimization_options,
 )
-from speculators.train.model_config import (
-    DEFAULT_FEEDBACK_RANK,
-    validate_leagle_training_options,
-)
+from speculators.train.model_config import validate_leagle_training_options
 
 # A bool that must render as an argparse ``--x/--no-x`` (``BooleanOptionalAction``)
 # even though it defaults to False. Bools defaulting to True or None get that form
@@ -130,24 +127,6 @@ class DraftArgs(_Group):
         description="LEAGLE: repeat the full stack, or only attention/FFN within "
         "each physical layer. Saved as checkpoint architecture.",
     )
-    leagle_latent_rollout: bool = Field(
-        default=False,
-        description="LEAGLE: advance from hidden states after the anchor and decode "
-        "all proposal positions together. Saved as checkpoint architecture.",
-        json_schema_extra=_CLI_BOOL_OPTIONAL,
-    )
-    leagle_latent_feedback: Literal["identity", "state_projection", "distilled"] = (
-        Field(
-            default="identity",
-            description="Hidden-state transition after the anchor. Choosing "
-            "state_projection or distilled enables LEAGLE latent rollout.",
-        )
-    )
-    leagle_feedback_rank: int = Field(
-        default=DEFAULT_FEEDBACK_RANK,
-        gt=0,
-        description="Bottleneck width for distilled latent feedback.",
-    )
     candidate_head: bool = Field(
         default=False,
         description="LEAGLE: jointly train a low-rank candidate output head.",
@@ -181,8 +160,8 @@ class DraftArgs(_Group):
     )
     candidate_head_only: bool = Field(
         default=False,
-        description="LEAGLE second stage: freeze the source backbone, train the "
-        "candidate head with KL and, in distilled mode, the feedback MLP with MSE.",
+        description="LEAGLE second stage: load --from-pretrained, freeze the draft "
+        "and train only candidate KL. Runtime training policy; not model config.",
         json_schema_extra=_CLI_BOOL_OPTIONAL,
     )
     candidate_head_init: Literal["svd", "random"] = Field(
@@ -431,18 +410,6 @@ class LossArgs(_Group):
         description="LEAGLE: align intermediate-loop normalized hidden states "
         "to the teacher with FP32 MSE. Final-loop token loss stays unchanged. "
         "Training policy only; saved in run.yaml, not model config.",
-    )
-    leagle_feedback_top_k: int = Field(
-        default=1,
-        gt=0,
-        description="Number of token embeddings in the feedback target; "
-        "1 uses the greedy token.",
-    )
-    leagle_feedback_loss_weight: float = Field(
-        default=1.0,
-        ge=0,
-        allow_inf_nan=False,
-        description="Weight of latent token-feedback distillation during training.",
     )
     leagle_loop_hs_loss_weight: float = Field(
         default=0.1,

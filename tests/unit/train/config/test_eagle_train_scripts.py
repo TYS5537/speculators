@@ -12,7 +12,7 @@ import pytest
 from speculators.models.dspark.core import DSparkDraftModel
 from speculators.models.leagle import LEagleDraftModel
 from speculators.train.config import TrainConfig
-from tests.standalone.test_qwen4b_bestarch_scripts import run_shell, training_arguments
+from tests.standalone.test_qwen4b_bestarch_scripts import training_arguments
 
 ROOT = Path(__file__).resolve().parents[4]
 BASH = shutil.which("bash") or "C:/Program Files/Git/bin/bash.exe"
@@ -50,51 +50,12 @@ def test_leagle_anchor_budget_reloads_or_overrides_saved_recipe(tmp_path):
     assert full.data.max_anchors == 0
 
 
-def test_leagle_latent_rollout_launcher_inherits_saved_recipe(tmp_path):
-    flags = launch_args("leagle", MODEL="model", LEAGLE_LATENT_ROLLOUT="1")
-    cfg = TrainConfig.resolve(flags)
-    assert cfg.draft.leagle_latent_rollout
-    assert cfg.loss.ttt_steps == 7
-    assert "_r1_latent_fullvocab" in str(cfg.trainer.save_path)
-    server = ROOT / "examples/train/leagle_qwen3_4b_700k/server.sh"
-    settings = server.read_text().split("# ============ Launch ============")[0]
-    result = run_shell(
-        f'LEAGLE_LATENT_ROLLOUT=1\n{settings}\nprintf "%s" "$HIDDEN_STATES_PATH"\n'
-    )
-    assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == cfg.flatten()["hidden_states_path"]
-    path = tmp_path / "checkpoints"
-    path.mkdir()
-    (path / "run.yaml").write_text(cfg.dump_yaml())
-    flags = launch_args("leagle", RESUME="1", OUTPUT_DIR=tmp_path.as_posix())
-    assert TrainConfig.resolve(flags).draft.leagle_latent_rollout
-
-
-def test_leagle_feedback_launcher_starts_from_ar_and_pairs_server_path():
-    flags = launch_args(
-        "leagle",
-        MODEL="model",
-        DRAFT_MODEL="ar-draft",
-        LEAGLE_LATENT_FEEDBACK="distilled",
-        LEAGLE_FEEDBACK_RANK="12",
-        LEAGLE_FEEDBACK_TOP_K="4",
-        LEAGLE_FEEDBACK_LOSS_WEIGHT="0.5",
-    )
+def test_leagle_launcher_uses_existing_draft_for_backbone_training():
+    flags = launch_args("leagle", MODEL="model", DRAFT_MODEL="ar-draft")
     cfg = TrainConfig.resolve(flags)
     assert cfg.draft.from_pretrained == "ar-draft"
-    assert cfg.draft.leagle_latent_feedback == "distilled"
-    assert cfg.draft.leagle_latent_rollout
-    assert cfg.draft.leagle_feedback_rank == 12
-    assert cfg.loss.leagle_feedback_top_k == 4
-    assert cfg.loss.leagle_feedback_loss_weight == 0.5
-    server = ROOT / "examples/train/leagle_qwen3_4b_700k/server.sh"
-    settings = server.read_text().split("# ============ Launch ============")[0]
-    result = run_shell(
-        f"LEAGLE_LATENT_FEEDBACK=distilled\n{settings}\n"
-        'printf "%s" "$HIDDEN_STATES_PATH"\n'
-    )
-    assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == cfg.flatten()["hidden_states_path"]
+    assert not cfg.draft.candidate_head_only
+    assert "--num-layers" not in flags
 
 
 @pytest.mark.parametrize("rerank", ["0", "1"])

@@ -13,7 +13,6 @@ from speculators.models.eagle3.data import shift_batch
 from speculators.models.eagle3.rotary_partial import install_partial_neox_rotary
 from speculators.models.mtp.data import shift_batch_mtp
 from speculators.models.utils import get_verifier_config
-from speculators.proposals.greedy import GreedyTokenProposalConfig
 from speculators.train.checkpointer import SingleGPUCheckpointer
 from speculators.train.config import TrainConfig
 from speculators.train.config.schema import default_max_anchors
@@ -54,9 +53,6 @@ from speculators.train.logger import (
     setup_root_logger,
 )
 from speculators.train.model_config import (
-    RESUME_ROLLOUT_FIELDS,
-    leagle_feedback_conversion,
-    plan_pretrained_config_overrides,
     resolve_resume_rollout,
     validate_draft_init_args,
 )
@@ -68,7 +64,6 @@ from speculators.train.model_init import (
 )
 from speculators.train.trainer import Trainer, TrainerConfig
 from speculators.train.vocab_setup import parse_vocab_mappings
-from speculators.utils.loading import is_config_only_dir
 
 __all__ = [
     "DRAFT_ARCH_CONFIGS",
@@ -127,26 +122,6 @@ def _resolve_checkpoint_recipe(
         and cfg.training_recipe != "legacy"
     ):
         return cfg.with_checkpoint_recipe("mmuse", "legacy")
-    if algorithm == "leagle" and (
-        getattr(saved, "latent_rollout", False)
-        or cfg.draft.leagle_latent_feedback != "identity"
-    ):
-        if algorithm != cfg.speculator_type:
-            cfg = cfg.with_checkpoint_recipe(
-                "leagle", cfg.training_recipe or "upstream"
-            )
-        proposals = saved.speculators_config
-        if proposals is not None and proposals.default_proposal_method == "greedy":
-            proposal = next(
-                method
-                for method in proposals.proposal_methods
-                if isinstance(method, GreedyTokenProposalConfig)
-            )
-            if cfg.provenance.get("ttt_steps", "default") == "default":
-                cfg.loss.ttt_steps = proposal.speculative_tokens
-                cfg._provenance["ttt_steps"] = "checkpoint"  # noqa: SLF001
-            else:
-                proposal.speculative_tokens = cfg.loss.ttt_steps
     if (
         algorithm != cfg.speculator_type
         and cfg.provenance.get("max_anchors", "default") == "default"
@@ -164,40 +139,33 @@ def _resolve_checkpoint_rollout(
         if pretrained is not None
         else cfg.speculator_type
     )
-    if cfg.draft.leagle_latent_rollout and algorithm != "leagle":
-        raise ValueError("--leagle-latent-rollout requires a LEAGLE checkpoint")
-    if algorithm not in RESUME_ROLLOUT_FIELDS:
+    if algorithm not in ("leagle", "mmuse"):
         return
-    fields = RESUME_ROLLOUT_FIELDS[algorithm]
-    group = cfg.draft if algorithm == "leagle" else cfg.mmuse
-    supplied = {
-        name
-        for name, _ in fields.values()
-        if (
+    name = "correction_logit_feedback"
+    value = None
+    if algorithm == "mmuse":
+        supplied = (
             cfg.provenance.get(name, "default") != "default"
             if cfg.provenance
-            else name in group.model_fields_set
+            else name in cfg.mmuse.model_fields_set
         )
-    }
-    values = {name: getattr(group, name) for name in supplied}
-    if pretrained is not None:
-        args = argparse.Namespace(
-            **{name: getattr(group, name) for name, _ in fields.values()}
-        )
-        inherited, overrides = plan_pretrained_config_overrides(
-            args, pretrained, supplied
-        )
-        values.update(inherited)
-        values.update({fields[field][0]: value for field, value in overrides.items()})
+        value = cfg.mmuse.correction_logit_feedback if supplied else None
+        if pretrained is not None:
+            saved = pretrained.correction_logit_feedback
+            if value is not None and value != saved:
+                raise ValueError(
+                    "--from-pretrained cannot change learned proposal semantics: "
+                    f"--correction-logit-feedback={value} (checkpoint: {saved})."
+                )
+            value = saved
     if not cfg.dry_run and not cfg.trainer.no_resume_from_checkpoint:
         checkpoint = SingleGPUCheckpointer(cfg.trainer.save_path).prev_path
         if checkpoint is not None:
-            values = resolve_resume_rollout(checkpoint, algorithm, values)
-    for name, value in values.items():
-        if value != getattr(group, name):
-            setattr(group, name, value)
-            if cfg.provenance:
-                cfg._provenance[name] = "checkpoint"  # noqa: SLF001
+            value = resolve_resume_rollout(checkpoint, algorithm, value)
+    if value is not None and value != cfg.mmuse.correction_logit_feedback:
+        cfg.mmuse.correction_logit_feedback = value
+        if cfg.provenance:
+            cfg._provenance[name] = "checkpoint"  # noqa: SLF001 -- resolved run manifest.
 
 
 def main(cfg: TrainConfig):  # noqa: C901
@@ -282,21 +250,8 @@ def main(cfg: TrainConfig):  # noqa: C901
         # transformer_layer_config is resolved later in build_draft_model.
         d2t, t2d, draft_vocab_size = None, None, None
         args.mask_token_id = None
-    elif cfg.draft.candidate_head_only or (
-        pretrained is not None
-        and leagle_feedback_conversion(args, pretrained) is not None
-        and cfg.draft.from_pretrained
-        and not is_config_only_dir(cfg.draft.from_pretrained)
-        and not any(
-            (
-                cfg.draft.draft_vocab_size,
-                cfg.draft.d2t_path,
-                cfg.draft.t2d_path,
-                cfg.draft.token_freq_path,
-            )
-        )
-    ):
-        # Preserve the source token IDs when adding new modules to trained weights.
+    elif cfg.draft.candidate_head_only:
+        # A frozen draft must retain its checkpoint-resident token mapping.
         d2t, t2d, draft_vocab_size = None, None, None
     else:
         d2t, t2d, draft_vocab_size = parse_vocab_mappings(args)

@@ -199,6 +199,39 @@ def test_unknown_key_warns_and_is_ignored(tmp_path):
     assert cfg.flatten()["lr"] == 0.3  # the valid sibling key still applies
 
 
+def test_old_ar_run_discards_inactive_rollout_fields(tmp_path):
+    stage = {
+        "speculator_type": "leagle",
+        "draft": {
+            "leagle_latent_rollout": False,
+            "leagle_latent_feedback": "identity",
+            "leagle_feedback_rank": 256,
+        },
+        "loss": {"leagle_feedback_top_k": 1, "leagle_feedback_loss_weight": 1.0},
+    }
+    path = _write(tmp_path, yaml.safe_dump({"train": stage}))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        cfg = TrainConfig.resolve(["--config", path, "--verifier-name-or-path", "m"])
+    assert "latent_rollout" not in cfg.dump_yaml()
+    assert "feedback" not in cfg.dump_yaml()
+
+
+def test_retired_latent_rollout_run_rejected_before_training(tmp_path):
+    path = _write(tmp_path, "train:\n  draft:\n    leagle_latent_rollout: true\n")
+    with pytest.raises(ConfigError, match="latent_rollout"):
+        TrainConfig.from_sources(cli={}, config_path=path, argv=[])
+
+
+@pytest.mark.parametrize("mode", ["state_projection", "distilled"])
+def test_retired_feedback_run_rejected_before_training(tmp_path, mode):
+    path = _write(tmp_path, f"train:\n  draft:\n    leagle_latent_feedback: {mode}\n")
+    with pytest.raises(
+        ConfigError, match=rf"Unsupported LEAGLE latent_feedback='{mode}'"
+    ):
+        TrainConfig.from_sources(cli={}, config_path=path, argv=[])
+
+
 def test_yaml_only_draft_init_conflict_is_rejected(tmp_path):
     # The conflict lives entirely in the file: from_pretrained plus a shaping flag.
     config_path = _write(

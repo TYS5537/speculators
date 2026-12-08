@@ -10,36 +10,6 @@ from transformers import PretrainedConfig
 
 from speculators.models.mmuse.config import MMUSE_OPTION_FIELDS, validate_mmuse_options
 
-DEFAULT_FEEDBACK_RANK = 256
-
-
-def _validate_feedback_options(speculator_type, draft, loss):
-    if draft.leagle_feedback_rank < 1 or loss.leagle_feedback_top_k < 1:
-        raise ValueError("LEAGLE feedback rank and top-k must be positive")
-    if not math.isfinite(loss.leagle_feedback_loss_weight) or (
-        loss.leagle_feedback_loss_weight < 0
-    ):
-        raise ValueError("LEAGLE feedback loss weight must be finite and nonnegative")
-    if (
-        speculator_type != "leagle"
-        and not draft.from_pretrained
-        and (
-            draft.leagle_feedback_rank != DEFAULT_FEEDBACK_RANK
-            or loss.leagle_feedback_top_k != 1
-            or loss.leagle_feedback_loss_weight != 1
-        )
-    ):
-        raise ValueError("Latent feedback settings require a LEAGLE model")
-    if draft.leagle_latent_feedback != "identity":
-        provided = getattr(draft, "model_fields_set", None)
-        if provided is None:
-            provided = getattr(draft, "_provided_model_config_dests", ())
-        if "leagle_latent_rollout" in provided and not draft.leagle_latent_rollout:
-            raise ValueError(
-                "Latent feedback conflicts with --no-leagle-latent-rollout"
-            )
-        draft.leagle_latent_rollout = True
-
 
 def validate_leagle_training_options(
     speculator_type: str,
@@ -52,15 +22,8 @@ def validate_leagle_training_options(
     ),
 ) -> None:
     """Check loop supervision and candidate training in both CLI representations."""
-    _validate_feedback_options(speculator_type, draft, loss)
     if draft.loop_mode != "full" and speculator_type != "leagle":
         raise ValueError("--loop-mode is only supported by --speculator-type leagle")
-    if (
-        draft.leagle_latent_rollout
-        and speculator_type != "leagle"
-        and not draft.from_pretrained
-    ):
-        raise ValueError("--leagle-latent-rollout requires a LEAGLE model")
     if not math.isfinite(loss.leagle_loop_hs_loss_weight) or (
         loss.leagle_loop_hs_loss_weight < 0
     ):
@@ -117,9 +80,6 @@ DECODER_SHAPING_FLAGS: dict[str, str] = {
 PRETRAINED_MODEL_CONFIG_FLAGS: dict[str, str] = {
     "num_loops": "--num-loops",
     "loop_mode": "--loop-mode",
-    "leagle_latent_rollout": "--leagle-latent-rollout",
-    "leagle_latent_feedback": "--leagle-latent-feedback",
-    "leagle_feedback_rank": "--leagle-feedback-rank",
     "candidate_head": "--candidate-head",
     "candidate_rerank": "--candidate-rerank",
     "candidate_head_rank": "--candidate-head-rank",
@@ -187,70 +147,33 @@ PRETRAINED_RUNTIME_CONFIG_FIELDS = {
 
 MMUSE_MODEL_CONFIG_FIELDS = MMUSE_OPTION_FIELDS
 
-# Model fields, their CLI destinations and historical checkpoint defaults.
-RESUME_ROLLOUT_FIELDS = {
-    "leagle": {
-        "latent_rollout": ("leagle_latent_rollout", False),
-        "latent_feedback": ("leagle_latent_feedback", "identity"),
-        "feedback_rank": ("leagle_feedback_rank", DEFAULT_FEEDBACK_RANK),
-    },
-    "mmuse": {"correction_logit_feedback": ("correction_logit_feedback", True)},
-}
 
-
-def resolve_resume_rollout(checkpoint: Path, algorithm: str, requested: dict) -> dict:
+def resolve_resume_rollout(
+    checkpoint: Path, algorithm: str, requested: bool | None
+) -> bool | None:
     """Reconcile rollout conditioning with the checkpoint selected for auto-resume."""
     path = checkpoint / "config.json"
     config = json.loads(path.read_text(encoding="utf-8"))
-    resolved = {}
-    for field, (dest, default) in RESUME_ROLLOUT_FIELDS[algorithm].items():
-        saved = config.get(field, default)
-        if (
-            type(saved) is not type(default)
-            or (
-                field == "latent_feedback"
-                and saved not in {"identity", "state_projection", "distilled"}
-            )
-            or (field == "feedback_rank" and saved < 1)
-        ):
-            raise ValueError(f"Invalid {field} in {path}: {saved!r}")
-        if dest in requested and requested[dest] != saved:
-            raise ValueError(
-                f"Cannot resume {checkpoint} with {field}={requested[dest]}: "
-                f"the checkpoint uses {saved}. Use the saved setting or a fresh path."
-            )
-        resolved[dest] = saved
-    return resolved
-
-
-def leagle_feedback_conversion(args, config, provided=None):
-    """Plan an explicit upgrade without replacing a learned feedback module."""
-    if provided is None:
-        provided = getattr(args, "_provided_model_config_dests", set())
-    if (
-        getattr(config, "speculators_model_type", None) == "leagle"
-        and "leagle_latent_feedback" in provided
-        and (
-            getattr(config, "latent_feedback", "identity"),
-            args.leagle_latent_feedback,
+    if algorithm == "leagle":
+        from speculators.models.leagle.config import (  # noqa: PLC0415
+            validate_leagle_rollout,
         )
-        in {
-            ("identity", "state_projection"),
-            ("identity", "distilled"),
-            ("state_projection", "distilled"),
-        }
-    ):
-        if "leagle_latent_rollout" in provided and not args.leagle_latent_rollout:
-            raise ValueError(
-                "Latent feedback conflicts with --no-leagle-latent-rollout"
-            )
-        rank = (
-            args.leagle_feedback_rank
-            if "leagle_feedback_rank" in provided
-            else getattr(config, "feedback_rank", DEFAULT_FEEDBACK_RANK)
+
+        validate_leagle_rollout(
+            config.get("latent_rollout", False),
+            config.get("latent_feedback", "identity"),
         )
-        return args.leagle_latent_feedback, rank
-    return None
+        return None
+    field = "correction_logit_feedback"
+    saved = config.get(field, True)
+    if not isinstance(saved, bool):
+        raise ValueError(f"Invalid {field} in {path}: {saved!r}")
+    if requested is not None and requested != saved:
+        raise ValueError(
+            f"Cannot resume {checkpoint} with {field}={requested}: "
+            f"the checkpoint uses {saved}. Use the saved setting or a fresh save path."
+        )
+    return saved
 
 
 def plan_pretrained_config_overrides(
@@ -263,26 +186,10 @@ def plan_pretrained_config_overrides(
     inherited_args: dict[str, object] = {}
     runtime_overrides: dict[str, object] = {}
 
-    if (
-        getattr(args, "leagle_latent_rollout", False)
-        and config.speculators_model_type != "leagle"
-    ):
-        raise ValueError("--leagle-latent-rollout requires a LEAGLE checkpoint")
-    conversion = leagle_feedback_conversion(args, config, provided)
-    feedback_fields = RESUME_ROLLOUT_FIELDS["leagle"]
-    if conversion:
-        mode, rank = conversion
-        runtime_overrides.update(
-            latent_rollout=True, latent_feedback=mode, feedback_rank=rank
-        )
     for dest, flag in PRETRAINED_MODEL_CONFIG_FLAGS.items():
-        field = dest.removeprefix("leagle_") if dest.startswith("leagle_") else dest
-        if not hasattr(config, field) or not hasattr(args, dest):
+        if not hasattr(config, dest) or not hasattr(args, dest):
             continue
-        if conversion and field in feedback_fields:
-            inherited_args[dest] = runtime_overrides[field]
-            continue
-        checkpoint_value = getattr(config, field)
+        checkpoint_value = getattr(config, dest)
         cli_value = getattr(args, dest)
         if dest not in provided:
             # Trainer kwargs are built from args later. Inherit the saved value so
@@ -346,13 +253,12 @@ def reconcile_pretrained_config_args(
     for dest, value in runtime_overrides.items():
         setattr(config, dest, value)
     if runtime_overrides:
-        changes = []
-        for field, value in runtime_overrides.items():
-            dest = RESUME_ROLLOUT_FIELDS["leagle"].get(field, (field, None))[0]
-            changes.append(f"{PRETRAINED_MODEL_CONFIG_FLAGS[dest]}={value!r}")
         logger.info(
-            "Applied explicit overrides to pretrained config: %s",
-            ", ".join(changes),
+            "Applied explicit runtime-only overrides to pretrained config: %s",
+            ", ".join(
+                f"{PRETRAINED_MODEL_CONFIG_FLAGS[dest]}={value!r}"
+                for dest, value in runtime_overrides.items()
+            ),
         )
 
 

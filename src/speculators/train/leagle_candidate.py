@@ -6,10 +6,7 @@ from pathlib import Path
 
 from speculators.model import SpeculatorModel
 from speculators.models.leagle.candidate_training import prepare_candidate_training
-from speculators.train.model_config import (
-    leagle_feedback_conversion,
-    reconcile_pretrained_config_args,
-)
+from speculators.train.model_config import reconcile_pretrained_config_args
 from speculators.utils.loading import is_config_only_dir
 
 logger = logging.getLogger(__name__)
@@ -63,7 +60,6 @@ def build_candidate_training_model(args, config, t2d, d2t):
                 "candidate_rerank": True,
             }
         )
-    conversion = leagle_feedback_conversion(args, config)
     reconcile_pretrained_config_args(args, planned, logger=logger)
     for current in (config, planned):
         current.transformer_layer_config._attn_implementation = args.draft_attn_impl  # noqa: SLF001
@@ -77,19 +73,16 @@ def build_candidate_training_model(args, config, t2d, d2t):
     )
     if loading_info.get("missing_keys") or loading_info.get("mismatched_keys"):
         raise ValueError("Source draft checkpoint has missing or incompatible weights")
-    if conversion is not None:
-        model.configure_latent_feedback(*conversion)
     model.config = planned
     started = time.perf_counter()
     prepare_candidate_training(model, initialization=args.candidate_head_init)
     logger.info(
         "LEAGLE candidate-only training: source=%s, initialization=%s, rank=%d, "
-        "top_k=%d, feedback=%s, setup=%.3fs",
+        "top_k=%d, setup=%.3fs; backbone frozen, candidate KL only",
         args.from_pretrained,
         args.candidate_head_init if new_head else "checkpoint",
         planned.candidate_head_rank,
         planned.candidate_head_top_k,
-        planned.latent_feedback,
         time.perf_counter() - started,
     )
     return model

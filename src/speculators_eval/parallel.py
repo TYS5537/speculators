@@ -88,7 +88,6 @@ def _proposal_worker_args(args) -> list[str]:
         "checkpoint_manifest",
         "candidate_top_k",
         "candidate_svd_rank",
-        "leagle_latent_feedback",
     ):
         value = getattr(args, name, None)
         if value is not None:

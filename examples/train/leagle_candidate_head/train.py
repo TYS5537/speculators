@@ -1,7 +1,5 @@
 #!/usr/bin/env python3
-"""Train a candidate head on a frozen LEAGLE backbone with candidate KL.
-
-Distilled latent feedback also trains its feedback MLP with an auxiliary MSE.
+"""Train only a LEAGLE candidate head from an existing draft checkpoint.
 
 Edit the settings below, then run this file with Python (it launches torchrun).
 Start the existing LEAGLE server.sh separately, with the same OUTPUT_DIR and
@@ -26,8 +24,7 @@ VLLM_ENDPOINT = "http://127.0.0.1:8003/v1"
 
 # Keys are the actual training CLI flags. Every setting can also be overridden
 # on this script's command line, e.g. --lr 0.0002 --candidate-head-rank 640.
-# On --resume, training settings come from the saved run. Explicit feedback
-# architecture options must agree with the checkpoint.
+# On --resume, saved training settings take precedence over this entire block.
 TRAIN_SETTINGS = {
     "verifier-name-or-path": "../../Qwen3-4B",
     "data-path": "../../datasets/open_perfectblend_qwen3_4b_700k",
@@ -51,10 +48,6 @@ TRAIN_SETTINGS = {
     "scheduler-warmup-ratio": 0.04,
     "ttt-steps": 7,
     "ttt-step-loss-decay": 1.0,
-    "leagle-latent-feedback": None,  # Empty inherits the source draft.
-    "leagle-feedback-rank": None,
-    "leagle-feedback-top-k": None,
-    "leagle-feedback-loss-weight": None,
     "draft-attn-impl": "sdpa",
     "hidden-states-dtype": "bfloat16",
     "noise-std": 0.0,
@@ -100,13 +93,7 @@ def build_parser():
     parser.add_argument("--dry-run", action="store_true")
     for name, value in TRAIN_SETTINGS.items():
         options = {"default": value}
-        if name == "leagle-latent-feedback":
-            options["choices"] = ("identity", "state_projection", "distilled")
-        elif name in ("leagle-feedback-rank", "leagle-feedback-top-k"):
-            options["type"] = int
-        elif name == "leagle-feedback-loss-weight":
-            options["type"] = float
-        elif value is None or isinstance(value, bool):
+        if value is None or isinstance(value, bool):
             options["action"] = argparse.BooleanOptionalAction
         else:
             options["type"] = type(value)
@@ -133,17 +120,11 @@ def training_arguments(args):
         args.vllm_endpoint,
     ]
     if args.resume:
-        architecture = []
-        for name in ("leagle-latent-feedback", "leagle-feedback-rank"):
-            value = getattr(args, name.replace("-", "_"))
-            if value is not None:
-                architecture.extend((f"--{name}", str(value)))
         return [
             "--config",
             str(output / "checkpoints/run.yaml"),
             "--resume-from-checkpoint",
             *paths,
-            *architecture,
         ]
     flags = [
         "--training-recipe",
