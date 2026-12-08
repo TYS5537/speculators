@@ -30,10 +30,9 @@ def metrics_modules(monkeypatch):
     return common, dspark
 
 
-@pytest.mark.parametrize("weighting", ["uniform", "match-draft"])
 @pytest.mark.parametrize("base_diagnostics", [False, True])
 def test_dpace_confidence_loss_and_gradient_use_main_draft_weights(
-    metrics_modules, weighting, base_diagnostics
+    metrics_modules, base_diagnostics
 ):
     common, dspark = metrics_modules
     probabilities = torch.tensor([[[0.2, 0.8], [0.4, 0.6], [0.8, 0.2]]])
@@ -50,18 +49,13 @@ def test_dpace_confidence_loss_and_gradient_use_main_draft_weights(
         loss_config=common.resolve_loss_config("ce"),
         per_position_loss_weight="dpace",
         dpace_alpha=0.5,
-        confidence_loss_weighting=weighting,
         base_logits=torch.tensor([[[-100.0, 100.0]]]).expand_as(logits)
         if base_diagnostics
         else None,
     )
     loss.backward()
 
-    weights = (
-        torch.tensor([[1.398, 0.798, 0.378]])
-        if weighting == "match-draft"
-        else torch.ones(1, 3)
-    )
+    weights = torch.tensor([[1.398, 0.798, 0.378]])
     expected_bce = torch.nn.functional.binary_cross_entropy_with_logits(
         confidence.detach(), probabilities[:, :, 0], reduction="none"
     )
@@ -113,7 +107,6 @@ def test_dpace_shared_weights_respect_anchor_and_partial_supervision(
         block_size=4,
         loss_config=common.resolve_loss_config("ce"),
         per_position_loss_weight="dpace",
-        confidence_loss_weighting="match-draft",
         sample_from_anchor=sample_from_anchor,
     )
     loss.backward()
@@ -147,7 +140,6 @@ def test_dpace_confidence_keeps_pruned_full_target_acceptance(metrics_modules):
         block_size=2,
         loss_config=common.resolve_loss_config("ce"),
         per_position_loss_weight="dpace",
-        confidence_loss_weighting="match-draft",
         target_log_normalizer=torch.zeros(1, 2),
         target_argmax_ids=torch.full((1, 2), -1),
     )
@@ -159,10 +151,7 @@ def test_dpace_confidence_keeps_pruned_full_target_acceptance(metrics_modules):
     assert metrics["full_acc_sum"].item() == 0
 
 
-@pytest.mark.parametrize("weighting", ["uniform", "match-draft"])
-def test_default_fixed_decay_ce_tv_loss_and_gradients_are_unchanged(
-    metrics_modules, weighting
-):
+def test_default_fixed_decay_ce_tv_loss_and_gradients_are_unchanged(metrics_modules):
     common, dspark = metrics_modules
     torch.manual_seed(46)
     logits = torch.randn(1, 4, 5, requires_grad=True)
@@ -177,11 +166,12 @@ def test_default_fixed_decay_ce_tv_loss_and_gradients_are_unchanged(
         mask,
         block_size=4,
         loss_config=config,
-        confidence_loss_weighting=weighting,
     )
     actual_gradients = torch.autograd.grad(actual, (logits, confidence))
     positions = torch.arange(4).unsqueeze(0)
-    weights = common.position_weights(positions.float(), 4, 7.0)
+    weights = common.dflash_loss_decay(
+        positions.float(), gamma=7.0, sample_from_anchor=True
+    )
     expected, _ = common.compound_loss(
         logits, targets, mask, positions, config, decay_fn=lambda *_args, **_kw: weights
     )
@@ -189,8 +179,9 @@ def test_default_fixed_decay_ce_tv_loss_and_gradients_are_unchanged(
     bce = torch.nn.functional.binary_cross_entropy_with_logits(
         confidence, overlap, reduction="none"
     )
-    confidence_weights = weights if weighting == "match-draft" else None
-    expected = expected + dspark._masked_weighted_mean(bce, mask, confidence_weights)
+    expected = (
+        expected + ((bce * mask * weights).sum(dim=1) / (mask.sum(dim=1) + 1e-8)).mean()
+    )
     expected_gradients = torch.autograd.grad(expected, (logits, confidence))
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     for actual_grad, expected_grad in zip(

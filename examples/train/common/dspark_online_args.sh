@@ -26,7 +26,6 @@ build_dspark_online_train_args() {
         --confidence-head-with-markov
         --loss-fn "$LOSS_FN"
         --confidence-head-alpha "$CONFIDENCE_HEAD_ALPHA"
-        --confidence-loss-weighting "$CONFIDENCE_LOSS_WEIGHTING"
         --on-missing generate
         --on-generate delete
     )

@@ -94,10 +94,7 @@ nohup env ASCEND_RT_VISIBLE_DEVICES="$TRAIN_NPUS" torchrun \
     --markov-rank "$MARKOV_RANK" --markov-head-type "$MARKOV_HEAD_TYPE" \
     --enable-confidence-head --confidence-head-with-markov \
     --loss-fn "$LOSS_FN" \
-    --confidence-head-alpha 1.0 --confidence-length-alpha 0.0 \
-    --confidence-loss-weighting match-draft --no-confidence-detach-features \
-    --first-error-focal-alpha 0.0 --adaptive-loss none \
-    --no-ssal-curriculum --ssal-curriculum-start 0.1 --ssal-curriculum-end 0.6 \
+    --confidence-head-alpha 1.0 \
     --on-missing generate --on-generate delete \
     > "$LOG_FILE" 2>&1 &
 

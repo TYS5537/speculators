@@ -37,8 +37,6 @@ class DSparkDraftModel(DFlashDraftModel):
         """Initialize the sequential and confidence heads."""
         hidden_size = config.transformer_layer_config.hidden_size
         self.markov_head: MarkovHead | None = None
-        # Kept as an empty capability for shared evaluators, not an architecture.
-        self.correction_head = None
         if config.markov_rank > 0:
             self.markov_head = MarkovHead(
                 verifier_vocab_size=self.verifier_vocab_size,
@@ -88,7 +86,6 @@ class DSparkDraftModel(DFlashDraftModel):
                 if confidence_head_with_markov_arg is None
                 else confidence_head_with_markov_arg
             ),
-            confidence_detach_features=kwargs.get("confidence_detach_features", False),
         )
 
         model = cls(config=config)
@@ -105,15 +102,6 @@ class DSparkDraftModel(DFlashDraftModel):
         gamma = kwargs.get("dflash_decay_gamma", float(kwargs.get("block_size", 7)))
         max_anchors = kwargs.get("max_anchors", 3072)
         confidence_head_alpha = kwargs.get("confidence_head_alpha", 1.0)
-        confidence_length_alpha = kwargs.get("confidence_length_alpha", 0.0)
-        confidence_loss_weighting = kwargs.get(
-            "confidence_loss_weighting", "match-draft"
-        )
-        first_error_focal_alpha = kwargs.get("first_error_focal_alpha", 0.0)
-        adaptive_loss = kwargs.get("adaptive_loss", "none")
-        ssal_curriculum = kwargs.get("ssal_curriculum", False)
-        ssal_curriculum_start = kwargs.get("ssal_curriculum_start", 0.1)
-        ssal_curriculum_end = kwargs.get("ssal_curriculum_end", 0.6)
         per_position_loss_weight = kwargs.get(
             "per_position_loss_weight", "fixed-exp-decay"
         )
@@ -123,11 +111,6 @@ class DSparkDraftModel(DFlashDraftModel):
             "gamma": gamma,
             "max_anchors": max_anchors,
             "confidence_head_alpha": confidence_head_alpha,
-            "confidence_length_alpha": confidence_length_alpha,
-            "confidence_loss_weighting": confidence_loss_weighting,
-            "first_error_focal_alpha": first_error_focal_alpha,
-            "adaptive_loss": adaptive_loss,
-            "ssal_decay_weight": 0.0,
             "per_position_loss_weight": per_position_loss_weight,
             "dpace_alpha": dpace_alpha,
         }
@@ -135,25 +118,14 @@ class DSparkDraftModel(DFlashDraftModel):
             shared["tv_loss_fn"] = resolve_training_loss(**{**kwargs, "loss_fn": "tv"})[
                 "tv"
             ][0]
-        train_kw = dict(shared)
-        if ssal_curriculum:
-            train_kw["ssal_curriculum"] = True
-            train_kw["ssal_curriculum_start"] = ssal_curriculum_start
-            train_kw["ssal_curriculum_end"] = ssal_curriculum_end
-        return train_kw, dict(shared)
+        return dict(shared), dict(shared)
 
     @staticmethod
     def _confidence_features(
         hidden_states: torch.Tensor,
         sequential_states: torch.Tensor | None,
-        *,
-        detach: bool,
     ) -> torch.Tensor:
-        """Build consistently coupled or detached confidence-head features."""
-        if detach:
-            hidden_states = hidden_states.detach()
-            if sequential_states is not None:
-                sequential_states = sequential_states.detach()
+        """Build confidence features that retain gradients to the drafter."""
         if sequential_states is None:
             return hidden_states
         return torch.cat(
@@ -173,11 +145,6 @@ class DSparkDraftModel(DFlashDraftModel):
         gamma: float = 7.0,
         max_anchors: int = 3072,
         confidence_head_alpha: float = 1.0,
-        confidence_length_alpha: float = 0.0,
-        confidence_loss_weighting: str = "match-draft",
-        first_error_focal_alpha: float = 0.0,
-        adaptive_loss: str = "none",
-        ssal_decay_weight: torch.Tensor | float = 0.0,
         per_position_loss_weight: str = "fixed-exp-decay",
         dpace_alpha: float = 0.5,
         **kwargs,
@@ -230,7 +197,6 @@ class DSparkDraftModel(DFlashDraftModel):
             features = self._confidence_features(
                 hidden_blocks,
                 prev_emb if self.config.confidence_head_with_markov else None,
-                detach=self.config.confidence_detach_features,
             )
             confidence_logits = self.confidence_head(features).reshape(
                 1, mask_tokens_size
@@ -244,11 +210,6 @@ class DSparkDraftModel(DFlashDraftModel):
             loss_config=loss_config or _DEFAULT_LOSS_CONFIG,
             gamma=gamma,
             confidence_head_alpha=confidence_head_alpha,
-            confidence_length_alpha=confidence_length_alpha,
-            confidence_loss_weighting=confidence_loss_weighting,
-            first_error_focal_alpha=first_error_focal_alpha,
-            adaptive_loss=adaptive_loss,
-            ssal_decay_weight=ssal_decay_weight,
             base_logits=base_logits if self.markov_head is not None else None,
             per_position_loss_weight=per_position_loss_weight,
             dpace_alpha=dpace_alpha,

@@ -16,9 +16,8 @@ DECODER_SHAPING_FLAGS: dict[str, str] = {
 }
 
 # Model-config options that would otherwise be silently ignored when a complete
-# checkpoint is restored via --from-pretrained. Most change parameter shapes or
-# learned proposal semantics and therefore must match the checkpoint. The small
-# runtime-only subset below can safely change without adding/removing weights.
+# checkpoint is restored via --from-pretrained. These change parameter shapes or
+# learned proposal semantics and therefore must match the checkpoint.
 PRETRAINED_MODEL_CONFIG_FLAGS: dict[str, str] = {
     "target_hidden_state_format": "--target-hidden-state-format",
     "block_size": "--block-size",
@@ -28,24 +27,17 @@ PRETRAINED_MODEL_CONFIG_FLAGS: dict[str, str] = {
     "markov_head_type": "--markov-head-type",
     "enable_confidence_head": "--enable-confidence-head",
     "confidence_head_with_markov": "--confidence-head-with-markov",
-    "confidence_detach_features": "--confidence-detach-features",
 }
-
-PRETRAINED_RUNTIME_CONFIG_FIELDS = {"confidence_detach_features"}
-
-
-# Model fields, their CLI destinations and historical checkpoint defaults.
 
 
 def plan_pretrained_config_overrides(
     args: argparse.Namespace,
     config: PretrainedConfig,
     provided: set[str],
-) -> tuple[dict[str, object], dict[str, object]]:
-    """Collect inherited arguments and allowed overrides without mutating either."""
+) -> dict[str, object]:
+    """Validate explicit options and collect values inherited from a checkpoint."""
     incompatible: list[str] = []
     inherited_args: dict[str, object] = {}
-    runtime_overrides: dict[str, object] = {}
 
     if config.speculators_model_type != "dspark":
         raise ValueError("This branch trains DSpark checkpoints only")
@@ -62,12 +54,7 @@ def plan_pretrained_config_overrides(
             continue
         if cli_value == checkpoint_value:
             continue
-        if dest in PRETRAINED_RUNTIME_CONFIG_FIELDS:
-            runtime_overrides[dest] = cli_value
-        else:
-            incompatible.append(
-                f"{flag}={cli_value!r} (checkpoint: {checkpoint_value!r})"
-            )
+        incompatible.append(f"{flag}={cli_value!r} (checkpoint: {checkpoint_value!r})")
 
     if incompatible:
         raise ValueError(
@@ -76,7 +63,7 @@ def plan_pretrained_config_overrides(
             "option(s), use matching values, or start a fresh model without "
             "--from-pretrained."
         )
-    return inherited_args, runtime_overrides
+    return inherited_args
 
 
 def reconcile_pretrained_config_args(
@@ -85,25 +72,14 @@ def reconcile_pretrained_config_args(
     *,
     logger: logging.Logger,
 ) -> None:
-    """Validate the complete checkpoint/CLI merge, then commit it to both objects."""
+    """Validate the checkpoint/CLI merge, then inherit saved model options."""
     provided = set(getattr(args, "_provided_model_config_dests", set()))
-    inherited_args, runtime_overrides = plan_pretrained_config_overrides(
-        args, config, provided
-    )
+    inherited_args = plan_pretrained_config_overrides(args, config, provided)
 
     for dest, value in inherited_args.items():
         setattr(args, dest, value)
-    for dest, value in runtime_overrides.items():
-        setattr(config, dest, value)
-    if runtime_overrides:
-        changes = []
-        for field, value in runtime_overrides.items():
-            dest = field
-            changes.append(f"{PRETRAINED_MODEL_CONFIG_FLAGS[dest]}={value!r}")
-        logger.info(
-            "Applied explicit overrides to pretrained config: %s",
-            ", ".join(changes),
-        )
+    if inherited_args:
+        logger.debug("Inherited model options from checkpoint: %s", inherited_args)
 
 
 def draft_init_conflict(

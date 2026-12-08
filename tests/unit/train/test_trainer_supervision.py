@@ -169,7 +169,6 @@ def _make_trainer(module, tmp_path, batches, *, distributed=False):
     trainer.current_epoch = 0
     trainer.global_step = 1
     trainer._resume_local_step = 0
-    trainer._ssal_curriculum = False
     trainer.optimizers = [torch.optim.AdamW(trainer.model.parameters(), lr=0.01)]
     trainer.schedulers = [
         torch.optim.lr_scheduler.StepLR(trainer.optimizers[0], 1, 0.9)

@@ -123,12 +123,11 @@ def recipe_values(kind):
         "MARKOV_HEAD_TYPE": "vanilla",
         "LOSS_FN": '{"ce": 0.1, "tv": 0.9}',
         "CONFIDENCE_HEAD_ALPHA": "1.0",
-        "CONFIDENCE_LOSS_WEIGHTING": "match-draft",
         "DRAFT_ATTN_IMPL": "eager",
     }
 
 
-def expected_train_arguments(values, attention_args=(), *, legacy=True):
+def expected_train_arguments(values, attention_args=()):
     return [
         "--verifier-name-or-path",
         values["MODEL"],
@@ -167,11 +166,6 @@ def expected_train_arguments(values, attention_args=(), *, legacy=True):
         values["LOSS_FN"],
         "--confidence-head-alpha",
         values["CONFIDENCE_HEAD_ALPHA"],
-        *(
-            ["--confidence-loss-weighting", values["CONFIDENCE_LOSS_WEIGHTING"]]
-            if legacy
-            else []
-        ),
         "--on-missing",
         "generate",
         "--on-generate",
@@ -321,7 +315,7 @@ class DSparkOnlineScriptTests(unittest.TestCase):
                 "--nproc_per_node",
                 "4" if kind == "ascend" else "1",
                 *(["scripts/train.py"] if legacy else ["-m", "speculators.train"]),
-                *expected_train_arguments(values, attention, legacy=legacy),
+                *expected_train_arguments(values, attention),
             ],
         )
         probe = (

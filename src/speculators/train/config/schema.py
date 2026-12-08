@@ -505,16 +505,8 @@ class DFlashArgs(_Group):
 class DSparkArgs(_Group):
     """DSpark-exclusive heads (sequential Markov head + confidence head)."""
 
-    confidence_detach_features: bool = Field(
-        default=False, json_schema_extra=_CLI_BOOL_OPTIONAL
-    )
-    confidence_length_alpha: float = Field(default=0.0, ge=0.0)
-    confidence_loss_weighting: Literal["uniform", "match-draft"] = "match-draft"
-    first_error_focal_alpha: float = Field(default=0.0, ge=0.0)
-    adaptive_loss: Literal["none", "cat", "ssal"] = "none"
-    ssal_curriculum: bool = Field(default=False, json_schema_extra=_CLI_BOOL_OPTIONAL)
-    ssal_curriculum_start: float = 0.1
-    ssal_curriculum_end: float = 0.6
+    # Old experiment options must not silently change the requested recipe.
+    model_config = ConfigDict(extra="forbid", validate_assignment=False)
 
     markov_rank: int = Field(
         default=256,

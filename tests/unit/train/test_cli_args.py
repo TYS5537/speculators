@@ -86,8 +86,6 @@ def test_dspark_explicit_recipe_overrides_win(monkeypatch):
             "2",
             "--loss-fn",
             "kl_div",
-            "--confidence-loss-weighting",
-            "uniform",
         ],
     )
     assert args.block_size == 8
@@ -95,7 +93,6 @@ def test_dspark_explicit_recipe_overrides_win(monkeypatch):
     assert args.num_layers == 3
     assert args.epochs == 2
     assert args.loss_fn == "kl_div"
-    assert args.confidence_loss_weighting == "uniform"
 
 
 def test_dspark_compound_loss(monkeypatch):
@@ -116,31 +113,6 @@ def test_dspark_confidence_head_alpha(monkeypatch):
     train_kw, val_kw = DSparkDraftModel.get_trainer_kwargs(**vars(args))
     assert train_kw["confidence_head_alpha"] == 0.5
     assert val_kw["confidence_head_alpha"] == 0.5
-
-
-def test_dspark_adaptive_and_confidence_cli(monkeypatch):
-    args = _parse(
-        monkeypatch,
-        [
-            "--adaptive-loss",
-            "ssal",
-            "--ssal-curriculum",
-            "--confidence-length-alpha",
-            "0.1",
-            "--confidence-loss-weighting",
-            "match-draft",
-            "--first-error-focal-alpha",
-            "0.3",
-        ],
-    )
-    train_kw, val_kw = DSparkDraftModel.get_trainer_kwargs(**vars(args))
-    assert train_kw["adaptive_loss"] == "ssal"
-    assert train_kw["ssal_curriculum"] is True
-    assert train_kw["confidence_length_alpha"] == 0.1
-    assert train_kw["confidence_loss_weighting"] == "match-draft"
-    assert train_kw["first_error_focal_alpha"] == 0.3
-    assert "ssal_curriculum" not in val_kw
-    assert val_kw["ssal_decay_weight"] == 0.0
 
 
 @pytest.mark.parametrize(

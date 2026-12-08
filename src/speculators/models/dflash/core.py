@@ -62,6 +62,7 @@ def _reject_enhanced_baseline_features(
         "dflash2_dynamic_conv",
         "dflash2_candidate_selector",
         "enable_correction_head",
+        "confidence_detach_features",
         "correction_hidden_aux_loss",
         "correction_lm_head_fusion",
         "correction_hidden_feedback",

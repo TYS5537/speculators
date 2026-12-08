@@ -2,11 +2,14 @@
 
 from functools import partial
 
+import pytest
 import torch
 
 from speculators.losses import resolve_loss_config
 from speculators.losses.eager import tv_loss
+from speculators.models.dspark.core import DSparkDraftModel
 from speculators.models.dspark.metrics import compute_metrics as _compute_metrics
+from speculators.models.dspark.model_definitions import ConfidenceHead
 
 compute_metrics = partial(_compute_metrics, tv_loss_fn=tv_loss)
 _DEFAULT_LOSS = resolve_loss_config('{"ce": 0.1, "tv": 0.9}', "eager")
@@ -234,3 +237,138 @@ class TestComputeMetrics:
             assert key in metrics
         # all metric values must be tensors (so dist.reduce works in the trainer)
         assert all(torch.is_tensor(v) for v in metrics.values())
+
+
+@pytest.mark.parametrize("sample_from_anchor", [False, True])
+@pytest.mark.parametrize("position_weight", ["fixed-exp-decay", "dpace"])
+def test_base_diagnostics_preserve_markov_loss_and_gradients(
+    sample_from_anchor, position_weight
+):
+    generator = torch.Generator().manual_seed(83)
+    values = torch.randn(1, 8, 5, generator=generator)
+    targets = torch.randn(1, 8, 5, generator=generator)
+    confidence_values = torch.randn(1, 8, generator=generator)
+    base = torch.randn(1, 8, 5, generator=generator, requires_grad=True)
+    mask = torch.tensor([[1, 1, 1, 0, 1, 1, 0, 0]], dtype=torch.float32)
+    if not sample_from_anchor:
+        mask[:, ::4] = 0
+    loss_config = (
+        resolve_loss_config("ce", "eager")
+        if position_weight == "dpace"
+        else _DEFAULT_LOSS
+    )
+    results = []
+    for diagnostics in (False, True):
+        logits = values.clone().requires_grad_()
+        confidence = confidence_values.clone().requires_grad_()
+        loss, metrics = compute_metrics(
+            logits,
+            targets,
+            confidence,
+            mask,
+            4,
+            loss_config=loss_config,
+            sample_from_anchor=sample_from_anchor,
+            per_position_loss_weight=position_weight,
+            base_logits=base if diagnostics else None,
+        )
+        loss.backward()
+        results.append((loss.detach(), logits.grad, confidence.grad))
+        if diagnostics:
+            assert not metrics["base_loss_sum"].requires_grad
+            assert not metrics["markov_loss_sum"].requires_grad
+            torch.testing.assert_close(
+                loss.detach(),
+                metrics["markov_loss_sum"] + metrics["confidence_loss_sum"],
+            )
+    for actual, expected in zip(results[0], results[1], strict=True):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert base.grad is None
+
+
+@pytest.mark.parametrize(
+    ("mask_values", "expected_correct", "expected_wrong", "expected_gain"),
+    [([1, 1, 1, 1], 2, 1, 1), ([0, 1, 1, 0], 1, 1, 0)],
+)
+def test_markov_diagnostics_measure_improvements_and_harm(
+    mask_values, expected_correct, expected_wrong, expected_gain
+):
+    base = _ids_to_logits(torch.tensor([[0, 1, 2, 3]]), 4)
+    logits = _ids_to_logits(torch.tensor([[1, 2, 3, 3]]), 4)
+    targets = _ids_to_logits(torch.tensor([[1, 1, 3, 3]]), 4)
+    mask = torch.tensor([mask_values], dtype=torch.float32)
+    loss, metrics = compute_metrics(
+        logits, targets, None, mask, 4, loss_config=_DEFAULT_LOSS, base_logits=base
+    )
+    reference_base_loss, _ = compute_metrics(
+        base, targets, None, mask, 4, loss_config=_DEFAULT_LOSS
+    )
+    torch.testing.assert_close(metrics["markov_loss_sum"], loss)
+    torch.testing.assert_close(metrics["base_loss_sum"], reference_base_loss)
+    assert metrics["markov_accept_rate_gain_sum"].item() == pytest.approx(expected_gain)
+    assert metrics["markov_accept_len_gain_sum"].item() == pytest.approx(expected_gain)
+    assert (
+        metrics["markov_argmax_change_rate_sum"].item()
+        == expected_correct + expected_wrong
+    )
+    assert metrics["markov_argmax_change_rate_total"].item() == mask.sum().item()
+    torch.testing.assert_close(
+        metrics["markov_logit_rms_sum"],
+        ((logits - base).square().mean(-1).sqrt() * mask).sum(),
+    )
+    assert metrics["markov_head_change_correct_count_sum"].item() == expected_correct
+    assert metrics["markov_head_change_wrong_count_sum"].item() == expected_wrong
+    assert metrics["markov_head_harmed_count_sum"].item() == expected_wrong
+    assert metrics["markov_head_change_accuracy_sum"].item() == expected_correct
+    assert (
+        metrics["markov_head_change_accuracy_total"].item()
+        == expected_correct + expected_wrong
+    )
+
+
+def test_identical_base_and_markov_predictions_have_zero_diagnostic_gain():
+    logits = _ids_to_logits(torch.tensor([[1, 0, 2, 3]]), 4)
+    targets = _ids_to_logits(torch.tensor([[1, 1, 2, 0]]), 4)
+    _, metrics = compute_metrics(
+        logits,
+        targets,
+        None,
+        torch.ones(1, 4),
+        4,
+        loss_config=_DEFAULT_LOSS,
+        base_logits=logits,
+    )
+    torch.testing.assert_close(metrics["base_loss_sum"], metrics["markov_loss_sum"])
+    for name in (
+        "accept_rate_gain",
+        "accept_len_gain",
+        "logit_rms",
+        "argmax_change_rate",
+    ):
+        assert metrics[f"markov_{name}_sum"].item() == pytest.approx(0.0, abs=1e-7)
+    assert metrics["markov_head_change_correct_count_sum"].item() == 0
+    assert metrics["markov_head_harmed_count_sum"].item() == 0
+
+
+@pytest.mark.parametrize("with_markov", [False, True])
+def test_confidence_bce_propagates_to_its_backbone_and_markov_features(with_markov):
+    hidden = torch.zeros(1, 4, 3, requires_grad=True)
+    sequential = torch.zeros(1, 4, 2, requires_grad=True) if with_markov else None
+    features = DSparkDraftModel._confidence_features(hidden, sequential)
+    head = ConfidenceHead(features.shape[-1])
+    with torch.no_grad():
+        head.proj.weight.fill_(1)
+        head.proj.bias.zero_()
+    logits = _ids_to_logits(torch.tensor([[0, 0, 0, 0]]), 2)
+    targets = logits.clone()
+    mask = torch.tensor([[1.0, 1.0, 0.0, 0.0]])
+    loss, _ = compute_metrics(
+        logits, targets, head(features), mask, 4, loss_config=_DEFAULT_LOSS
+    )
+    loss.backward()
+    expected = -0.5 * torch.exp(-torch.arange(4, dtype=torch.float32) / 7) * mask[0] / 2
+    torch.testing.assert_close(hidden.grad, expected.reshape(1, 4, 1).expand_as(hidden))
+    if with_markov:
+        torch.testing.assert_close(
+            sequential.grad, expected.reshape(1, 4, 1).expand_as(sequential)
+        )

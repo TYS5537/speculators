@@ -59,7 +59,6 @@ def _isolate_trainer(monkeypatch, *, distributed=False, remote_error=None):
         "setup_trainer",
         "setup_model",
         "setup_optimizer",
-        "_init_loss_curricula",
     ):
         hooks[name] = Mock()
         monkeypatch.setattr(Trainer, name, hooks[name])

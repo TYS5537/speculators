@@ -35,6 +35,5 @@ train:
     enable_confidence_head: true
     confidence_head_with_markov: true
     confidence_head_alpha: 1.0
-    confidence_loss_weighting: match-draft
   loss:
     loss_fn: '{"ce": 0.1, "tv": 0.9}'

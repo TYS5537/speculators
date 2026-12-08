@@ -228,21 +228,17 @@ def test_confidence_uses_fifteen_percent_absolute_probability(metrics_modules):
         target_log_normalizer=torch.zeros(1, 1),
         target_argmax_ids=torch.full((1, 1), -1),
         base_logits=logits.detach(),
-        rollout_logits=logits.detach(),
-        collaboration_base_logits=logits.detach(),
     )
     loss.backward()
     assert confidence.grad.item() == pytest.approx(0.35, abs=1e-5)
-    for prefix in ("accept", "base_accept", "rollout_accept", "correction_only_accept"):
+    for prefix in ("accept", "base_accept"):
         rate = metrics[f"{prefix}_rate_sum"] / metrics[f"{prefix}_rate_total"]
         assert rate.item() == pytest.approx(0.15)
     assert metrics["full_acc_sum"].item() == 0
-    assert metrics["rollout_full_acc_sum"].item() == 0
 
 
-@pytest.mark.parametrize("adaptive_loss", ["none", "cat"])
 def test_full_target_statistics_leave_conditional_kd_values_and_gradients_unchanged(
-    metrics_modules, adaptive_loss
+    metrics_modules,
 ):
     common, _, dspark = metrics_modules
     torch.manual_seed(76)
@@ -266,46 +262,12 @@ def test_full_target_statistics_leave_conditional_kd_values_and_gradients_unchan
             torch.ones(1, 6),
             3,
             loss_config={"ce": (common.ce_loss, 0.1), "tv": (common.tv_loss, 0.9)},
-            adaptive_loss=adaptive_loss,
-            first_error_focal_alpha=0.2,
             **kwargs,
         )
         loss.backward()
         results.append((loss.detach(), logits.grad))
     for actual, expected in zip(results[0], results[1], strict=True):
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-
-
-@pytest.mark.parametrize("algorithm", ["dflash", "dspark"])
-def test_sparse_candidates_cannot_match_an_out_of_subset_target(
-    metrics_modules, algorithm
-):
-    common, dflash, dspark = metrics_modules
-    targets = torch.tensor([[[0.10, 0.05]]]).log()
-    kwargs = {
-        "loss_config": {"tv": (common.tv_loss, 1.0)},
-        "sample_from_anchor": True,
-        "proposal_candidate_ids": torch.tensor([[[0]]]),
-        "proposal_candidate_logits": torch.zeros(1, 1, 1),
-        "target_argmax_ids": torch.full((1, 1), -1),
-    }
-    if algorithm == "dflash":
-        _, metrics = dflash.compute_metrics(
-            targets, targets, torch.ones(1, 1), 1, **kwargs
-        )
-    else:
-        _, metrics = dspark.compute_metrics(
-            targets,
-            targets,
-            None,
-            torch.ones(1, 1),
-            1,
-            target_log_normalizer=torch.zeros(1, 1),
-            **kwargs,
-        )
-        assert metrics["accept_rate_sum"].item() == pytest.approx(0.10)
-    assert metrics["full_acc_sum"].item() == 0
-    assert metrics["position_0_acc_sum"].item() == 0
 
 
 def _load_vocab_mixin():

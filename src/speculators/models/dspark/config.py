@@ -72,15 +72,7 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
     confidence_head_with_markov: bool = Field(
         default=True,
         description=(
-            "Concatenate the active sequential state (Markov embedding or causal "
-            "correction state) with the backbone hidden state for confidence."
-        ),
-    )
-    confidence_detach_features: bool = Field(
-        default=False,
-        description=(
-            "Detach backbone and sequential features before ConfidenceHead. "
-            "False lets confidence loss train the active Markov/correction path; "
-            "True makes confidence a fully auxiliary observer."
+            "Concatenate the Markov previous-token embedding with the backbone "
+            "hidden state as the confidence-head input."
         ),
     )

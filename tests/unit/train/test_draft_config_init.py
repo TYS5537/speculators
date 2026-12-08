@@ -309,19 +309,35 @@ def test_load_draft_config_missing_model_type_raises(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_pretrained_config_unspecified_runtime_value_inherits_checkpoint():
+def test_pretrained_config_unspecified_head_option_inherits_checkpoint():
     args = SimpleNamespace(
-        confidence_detach_features=False,
+        confidence_head_with_markov=False,
         _provided_model_config_dests=set(),
     )
     config = SimpleNamespace(
-        speculators_model_type="dspark", confidence_detach_features=True
+        speculators_model_type="dspark", confidence_head_with_markov=True
     )
 
     _reconcile_pretrained_config_args(args, config)  # type: ignore[arg-type]
 
-    assert args.confidence_detach_features is True
-    assert config.confidence_detach_features is True
+    assert args.confidence_head_with_markov is True
+    assert config.confidence_head_with_markov is True
+
+
+def test_pretrained_config_rejects_changed_confidence_head_inputs():
+    args = SimpleNamespace(
+        confidence_head_with_markov=False,
+        _provided_model_config_dests={"confidence_head_with_markov"},
+    )
+    config = SimpleNamespace(
+        speculators_model_type="dspark", confidence_head_with_markov=True
+    )
+
+    with pytest.raises(ValueError, match="--confidence-head-with-markov"):
+        _reconcile_pretrained_config_args(args, config)  # type: ignore[arg-type]
+
+    assert args.confidence_head_with_markov is False
+    assert config.confidence_head_with_markov is True
 
 
 # ---------------------------------------------------------------------------

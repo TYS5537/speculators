@@ -20,7 +20,7 @@ from speculators.models.metrics import (
 _DEFAULT_LOSS_CONFIG: LossConfig = {"kl_div": (kl_div_loss, 1.0)}
 
 
-def compute_metrics(  # noqa: C901
+def compute_metrics(
     logits: torch.Tensor,  # shape: [1, num_anchors*block_size, draft_vocab_size]
     targets: torch.Tensor,  # shape: [1, num_anchors*block_size, draft_vocab_size]
     loss_mask: torch.Tensor,  # shape: [1, num_anchors*block_size]
@@ -30,8 +30,6 @@ def compute_metrics(  # noqa: C901
     per_position_loss_weight: str = "fixed-exp-decay",
     dpace_alpha: float = 0.5,
     sample_from_anchor: bool = False,
-    proposal_candidate_ids: torch.Tensor | None = None,
-    proposal_candidate_logits: torch.Tensor | None = None,
     *,
     target_argmax_ids: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict]:
@@ -82,21 +80,7 @@ def compute_metrics(  # noqa: C901
         decay_fn=decay_fn,
     )
 
-    if (proposal_candidate_ids is None) != (proposal_candidate_logits is None):
-        raise ValueError(
-            "proposal_candidate_ids and proposal_candidate_logits must be set together"
-        )
-    if proposal_candidate_ids is not None:
-        if proposal_candidate_logits is None:
-            raise RuntimeError("Proposal candidate logits are missing")
-        if proposal_candidate_ids.shape != proposal_candidate_logits.shape:
-            raise ValueError("Proposal candidate IDs and logits must align")
-        if proposal_candidate_ids.shape[:-1] != logits.shape[:-1]:
-            raise ValueError("Proposal candidates must align with draft positions")
-        selected = proposal_candidate_logits.argmax(dim=-1, keepdim=True)
-        pred_ids = proposal_candidate_ids.gather(-1, selected).squeeze(-1)
-    else:
-        pred_ids = torch.argmax(logits, dim=-1)
+    pred_ids = torch.argmax(logits, dim=-1)
     target_ids = (
         torch.argmax(targets, dim=-1)
         if target_argmax_ids is None

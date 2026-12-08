@@ -13,7 +13,8 @@ ROOT = Path(__file__).resolve().parents[4]
 CONFIG = ROOT / "examples/train/configs/local/dspark_qwen3_0_6b_sharegpt.yaml"
 
 # Independent argv from the historical Qwen3-0.6B launcher, before its replacement
-# by the upstream example. Keep the reference values out of the YAML loader.
+# by the upstream example. Confidence BCE now always matches draft weighting,
+# so the removed weighting selector is omitted. Keep reference values out of YAML.
 HISTORICAL_ARGS = [
     "--verifier-name-or-path",
     "Qwen/Qwen3-0.6B",
@@ -53,8 +54,6 @@ HISTORICAL_ARGS = [
     '{"ce": 0.1, "tv": 0.9}',
     "--confidence-head-alpha",
     "1.0",
-    "--confidence-loss-weighting",
-    "match-draft",
     "--on-missing",
     "generate",
     "--on-generate",

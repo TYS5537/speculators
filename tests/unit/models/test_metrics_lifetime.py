@@ -29,19 +29,11 @@ def _inputs(dtype=torch.float32):
 
 
 @pytest.mark.parametrize("base_diagnostics", [False, True])
-@pytest.mark.parametrize("proposal", [False, True])
-def test_overlap_probabilities_are_released_before_loss(
-    monkeypatch, base_diagnostics, proposal
-):
+def test_overlap_probabilities_are_released_before_loss(monkeypatch, base_diagnostics):
     inputs = _inputs()
     inputs.update(
-        rollout_logits=inputs["targets"].flip(-1),
-        collaboration_base_logits=inputs["targets"].roll(1, dims=-1),
         base_logits=inputs["targets"].clone() if base_diagnostics else None,
     )
-    if proposal:
-        scores, ids = inputs["logits"].topk(3, dim=-1)
-        inputs.update(proposal_candidate_ids=ids, proposal_candidate_logits=scores)
     probabilities = []
     original_softmax = dspark_metrics.softmax
     original_loss = dspark_metrics.compound_loss
@@ -53,11 +45,9 @@ def test_overlap_probabilities_are_released_before_loss(
         return result
 
     def check_lifetime(*args, **kwargs):
-        assert len(probabilities) == 4  # Target, draft, rollout, collaboration.
+        assert len(probabilities) == 2  # Target and Markov draft.
         assert [reference() is not None for reference in probabilities] == [
             base_diagnostics,
-            False,
-            False,
             False,
         ]
         loss_calls.append(True)
@@ -71,9 +61,8 @@ def test_overlap_probabilities_are_released_before_loss(
 
 
 @pytest.mark.parametrize("diagnostics", [False, True])
-@pytest.mark.parametrize("length_alpha", [0.0, 0.1])
 def test_confidence_probability_is_only_computed_when_consumed(
-    monkeypatch, diagnostics, length_alpha
+    monkeypatch, diagnostics
 ):
     original_sigmoid = torch.Tensor.sigmoid
     calls = []
@@ -85,7 +74,6 @@ def test_confidence_probability_is_only_computed_when_consumed(
     monkeypatch.setattr(torch.Tensor, "sigmoid", record_sigmoid)
     dspark_metrics.compute_metrics(
         **_inputs(),
-        confidence_length_alpha=length_alpha,
         confidence_diagnostics=diagnostics,
     )
-    assert len(calls) == int(diagnostics or length_alpha > 0)
+    assert len(calls) == int(diagnostics)

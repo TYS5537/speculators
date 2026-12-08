@@ -16,7 +16,7 @@ Setting `--markov-rank 0` disables the head, leaving pure DFlash drafting. It mu
 
 ### Confidence Head
 
-A linear head predicts each position's acceptance probability from the backbone hidden state, concatenated with the Markov previous-token embedding when `--confidence-head-with-markov` is set. It is trained with a BCE term weighted by `--confidence-head-alpha`.
+A linear head predicts each position's acceptance probability from the backbone hidden state, concatenated with the Markov previous-token embedding when `--confidence-head-with-markov` is set. It is trained with a BCE term weighted by `--confidence-head-alpha` and the same position weights as the draft loss. Confidence gradients flow through the backbone and Markov features.
 
 ### Sample From Anchor
 

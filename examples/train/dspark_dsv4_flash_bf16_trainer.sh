@@ -96,10 +96,7 @@ TRAIN_CMD=(env -u LOCAL_RANK -u RANK -u WORLD_SIZE \
   --markov-rank 256 --markov-head-type vanilla \
   --enable-confidence-head --confidence-head-with-markov \
   --loss-fn '{"ce": 0.1, "tv": 0.9}' \
-  --confidence-head-alpha 1.0 --confidence-length-alpha 0.0 \
-  --confidence-loss-weighting match-draft --no-confidence-detach-features \
-  --first-error-focal-alpha 0.0 --adaptive-loss none \
-  --no-ssal-curriculum --ssal-curriculum-start 0.1 --ssal-curriculum-end 0.6 \
+  --confidence-head-alpha 1.0 \
   --on-missing generate --on-generate delete)
 if [[ "$RECOMPUTE" == 1 ]]; then
   # Recompute the DSpark backbone layers.

@@ -373,13 +373,19 @@ def _partition_yaml_keys(yaml_nested: dict[str, Any]) -> tuple[set[str], set[str
     Each group leaf is checked against *its own* group's fields, not the global
     dest set, so a real field placed under the wrong block reads as unknown (and
     stays out of provenance) rather than being accepted because the name exists in
-    some other group. Unknown keys are warned about and ignored.
+    some other group. Strict groups reject unknown keys; otherwise they are
+    warned about and ignored.
     """
     known: set[str] = set()
     unknown: set[str] = set()
     for key, value in yaml_nested.items():
         if key in _GROUPS and isinstance(value, dict):
             group_fields = _GROUPS[key].model_fields
+            extras = set(value) - group_fields.keys()
+            if extras and _GROUPS[key].model_config.get("extra") == "forbid":
+                raise ConfigError(
+                    f"unsupported {key} option(s): {', '.join(sorted(extras))}"
+                )
             for leaf in value:
                 (known if leaf in group_fields else unknown).add(leaf)
         elif key == "backend" and isinstance(value, dict):

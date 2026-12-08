@@ -706,9 +706,8 @@ class DSV4OfflineTarget:
         # No automatic fallback, and no cache commit before complete validation.
         cache.tokens = prefix
         if self.block_output_mode == "greedy":
-            # Never masquerade compact IDs as real logits: Correction may consume
-            # target distributions in non-anchor mode. The evaluator gates this
-            # path and reconstructs only the original one-hot greedy probabilities.
+            # Keep compact token IDs distinct from full target logits. The evaluator
+            # gates this path and reconstructs one-hot greedy probabilities only.
             return SimpleNamespace(
                 logits=None,
                 greedy_token_ids=result,

@@ -62,3 +62,73 @@ def test_other_algorithms_are_rejected(algorithm):
         legacy_cli.parse_train_args(
             ["--verifier-name-or-path", "dummy", "--speculator-type", algorithm]
         )
+
+
+_REMOVED_EXPERIMENT_OPTIONS = [
+    ("adaptive_loss", "ssal"),
+    ("adaptive_loss", "cat"),
+    ("ssal_curriculum", True),
+    ("ssal_curriculum_start", 0.1),
+    ("ssal_curriculum_end", 0.6),
+    ("first_error_focal_alpha", 0.3),
+    ("confidence_length_alpha", 0.1),
+    ("confidence_loss_weighting", "match-draft"),
+    ("confidence_detach_features", False),
+]
+
+
+@pytest.mark.parametrize(("name", "value"), _REMOVED_EXPERIMENT_OPTIONS)
+def test_removed_experiments_are_rejected_by_both_clis(name, value, capsys):
+    flag = "--" + name.replace("_", "-")
+    option = [flag] if isinstance(value, bool) else [flag, str(value)]
+    for parse in (TrainConfig.resolve, legacy_cli.parse_train_args):
+        with pytest.raises(SystemExit) as exc:
+            parse(["--verifier-name-or-path", "dummy", *option])
+        assert exc.value.code == 2
+        assert flag in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("name", "value"), _REMOVED_EXPERIMENT_OPTIONS)
+def test_removed_experiments_are_rejected_in_yaml(tmp_path, name, value, capsys):
+    path = tmp_path / "old-experiment.yaml"
+    path.write_text(
+        json.dumps(
+            {
+                "train": {
+                    "verifier": {"verifier_name_or_path": "dummy"},
+                    "dspark": {name: value},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(SystemExit) as exc:
+        TrainConfig.resolve(["--config", str(path)])
+    assert exc.value.code == 2
+    assert f"unsupported dspark option(s): {name}" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("head_type", ["vanilla", "gated", "rnn"])
+def test_native_markov_and_confidence_options_remain_supported(tmp_path, head_type):
+    args = [
+        "--verifier-name-or-path",
+        "dummy",
+        "--markov-head-type",
+        head_type,
+        "--markov-rank",
+        "128",
+        "--confidence-head-alpha",
+        "0.5",
+        "--no-confidence-head-with-markov",
+    ]
+    cfg = TrainConfig.resolve(args)
+    legacy = legacy_cli.parse_train_args(args)
+    for values in (cfg.flatten(), vars(legacy)):
+        assert values["markov_head_type"] == head_type
+        assert values["markov_rank"] == 128
+        assert values["enable_confidence_head"] is True
+        assert values["confidence_head_alpha"] == 0.5
+        assert values["confidence_head_with_markov"] is False
+    path = tmp_path / "native-dspark.yaml"
+    path.write_text(cfg.dump_yaml(), encoding="utf-8")
+    assert TrainConfig.resolve(["--config", str(path)]).flatten() == cfg.flatten()

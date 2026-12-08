@@ -307,7 +307,6 @@ class Trainer:
         self.setup_trainer()
         self.setup_model()
         self.setup_optimizer()
-        self._init_loss_curricula()
 
     def validate_training_identity(self) -> None:
         """Check the DSV4 checkpoint contract before restoring saved weights."""
@@ -329,31 +328,6 @@ class Trainer:
             lambda: validate_resume_contract(model_config.to_dict(), checkpoint_path),
             dist if self.is_distributed else None,
         )
-
-    def _init_loss_curricula(self) -> None:
-        """Pull trainer-owned curricula out of the model call kwargs."""
-        kwargs = self.config.train_call_kwargs
-        self._ssal_curriculum = False
-        self._ssal_curriculum_start = 0.1
-        self._ssal_curriculum_end = 0.6
-        self._curriculum_total_steps: int | None = None
-        if kwargs and kwargs.pop("ssal_curriculum", False):
-            self._ssal_curriculum = True
-            self._ssal_curriculum_start = float(
-                kwargs.pop("ssal_curriculum_start", 0.1)
-            )
-            self._ssal_curriculum_end = float(kwargs.pop("ssal_curriculum_end", 0.6))
-
-    def _curriculum_decay_weight(self, start: float, end: float) -> float:
-        """Return a 1-to-0 linear weight over a training-progress interval."""
-        if self._curriculum_total_steps is None or self._curriculum_total_steps <= 0:
-            raise RuntimeError("curriculum total steps must be initialized")
-        progress = self.global_step / self._curriculum_total_steps
-        if progress <= start:
-            return 1.0
-        if progress >= end:
-            return 0.0
-        return 1.0 - (progress - start) / (end - start)
 
     def _training_state_path(self, epoch: int | str) -> Path:
         return self.checkpointer.path / str(epoch) / "training_state.json"
@@ -519,7 +493,7 @@ class Trainer:
                 enable_checkpointing(True, layer_ids=layers)
             root_logger.info(
                 "Activation checkpointing enabled for draft decoder layers only "
-                "(non-reentrant); correction/other heads and loss are unchanged."
+                "(non-reentrant); Markov/confidence heads and loss are unchanged."
             )
 
     def setup_model(self):
@@ -777,8 +751,6 @@ class Trainer:
 
         # Capture full-epoch step count before any resume fast-skip mutation.
         num_steps = len(self.train_loader)
-        if self._ssal_curriculum and self._curriculum_total_steps is None:
-            self._curriculum_total_steps = self.config.num_epochs * num_steps
 
         # Determine how many batches to skip for mid-epoch resume.
         skip_steps = self._prepare_resume_skip(epoch)
@@ -830,20 +802,6 @@ class Trainer:
             ):
                 timer.mark("fetch")
                 call_kwargs = self._training_call_kwargs()
-                batch_device = next(
-                    value.device
-                    for value in gpu_batch.values()
-                    if isinstance(value, torch.Tensor)
-                )
-                if self._ssal_curriculum:
-                    ssal_weight = self._curriculum_decay_weight(
-                        self._ssal_curriculum_start, self._ssal_curriculum_end
-                    )
-                    call_kwargs["ssal_decay_weight"] = torch.tensor(
-                        ssal_weight,
-                        device=batch_device,
-                        dtype=torch.float32,
-                    )
                 _draft_tokens, loss, metrics = self.model(**gpu_batch, **call_kwargs)
 
             timer.mark("model")
