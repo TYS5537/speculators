@@ -2,7 +2,9 @@
 
 import argparse
 import gc
+import json
 import logging
+from pathlib import Path
 
 import torch
 
@@ -13,6 +15,7 @@ from speculators.models.eagle3.data import shift_batch
 from speculators.models.eagle3.rotary_partial import install_partial_neox_rotary
 from speculators.models.mtp.data import shift_batch_mtp
 from speculators.models.utils import get_verifier_config
+from speculators.proposals import GreedyTokenProposalConfig
 from speculators.train.checkpointer import SingleGPUCheckpointer
 from speculators.train.config import TrainConfig
 from speculators.train.config.schema import default_max_anchors
@@ -55,6 +58,7 @@ from speculators.train.logger import (
 from speculators.train.model_config import (
     resolve_resume_rollout,
     validate_draft_init_args,
+    validate_pretrained_destination,
 )
 from speculators.train.model_init import (
     build_draft_model,
@@ -64,6 +68,7 @@ from speculators.train.model_init import (
 )
 from speculators.train.trainer import Trainer, TrainerConfig
 from speculators.train.vocab_setup import parse_vocab_mappings
+from speculators.utils.loading import is_config_only_dir
 
 __all__ = [
     "DRAFT_ARCH_CONFIGS",
@@ -107,15 +112,103 @@ def set_seed(seed: int, deterministic: bool = False):
         torch.backends.cudnn.benchmark = False
 
 
+def _pretrained_training_config(
+    cfg: TrainConfig,
+) -> tuple[SpeculatorModelConfig | None, Path | None]:
+    """Select the LEAGLE training checkpoint before dereferencing its initializer."""
+    if not cfg.draft.from_pretrained:
+        return None, None
+    if (
+        not cfg.dry_run
+        and not cfg.trainer.no_resume_from_checkpoint
+        and not cfg.draft.candidate_head_only
+        and (
+            cfg.speculator_type == "leagle"
+            or cfg.provenance.get("speculator_type") == "default"
+        )
+    ):
+        previous = SingleGPUCheckpointer(cfg.trainer.save_path).prev_path
+        if previous is not None:
+            metadata = previous / "config.json"
+            if cfg.speculator_type == "leagle" or (
+                metadata.is_file()
+                and json.loads(metadata.read_text(encoding="utf-8")).get(
+                    "speculators_model_type"
+                )
+                == "leagle"
+            ):
+                saved = SpeculatorModelConfig.from_pretrained(previous)
+                if saved.speculators_model_type != "leagle":
+                    raise ValueError(
+                        f"Expected a LEAGLE training checkpoint at {previous}"
+                    )
+                return saved, previous
+        elif (
+            cfg.speculator_type == "leagle"
+            and cfg.provenance.get("no_resume_from_checkpoint") == "flag"
+        ):
+            raise ValueError(
+                f"No training checkpoint to resume in {cfg.trainer.save_path}"
+            )
+    return SpeculatorModelConfig.from_pretrained(cfg.draft.from_pretrained), None
+
+
+def _leagle_checkpoint_steps(
+    saved: SpeculatorModelConfig, resume_checkpoint: Path | None
+) -> int | None:
+    if resume_checkpoint is not None:
+        # Older exports could retain the initializer's 7-step proposal even
+        # though the resumed run was already training with 15 steps.
+        manifest = resume_checkpoint.parent / "run.yaml"
+        if manifest.is_file():
+            return TrainConfig.resolve(["--config", str(manifest)]).loss.ttt_steps
+    proposals = getattr(saved, "speculators_config", None)
+    if proposals is not None:
+        for method in proposals.proposal_methods:
+            if isinstance(method, GreedyTokenProposalConfig):
+                return method.speculative_tokens
+    return None
+
+
 def _resolve_checkpoint_recipe(
-    cfg: TrainConfig, saved: SpeculatorModelConfig | None = None
+    cfg: TrainConfig,
+    saved: SpeculatorModelConfig | None = None,
+    resume_checkpoint: Path | None = None,
 ) -> TrainConfig:
     """Resolve algorithm-specific defaults after loading a draft checkpoint."""
-    if not cfg.draft.from_pretrained or not cfg.provenance:
+    if not cfg.provenance:
         return cfg
     if saved is None:
-        saved = SpeculatorModelConfig.from_pretrained(cfg.draft.from_pretrained)
+        saved, resume_checkpoint = _pretrained_training_config(cfg)
+    if saved is None or not cfg.draft.from_pretrained:
+        return cfg
     algorithm = saved.speculators_model_type
+    if cfg.speculator_type == "leagle" and algorithm != "leagle":
+        raise ValueError("--speculator-type leagle requires a LEAGLE checkpoint")
+    if (
+        algorithm == "leagle"
+        and not cfg.draft.candidate_head_only
+        and (
+            resume_checkpoint is not None
+            or not is_config_only_dir(cfg.draft.from_pretrained)
+        )
+    ):
+        steps = _leagle_checkpoint_steps(saved, resume_checkpoint)
+        if (
+            steps is not None
+            and cfg.provenance.get("ttt_steps", "default") == "default"
+        ):
+            cfg.loss.ttt_steps = steps
+            cfg._provenance["ttt_steps"] = "checkpoint"  # noqa: SLF001
+        elif (
+            steps is not None
+            and steps != cfg.loss.ttt_steps
+            and not cfg.trainer.no_resume_from_checkpoint
+        ):
+            raise ValueError(
+                f"Changing LEAGLE --ttt-steps from {steps} to {cfg.loss.ttt_steps} "
+                "requires --no-resume-from-checkpoint and a new --save-path."
+            )
     if (
         algorithm == "mmuse"
         and cfg.provenance.get("training_recipe", "default") == "default"
@@ -131,7 +224,9 @@ def _resolve_checkpoint_recipe(
 
 
 def _resolve_checkpoint_rollout(
-    cfg: TrainConfig, pretrained: SpeculatorModelConfig | None = None
+    cfg: TrainConfig,
+    pretrained: SpeculatorModelConfig | None = None,
+    resume_checkpoint: Path | None = None,
 ) -> None:
     """Resolve proposal conditioning before model construction and run.yaml."""
     algorithm = (
@@ -159,7 +254,9 @@ def _resolve_checkpoint_rollout(
                 )
             value = saved
     if not cfg.dry_run and not cfg.trainer.no_resume_from_checkpoint:
-        checkpoint = SingleGPUCheckpointer(cfg.trainer.save_path).prev_path
+        checkpoint = (
+            resume_checkpoint or SingleGPUCheckpointer(cfg.trainer.save_path).prev_path
+        )
         if checkpoint is not None:
             value = resolve_resume_rollout(checkpoint, algorithm, value)
     if value is not None and value != cfg.mmuse.correction_logit_feedback:
@@ -173,20 +270,32 @@ def main(cfg: TrainConfig):  # noqa: C901
     # dict via **kwargs, so flatten the typed config back into a namespace here.
     # New code should read cfg.<group>.<field> directly and must NOT add new
     # args.* accesses below this line.
-    pretrained = (
-        SpeculatorModelConfig.from_pretrained(cfg.draft.from_pretrained)
-        if cfg.draft.from_pretrained
-        else None
+    pretrained, resume_checkpoint = _pretrained_training_config(cfg)
+    cfg = _resolve_checkpoint_recipe(cfg, pretrained, resume_checkpoint)
+    _resolve_checkpoint_rollout(cfg, pretrained, resume_checkpoint)
+    init_source = (
+        str(resume_checkpoint) if resume_checkpoint else cfg.draft.from_pretrained
     )
-    cfg = _resolve_checkpoint_recipe(cfg, pretrained)
-    _resolve_checkpoint_rollout(cfg, pretrained)
-    if cfg.draft.candidate_head_only:
-        from speculators.train.leagle_candidate import (  # noqa: PLC0415
-            validate_candidate_destination,
+    pretrained_leagle = (
+        pretrained is not None
+        and pretrained.speculators_model_type == "leagle"
+        and not is_config_only_dir(init_source)
+    )
+    if resume_checkpoint is not None and not pretrained_leagle:
+        raise ValueError(
+            f"Missing draft weights in training checkpoint {resume_checkpoint}"
         )
-
-        validate_candidate_destination(cfg.draft.from_pretrained, cfg.trainer.save_path)
-    args = argparse.Namespace(**cfg.flatten())
+    if cfg.draft.candidate_head_only or (
+        pretrained_leagle and cfg.trainer.no_resume_from_checkpoint
+    ):
+        validate_pretrained_destination(
+            cfg.draft.from_pretrained, cfg.trainer.save_path
+        )
+    # Keep from_pretrained in run.yaml as provenance. Only the loader uses
+    # the selected stage checkpoint on a resumed run.
+    runtime_args = cfg.flatten()
+    runtime_args["from_pretrained"] = init_source
+    args = argparse.Namespace(**runtime_args)
     provided = {key for key, source in cfg.provenance.items() if source != "default"}
     vars(args)["_provided_model_config_dests"] = provided
     validate_draft_init_args(argparse.ArgumentParser(), args, provided)
@@ -250,8 +359,23 @@ def main(cfg: TrainConfig):  # noqa: C901
         # transformer_layer_config is resolved later in build_draft_model.
         d2t, t2d, draft_vocab_size = None, None, None
         args.mask_token_id = None
-    elif cfg.draft.candidate_head_only:
-        # A frozen draft must retain its checkpoint-resident token mapping.
+    elif (
+        resume_checkpoint is not None
+        or cfg.draft.candidate_head_only
+        or (
+            pretrained_leagle
+            and all(
+                value is None
+                for value in (
+                    cfg.draft.draft_vocab_size,
+                    cfg.draft.token_freq_path,
+                    cfg.draft.d2t_path,
+                    cfg.draft.t2d_path,
+                )
+            )
+        )
+    ):
+        # The trained output rows already have a stored mapping to verifier tokens.
         d2t, t2d, draft_vocab_size = None, None, None
     else:
         d2t, t2d, draft_vocab_size = parse_vocab_mappings(args)

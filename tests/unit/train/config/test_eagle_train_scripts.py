@@ -1,16 +1,19 @@
 """Exercise the actual two launch scripts through their model-free dry run."""
 
+import json
 import os
 import runpy
 import shlex
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 from speculators.models.dspark.core import DSparkDraftModel
 from speculators.models.leagle import LEagleDraftModel
+from speculators.train.checkpointer import SingleGPUCheckpointer
 from speculators.train.config import TrainConfig
 from tests.standalone.test_qwen4b_bestarch_scripts import training_arguments
 
@@ -50,12 +53,143 @@ def test_leagle_anchor_budget_reloads_or_overrides_saved_recipe(tmp_path):
     assert full.data.max_anchors == 0
 
 
-def test_leagle_launcher_uses_existing_draft_for_backbone_training():
-    flags = launch_args("leagle", MODEL="model", DRAFT_MODEL="ar-draft")
+def test_leagle_launcher_uses_existing_draft_for_backbone_training(tmp_path):
+    assert "--ttt-steps" not in launch_args(
+        "leagle", MODEL="model", DRAFT_MODEL="ar-draft"
+    )
+    flags = launch_args(
+        "leagle", MODEL="model", DRAFT_MODEL="ar-draft", TTT_STEPS="15", EPOCHS="2"
+    )
     cfg = TrainConfig.resolve(flags)
     assert cfg.draft.from_pretrained == "ar-draft"
     assert not cfg.draft.candidate_head_only
-    assert "--num-layers" not in flags
+    assert cfg.trainer.no_resume_from_checkpoint
+    assert cfg.loss.ttt_steps == 15
+    assert cfg.trainer.epochs == 2
+    assert Path(cfg.trainer.save_path).parts[-2:] == (
+        "leagle_qwen3_4b_finetune_ttt15",
+        "checkpoints",
+    )
+    assert {"--num-layers", "--draft-vocab-size", "--token-freq-path"}.isdisjoint(flags)
+
+    checkpoint_dir = tmp_path / "checkpoints"
+    checkpoint_dir.mkdir()
+    (checkpoint_dir / "run.yaml").write_text(cfg.dump_yaml())
+    resumed = TrainConfig.resolve(
+        launch_args("leagle", RESUME="1", OUTPUT_DIR=tmp_path.as_posix(), TTT_STEPS="3")
+    )
+    assert not resumed.trainer.no_resume_from_checkpoint
+    assert resumed.draft.from_pretrained == "ar-draft"
+    assert resumed.loss.ttt_steps == 15
+    assert resumed.trainer.epochs == 2
+
+
+def probe_leagle_server(tmp_path, **settings):
+    if not Path(BASH).is_file():
+        pytest.skip("bash unavailable")
+    if os.name == "nt":
+        # Importing training modules reaches the POSIX-only HS connector. This
+        # config-only probe never opens a connector or locks a hidden-state file.
+        (tmp_path / "fcntl.py").write_text('"""Unused POSIX import for the probe."""')
+        settings["PYTHONPATH"] = os.pathsep.join(
+            (str(tmp_path), os.environ.get("PYTHONPATH", ""))
+        )
+    # Stop at the existing occupied-port guard and inspect the selected layers.
+    script = ROOT / "examples/train/leagle_qwen3_4b_700k/server.sh"
+    invocation = """
+curl() {
+    printf '%s\\n' "${TARGET_LAYER_IDS[*]}" "$OUTPUT_DIR" > "$CAPTURE"
+}
+source "$1"
+"""
+    capture = tmp_path / "selected"
+    result = subprocess.run(  # noqa: S603 -- curl is a local shell stub.
+        [BASH, "-c", invocation, "server", script.as_posix()],
+        env={
+            **os.environ,
+            "PYTHON": Path(sys.executable).as_posix(),
+            "TTT_STEPS": "15",
+            "CAPTURE": capture.as_posix(),
+            **settings,
+        },
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    return result, capture
+
+
+def test_leagle_finetune_server_uses_saved_feature_order(tmp_path):
+    checkpoint = tmp_path / "trained draft"
+    checkpoint.mkdir()
+    (checkpoint / "config.json").write_text(
+        json.dumps(
+            {
+                "speculators_model_type": "leagle",
+                "aux_hidden_state_layer_ids": [2, 8, 19],
+            }
+        )
+    )
+    result, capture = probe_leagle_server(
+        tmp_path, RESUME="0", DRAFT_MODEL=checkpoint.as_posix(), OUTPUT_DIR=""
+    )
+    assert result.returncode == 2, result.stderr
+    assert capture.read_text().splitlines() == [
+        "2 8 19",
+        "./output/leagle_qwen3_4b_finetune_ttt15",
+    ]
+
+
+def test_leagle_server_resumes_from_current_stage_with_missing_initializer(tmp_path):
+    output = tmp_path / "stage two"
+    checkpoints = output / "checkpoints"
+    previous = checkpoints / "2"
+    previous.mkdir(parents=True)
+    config = {"speculators_model_type": "leagle", "aux_hidden_state_layer_ids": [1, 2]}
+    (previous / "config.json").write_text(json.dumps(config))
+    writer = SingleGPUCheckpointer(checkpoints)
+    with writer.checkpoint_transaction("interrupted", has_scheduler=False):
+        snapshot = writer.path / "interrupted"
+        (snapshot / "config.json").write_text(
+            json.dumps(
+                {
+                    **config,
+                    "aux_hidden_state_layer_ids": [3, 11, 19],
+                }
+            )
+        )
+        # The feature server only reads the committed bundle's metadata.
+        (snapshot / "model.safetensors").write_bytes(b"weights")
+        (snapshot / "optimizer_state_dict.pt").write_bytes(b"optimizer")
+        (snapshot / "training_state.json").write_text(
+            json.dumps(
+                {
+                    "epoch": 3,
+                    "global_step": 17,
+                    "local_step": 1,
+                    "epoch_complete": False,
+                }
+            )
+        )
+    result, capture = probe_leagle_server(
+        tmp_path,
+        RESUME="1",
+        DRAFT_MODEL=(tmp_path / "removed").as_posix(),
+        OUTPUT_DIR=output.as_posix(),
+    )
+    assert result.returncode == 2, result.stderr
+    assert capture.read_text().splitlines() == ["3 11 19", output.as_posix()]
+
+
+def test_leagle_resume_server_requires_stage_checkpoint(tmp_path):
+    result, capture = probe_leagle_server(
+        tmp_path, RESUME="1", DRAFT_MODEL="", OUTPUT_DIR=tmp_path.as_posix()
+    )
+    assert result.returncode != 0
+    assert "No training checkpoint to resume" in result.stderr
+    assert not capture.exists()
 
 
 @pytest.mark.parametrize("rerank", ["0", "1"])

@@ -24,6 +24,10 @@ export GLOO_SOCKET_IFNAME=lo
 # ============ Configuration ============
 MODEL="${MODEL:-../../Qwen3-4B}"
 PYTHON="${PYTHON:-python}"
+DRAFT_MODEL="${DRAFT_MODEL:-}"  # Trained LEAGLE checkpoint for a new weights-only finetune.
+CANDIDATE_HEAD_ONLY="${CANDIDATE_HEAD_ONLY:-0}"
+# An unset horizon inherits the source draft for backbone finetuning.
+TTT_STEPS="${TTT_STEPS:-}"
 NUM_LAYERS="${NUM_LAYERS:-1}"
 NUM_LOOPS="${NUM_LOOPS:-1}"
 LOOP_MODE="${LOOP_MODE:-full}"  # full: repeat stack; attn/ffn: repeat sublayer in each layer.
@@ -33,8 +37,14 @@ case "$LOOP_MODE" in
     *) echo 'LOOP_MODE must be full, attn or ffn.' >&2; exit 2 ;;
 esac
 DATA_PATH="${DATA_PATH:-../../datasets/open_perfectblend_qwen3_4b_700k}"
-OUTPUT_DIR="${OUTPUT_DIR:-./output/leagle_qwen3_4b_700k_5ep_d${NUM_LAYERS}_r${NUM_LOOPS}${LOOP_SUFFIX}_fullvocab_5hs}"
-RUN_NAME="${RUN_NAME:-leagle_qwen3_4b_700k_5ep_d${NUM_LAYERS}_r${NUM_LOOPS}${LOOP_SUFFIX}_fullvocab_5hs}"
+DEFAULT_RUN_NAME="leagle_qwen3_4b_700k_5ep_d${NUM_LAYERS}_r${NUM_LOOPS}${LOOP_SUFFIX}_fullvocab_5hs"
+if [[ -n "$DRAFT_MODEL" && "$CANDIDATE_HEAD_ONLY" == 0 ]]; then
+    DEFAULT_RUN_NAME="leagle_qwen3_4b_finetune${TTT_STEPS:+_ttt$TTT_STEPS}"
+else
+    TTT_STEPS="${TTT_STEPS:-7}"
+fi
+OUTPUT_DIR="${OUTPUT_DIR:-./output/$DEFAULT_RUN_NAME}"
+RUN_NAME="${RUN_NAME:-$DEFAULT_RUN_NAME}"
 VLLM_PORT="${VLLM_PORT:-8003}"
 VLLM_ENDPOINT="http://127.0.0.1:${VLLM_PORT}/v1"
 HIDDEN_STATES_PATH="$OUTPUT_DIR/hidden_states"
@@ -69,7 +79,6 @@ TOKEN_FREQ_PATH="$DATA_PATH/token_freq.pt"
 # server.sh appends final teacher slot 36; do not append it here.
 TARGET_LAYER_IDS=(1 9 17 25 33)
 DRAFT_ATTN_IMPL="sdpa"  # Attention backend; independent of LOSS_IMPLEMENTATION.
-TTT_STEPS="${TTT_STEPS:-7}" # Token prediction steps; independent of NUM_LOOPS.
 TTT_STEP_LOSS_DECAY="${TTT_STEP_LOSS_DECAY:-1.0}"
 DEFAULT_LOSS_FN='{"ce": 0.1, "tv": 0.9}'
 LOSS_FN="${LOSS_FN:-$DEFAULT_LOSS_FN}"
@@ -85,9 +94,7 @@ LEAGLE_LOOP_HS_LOSS_WEIGHT="${LEAGLE_LOOP_HS_LOSS_WEIGHT:-0.1}"
 # Optional candidate head, created and trained from scratch with the draft.
 # RERANK=0 trains it directly through the main loss; RERANK=1 adds detached KL.
 CANDIDATE_HEAD="${CANDIDATE_HEAD:-0}"
-CANDIDATE_HEAD_ONLY="${CANDIDATE_HEAD_ONLY:-0}"  # Second stage: freeze a loaded draft, train candidate KL only.
 CANDIDATE_HEAD_INIT="${CANDIDATE_HEAD_INIT:-svd}"  # New second-stage head: svd or random; existing head weights are retained.
-DRAFT_MODEL="${DRAFT_MODEL:-}"  # Optional source for backbone training; required for candidate-only training.
 CANDIDATE_RERANK="${CANDIDATE_RERANK:-1}"  # 0: low-rank main loss; 1: dense main loss + auxiliary retrieval KL.
 CANDIDATE_HEAD_RANK="${CANDIDATE_HEAD_RANK:-256}"
 CANDIDATE_TOP_K="${CANDIDATE_TOP_K:-128}"
@@ -147,6 +154,18 @@ for setting in FSDP_SHARD ACTIVATION_CHECKPOINTING RESUME DRY_RUN CANDIDATE_HEAD
         exit 2
     fi
 done
+if [[ "$RESUME" == 0 && -n "$TTT_STEPS" && ! "$TTT_STEPS" =~ ^[1-9][0-9]*$ ]]; then
+    echo "TTT_STEPS must be a positive integer." >&2
+    exit 2
+fi
+if [[ "$RESUME" == 0 && -d "$DRAFT_MODEL" ]]; then
+    weights=("$DRAFT_MODEL"/*.safetensors)
+    bins=("$DRAFT_MODEL"/*.bin)
+    if [[ ! -f "$DRAFT_MODEL/config.json" || ( ! -f "${weights[0]}" && ! -f "${bins[0]}" ) ]]; then
+        echo "DRAFT_MODEL must contain a LEAGLE config.json and trained model weights: $DRAFT_MODEL" >&2
+        exit 2
+    fi
+fi
 if [[ "$CANDIDATE_HEAD_ONLY" == 1 && "$RESUME" == 0 ]]; then
     if [[ -z "$DRAFT_MODEL" || "$CANDIDATE_RERANK" != 1 ]]; then
         echo 'Candidate-only training requires DRAFT_MODEL and CANDIDATE_RERANK=1.' >&2; exit 2
@@ -202,7 +221,8 @@ if [[ "$DRY_RUN" == 0 ]]; then
             echo "RESUME=1 requires the original checkpoints/run.yaml." >&2
             exit 2
         fi
-        if ! compgen -G "$OUTPUT_DIR/checkpoints/*/training_state.json" > /dev/null; then
+        if ! compgen -G "$OUTPUT_DIR/checkpoints/*/training_state.json" > /dev/null &&
+           ! compgen -G "$OUTPUT_DIR/checkpoints/.previous-*/training_state.json" > /dev/null; then
             echo "No saved training progress in $OUTPUT_DIR/checkpoints." >&2
             exit 2
         fi
@@ -240,7 +260,7 @@ TRAIN_ARGS=(
     --total-seq-len "$SEQ_LENGTH" --train-data-ratio "$TRAIN_DATA_RATIO" \
     --hidden-states-dtype bfloat16 --noise-std "$NOISE_STD" \
     --speculator-type leagle --draft-attn-impl "$DRAFT_ATTN_IMPL" \
-    --ttt-steps "$TTT_STEPS" --ttt-step-loss-decay "$TTT_STEP_LOSS_DECAY" \
+    --ttt-step-loss-decay "$TTT_STEP_LOSS_DECAY" \
     --loss-fn "$LOSS_FN" --on-missing generate --on-generate delete \
 )
 if [[ "$RESUME" == 1 ]]; then
@@ -253,6 +273,7 @@ if [[ "$RESUME" == 1 ]]; then
         --save-path "$OUTPUT_DIR/checkpoints" --log-dir "$OUTPUT_DIR/tensorboard"
         --vllm-endpoint "$VLLM_ENDPOINT" --hidden-states-path "$HIDDEN_STATES_PATH")
 else
+    if [[ -n "$TTT_STEPS" ]]; then TRAIN_ARGS+=(--ttt-steps "$TTT_STEPS"); fi
     if [[ "$CANDIDATE_HEAD_ONLY" == 1 ]]; then
         TRAIN_ARGS+=(--from-pretrained "$DRAFT_MODEL" --candidate-head-only
             --candidate-head-init "$CANDIDATE_HEAD_INIT")

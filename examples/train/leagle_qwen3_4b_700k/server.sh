@@ -18,6 +18,7 @@ export GLOO_SOCKET_IFNAME=lo
 
 # ============ Configuration ============
 MODEL="${MODEL:-../../Qwen3-4B}"
+PYTHON="${PYTHON:-python}"
 NUM_LAYERS="${NUM_LAYERS:-1}"
 NUM_LOOPS="${NUM_LOOPS:-1}"
 # Only selects the paired trainer's output path; the target architecture is unchanged.
@@ -27,9 +28,44 @@ case "$LOOP_MODE" in
     attn|ffn) LOOP_SUFFIX="_${LOOP_MODE}" ;;
     *) echo 'LOOP_MODE must be full, attn or ffn.' >&2; exit 2 ;;
 esac
-OUTPUT_DIR="${OUTPUT_DIR:-./output/leagle_qwen3_4b_700k_5ep_d${NUM_LAYERS}_r${NUM_LOOPS}${LOOP_SUFFIX}_fullvocab_5hs}"
+DEFAULT_RUN_NAME="leagle_qwen3_4b_700k_5ep_d${NUM_LAYERS}_r${NUM_LOOPS}${LOOP_SUFFIX}_fullvocab_5hs"
+TARGET_LAYER_IDS=(1 9 17 25 33)  # The launcher appends the final teacher slot.
+LAYER_SOURCE=""
+if [[ -n "${DRAFT_MODEL:-}" && "${CANDIDATE_HEAD_ONLY:-0}" == 0 ]]; then
+    DEFAULT_RUN_NAME="leagle_qwen3_4b_finetune${TTT_STEPS:+_ttt$TTT_STEPS}"
+    LAYER_SOURCE="$DRAFT_MODEL"
+fi
+OUTPUT_DIR="${OUTPUT_DIR:-./output/$DEFAULT_RUN_NAME}"
+RESUME="${RESUME:-0}"
+case "$RESUME" in
+    0) ;;
+    1) LAYER_SOURCE="$OUTPUT_DIR/checkpoints" ;;
+    *) echo "RESUME must be 0 or 1." >&2; exit 2 ;;
+esac
+if [[ -n "$LAYER_SOURCE" ]]; then
+    SAVED_LAYERS="$("$PYTHON" - "$LAYER_SOURCE" "$RESUME" <<'PY'
+import sys
+from transformers import PretrainedConfig
+
+source, resume = sys.argv[1:]
+if resume == "1":
+    sys.path[:0] = ["src", "hs_connectors/src"]  # Match the paired trainer's checkout.
+    from speculators.train.checkpointer import SingleGPUCheckpointer
+
+    checkpoint = SingleGPUCheckpointer(source).prev_path
+    if checkpoint is None:
+        sys.exit(f"No training checkpoint to resume in {source}.")
+    source = checkpoint
+config, _ = PretrainedConfig.get_config_dict(source)
+layers = config.get("aux_hidden_state_layer_ids")
+if config.get("speculators_model_type") != "leagle" or not layers:
+    sys.exit(f"Expected a LEAGLE checkpoint with auxiliary target layer IDs at {source}.")
+print(*layers)
+PY
+)"
+    read -r -a TARGET_LAYER_IDS <<< "$SAVED_LAYERS"
+fi
 VLLM_PORT="${VLLM_PORT:-8003}"
-TARGET_LAYER_IDS=(1 9 17 25 33)  # Auxiliary layers only; the launcher appends teacher slot 36.
 VLLM_NPUS="${VLLM_NPUS:-0,1}"
 HIDDEN_STATES_PATH="$OUTPUT_DIR/hidden_states"
 SERVER_READY_TIMEOUT="${SERVER_READY_TIMEOUT:-600}"
@@ -59,7 +95,7 @@ fi
 mkdir -p "$HIDDEN_STATES_PATH"
 HIDDEN_STATES_PATH="$(cd "$HIDDEN_STATES_PATH" && pwd -P)"
 
-env ASCEND_RT_VISIBLE_DEVICES="$VLLM_NPUS" python scripts/launch_vllm.py train "$MODEL" \
+env ASCEND_RT_VISIBLE_DEVICES="$VLLM_NPUS" "$PYTHON" scripts/launch_vllm.py train "$MODEL" \
     --target-layer-ids "${TARGET_LAYER_IDS[@]}" --include-last-layer \
     --hidden-states-backend file --hidden-states-path "$HIDDEN_STATES_PATH" \
     --provenance-dir "$SERVER_PROVENANCE_DIR" \

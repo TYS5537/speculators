@@ -5,9 +5,10 @@ import logging
 
 import torch
 
-from speculators.config import SpeculatorModelConfig
+from speculators.config import SpeculatorModelConfig, SpeculatorsConfig
 from speculators.model import SpeculatorModel
 from speculators.models.utils import get_verifier_config
+from speculators.proposals import GreedyTokenProposalConfig
 from speculators.train.draft_config import (
     create_transformer_layer_config,
     load_draft_transformer_layer_config,
@@ -17,6 +18,51 @@ from speculators.train.utils import resolve_mask_token_id
 from speculators.utils.loading import is_config_only_dir
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _configure_leagle_backbone_training(args, config):
+    steps = args.ttt_steps
+    if steps < 1:
+        raise ValueError("--ttt-steps must be positive")
+    if config.speculators_config is None:
+        config.speculators_config = SpeculatorsConfig.greedy_for_verifier(
+            algorithm="leagle",
+            speculative_tokens=steps,
+            verifier_name_or_path=args.verifier_name_or_path,
+        )
+    elif not config.speculators_config.verifier.name_or_path:
+        config.speculators_config.verifier.name_or_path = args.verifier_name_or_path
+    for proposal in config.speculators_config.proposal_methods:
+        if isinstance(proposal, GreedyTokenProposalConfig):
+            proposal.speculative_tokens = steps
+    if args.no_resume_from_checkpoint:
+        _LOGGER.info(
+            "Finetuning LEAGLE from %s with %d TTT steps, FP32 parameters "
+            "and a fresh optimizer and scheduler.",
+            args.from_pretrained,
+            steps,
+        )
+
+
+def load_leagle_training_weights(args, config, t2d, d2t):
+    """Restore all learned draft weights before applying a new training policy."""
+    options = {}
+    if not getattr(args, "candidate_head_only", False):
+        _configure_leagle_backbone_training(args, config)
+        # BF16 exports still need FP32 master weights for backbone training.
+        options["dtype"] = torch.float32
+    model, info = SpeculatorModel.from_pretrained(
+        args.from_pretrained,
+        config=config,
+        t2d=t2d,
+        d2t=d2t,
+        verifier=args.verifier_name_or_path,
+        output_loading_info=True,
+        **options,
+    )
+    if info.get("missing_keys") or info.get("mismatched_keys"):
+        raise ValueError("Source draft checkpoint has missing or incompatible weights")
+    return model
 
 
 def _checkpoint_config(
@@ -136,6 +182,8 @@ def build_draft_model(
             config.transformer_layer_config._attn_implementation = (  # noqa: SLF001
                 args.draft_attn_impl
             )
+            if config.speculators_model_type == "leagle":
+                return load_leagle_training_weights(args, config, t2d, d2t)
             return SpeculatorModel.from_pretrained(
                 args.from_pretrained,
                 config=config,

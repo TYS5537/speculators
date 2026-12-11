@@ -165,6 +165,51 @@ Training reuses token IDs and loss masks from the preprocessed data without rege
 
 Training uses EAGLE's `shift_batch` alignment and ground-truth-token TTT. Token inputs come from the dataset, while the draft predicts its own hidden state at each step. Each trajectory can attend to target KV only within its starting prefix throughout the rollout. The loss excludes predictions across packed document boundaries or padding.
 
+### Finetune a saved LEAGLE draft at a longer rollout length
+
+To extend a seven-token draft to 15 tokens, set `DRAFT_MODEL` to a trained LEAGLE
+checkpoint and `TTT_STEPS=15`. Use the same verifier and output directory in
+both terminals. The target server reads the feature layers from the source draft.
+Run each command from the repository root.
+
+```bash
+# Terminal 1
+DRAFT_MODEL=/path/to/leagle/checkpoints/4 TTT_STEPS=15 \
+OUTPUT_DIR=./output/leagle_qwen3_4b_finetune_ttt15 \
+bash examples/train/leagle_qwen3_4b_700k/server.sh
+
+# Terminal 2
+DRAFT_MODEL=/path/to/leagle/checkpoints/4 TTT_STEPS=15 \
+OUTPUT_DIR=./output/leagle_qwen3_4b_finetune_ttt15 \
+bash examples/train/leagle_qwen3_4b_700k/train.sh
+```
+
+The new run loads the draft weights in FP32 for optimization and uses BF16
+autocast for the forward pass. It inherits the source decoder, loops, output
+head and vocabulary mapping. AdamW, the scheduler and the epoch/step counters
+start fresh. `TTT_STEPS` sets both the training horizon and the greedy proposal
+length saved in the new checkpoint. Omitting it inherits the source proposal length.
+
+After the finetune has saved a training checkpoint, its output directory is
+sufficient to locate the draft for both launchers. Keep the verifier and
+training data available. From the repository root, run the following commands
+in separate terminals.
+
+```bash
+# Terminal 1
+RESUME=1 OUTPUT_DIR=./output/leagle_qwen3_4b_finetune_ttt15 \
+bash examples/train/leagle_qwen3_4b_700k/server.sh
+
+# Terminal 2, once the server is ready
+RESUME=1 OUTPUT_DIR=./output/leagle_qwen3_4b_finetune_ttt15 \
+bash examples/train/leagle_qwen3_4b_700k/train.sh
+```
+
+The server reads the feature layers from the selected training checkpoint.
+The trainer restores its weights, optimizer, scheduler and training position.
+`checkpoints/run.yaml` keeps the original `from_pretrained` path for provenance
+and supplies the training horizon even for older exports.
+
 ### Intermediate-loop hidden-state alignment
 
 Enable auxiliary supervision with `LEAGLE_LOOP_HS_LOSS=1` or `--leagle-loop-hs-loss`. It is off by default.

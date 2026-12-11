@@ -148,6 +148,17 @@ PRETRAINED_RUNTIME_CONFIG_FIELDS = {
 MMUSE_MODEL_CONFIG_FIELDS = MMUSE_OPTION_FIELDS
 
 
+def validate_pretrained_destination(source, destination):
+    """Keep training outputs separate from the source checkpoint tree."""
+    source, destination = Path(source).resolve(), Path(destination).resolve()
+    if source.is_dir() and (
+        source == destination
+        or source in destination.parents
+        or destination in source.parents
+    ):
+        raise ValueError("Checkpoint-based training requires a separate save directory")
+
+
 def resolve_resume_rollout(
     checkpoint: Path, algorithm: str, requested: bool | None
 ) -> bool | None:
