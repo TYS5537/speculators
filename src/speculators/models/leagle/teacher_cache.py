@@ -85,6 +85,8 @@ class TeacherCache:
         bytes_per_row = 4 * weight.shape[0] + 8
         available = hidden.shape[1] if positions is None else positions.numel()
         self.rows = min(available, budget_bytes // bytes_per_row)
+        self.covers_all_rows = self.rows == hidden.shape[1]
+        self.covers_supervised_rows = self.rows == available
         if (self.rows < 1 and available) or chunk_size < 1:
             raise ValueError("Teacher cache budget must fit at least one position")
         if positions is not None:
@@ -104,12 +106,15 @@ class TeacherCache:
             self.ids[:, start:end].copy_(ids)
 
     @torch.no_grad()
-    def plan_chunks(self, length, chunk_size, *, start=0, indices=None):
+    def plan_chunks(
+        self, length, chunk_size, *, start=0, indices=None, supervised_only=False
+    ):
         """Build immutable lookup indices once per TTT step, outside checkpoint.
 
-        One small device-to-host read replaces per-chunk dynamic nonzero calls.
-        Pack all device indices into one transfer and retain only slice views for
-        backward replay. Prefix queries without compaction already use arithmetic.
+        A caller selecting only rows covered by the priority mask can pass
+        supervised_only. When all requested positions are guaranteed cached,
+        keep their slot indices on device. Partial coverage uses one host read
+        to plan any misses. Prefix queries without compaction use arithmetic.
         Plans belong to this forward only; their small metadata is extra workspace
         outside the probability cache budget.
         """
@@ -117,15 +122,22 @@ class TeacherCache:
             return None
         if chunk_size < 1 or length < 0:
             raise ValueError("Teacher lookup plans need valid length and chunk size")
-        values = (
+        slot_indices = (
             self.slots[start : start + length]
             if indices is None
             else self.slots[indices]
             if self.slots is not None
             else indices
-        ).tolist()
-        if len(values) != length:
+        )
+        if slot_indices.shape != (length,):
             raise ValueError("Teacher lookup indices must align with the query length")
+        if self.covers_all_rows or (supervised_only and self.covers_supervised_rows):
+            return tuple(
+                TeacherLookupPlan(part.numel(), part)
+                for part in slot_indices.split(chunk_size)
+                if part.numel()
+            )
+        values = slot_indices.tolist()
         packed, layouts = [], []
         indexed = self.slots is not None
         for offset in range(0, length, chunk_size):

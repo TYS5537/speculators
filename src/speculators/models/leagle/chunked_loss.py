@@ -1,8 +1,8 @@
-"""Opt-in checkpointed vocabulary projection and per-position loss chunks.
+"""Chunked vocabulary projection and per-position training losses.
 
-Only the small loss/ID/overlap vectors survive between chunks. Backward recomputes
-the vocabulary intermediates. The final masked reduction uses the original full
-sequence denominator, decay and term order.
+By default, backward recomputes vocabulary intermediates to save memory. The
+final masked reduction uses the original full sequence denominator, decay and
+term order for either activation policy.
 """
 
 from functools import partial
@@ -149,6 +149,16 @@ def predict_chunks(hidden, weight, chunk_size, down_weight=None):
     )
 
 
+def run_loss_chunk(project, arguments, rows, gradients, checkpoint_chunks):
+    if gradients is not None:
+        return gradients.project(project, arguments, rows)
+    if checkpoint_chunks and torch.is_grad_enabled():
+        return checkpoint(
+            project, *arguments, use_reentrant=False, preserve_rng_state=True
+        )
+    return project(*arguments)
+
+
 def chunked_training_step(objective, hidden, step, mask, rows):
     width = mask.shape[1]
     indices = None if isinstance(rows, slice) else rows
@@ -202,16 +212,13 @@ def chunked_training_step(objective, hidden, step, mask, rows):
             objective.teacher_weight,
             objective.down_weight,
         )
-        result = (
-            gradients.project(project, arguments, slice(start, end))
-            if gradients is not None
-            else checkpoint(
-                project, *arguments, use_reentrant=False, preserve_rng_state=True
-            )
-            if torch.is_grad_enabled()
-            else project(*arguments)
+        terms, ids, labels, overlap, logits = run_loss_chunk(
+            project,
+            arguments,
+            slice(start, end),
+            gradients,
+            objective.checkpoint_chunks,
         )
-        terms, ids, labels, overlap, logits = result
         for destination, values in zip(parts, terms, strict=True):
             destination.append(values)
         if ids is not None:

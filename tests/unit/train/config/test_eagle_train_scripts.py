@@ -53,6 +53,26 @@ def test_leagle_anchor_budget_reloads_or_overrides_saved_recipe(tmp_path):
     assert full.data.max_anchors == 0
 
 
+def test_leagle_chunk_checkpoint_policies_survive_resume(tmp_path):
+    def policies(**env):
+        config = TrainConfig.resolve(launch_args("leagle", MODEL="model", **env))
+        call, _ = LEagleDraftModel.get_trainer_kwargs(**config.flatten())
+        return config, (
+            call["leagle_checkpoint_attn_chunks"],
+            call["leagle_checkpoint_loss_chunks"],
+        )
+
+    assert policies()[1] == (True, True)
+    initial, flags = policies(LEAGLE_CHECKPOINT_ATTN_CHUNKS="0")
+    assert flags == (False, True)
+    path = tmp_path / "checkpoints"
+    path.mkdir()
+    (path / "run.yaml").write_text(initial.dump_yaml())
+    resume = {"RESUME": "1", "OUTPUT_DIR": tmp_path.as_posix()}
+    assert policies(**resume)[1] == (False, True)
+    assert policies(**resume, LEAGLE_CHECKPOINT_LOSS_CHUNKS="0")[1] == (False, False)
+
+
 def test_leagle_launcher_uses_existing_draft_for_backbone_training(tmp_path):
     assert "--ttt-steps" not in launch_args(
         "leagle", MODEL="model", DRAFT_MODEL="ar-draft"

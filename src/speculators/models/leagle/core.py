@@ -404,7 +404,7 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
             )
         )
         if recompute and selective_checkpoint:
-            # Compact attention already checkpoints its query chunks.
+            # Sparse attention manages its own chunk checkpoint policy.
             return layer(*arguments, checkpoint_mlp=True, **options)
         if recompute:
             return checkpoint(
@@ -464,6 +464,7 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
         chunk_size,
         mask_cache=None,
         anchor_indices=None,
+        checkpoint_chunks=True,
     ):
         length = document_ids.shape[1]
         queries = length if anchor_indices is None else anchor_indices.numel()
@@ -476,6 +477,7 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
                 chunk_size,
                 mask_cache,
                 anchor_indices,
+                checkpoint_chunks=checkpoint_chunks,
             )
             if chunk_size
             else self._create_mask(
@@ -609,6 +611,12 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
         ],
         return_predictions=True,
         max_anchors=None,
+        leagle_checkpoint_attn_chunks=TRAINING_DEFAULTS[
+            "leagle_checkpoint_attn_chunks"
+        ],
+        leagle_checkpoint_loss_chunks=TRAINING_DEFAULTS[
+            "leagle_checkpoint_loss_chunks"
+        ],
         **_kwargs,
     ):
         """Run one shared TTT recurrence with optional training execution paths.
@@ -719,6 +727,7 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
                 cache_supervised=leagle_teacher_cache_supervised,
                 shared_normalization=leagle_shared_loss_normalization,
                 stream_main_loss=leagle_stream_main_loss,
+                checkpoint_chunks=leagle_checkpoint_loss_chunks,
                 candidate_train_stride=candidate_head_train_stride
                 if self.training
                 else 1,
@@ -750,6 +759,7 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
                 leagle_attn_chunk_size if leagle_sparse_attention else 0,
                 mask_cache,
                 anchor_indices,
+                checkpoint_chunks=leagle_checkpoint_attn_chunks,
             )
             with torch.set_grad_enabled(
                 torch.is_grad_enabled() and not self.candidate_head_only
@@ -980,7 +990,7 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
                 if kwargs.get(flag, False):
                     logger.warning(
                         "LEAGLE %s is FP32-only. Low-precision heads use the "
-                        "reference checkpointed chunks to preserve loss scaling "
+                        "reference loss chunks to preserve loss scaling "
                         "and native loss precision.",
                         label,
                     )

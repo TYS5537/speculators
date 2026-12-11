@@ -533,6 +533,12 @@ class TrainerArgs(_Group):
     leagle_loss_chunk_size: int = Field(
         default=LEAGLE_DEFAULTS["leagle_loss_chunk_size"], gt=0
     )
+    leagle_checkpoint_loss_chunks: bool = Field(
+        default=LEAGLE_DEFAULTS["leagle_checkpoint_loss_chunks"],
+        json_schema_extra=_CLI_BOOL_OPTIONAL,
+        description="Recompute main-loss chunks during backward. Disable to keep "
+        "their autograd activations in memory. Applies to the non-streaming path.",
+    )
     leagle_sparse_attention: bool = Field(
         default=LEAGLE_DEFAULTS["leagle_sparse_attention"],
         json_schema_extra=_CLI_BOOL_OPTIONAL,
@@ -541,6 +547,12 @@ class TrainerArgs(_Group):
     )
     leagle_attn_chunk_size: int = Field(
         default=LEAGLE_DEFAULTS["leagle_attn_chunk_size"], gt=0
+    )
+    leagle_checkpoint_attn_chunks: bool = Field(
+        default=LEAGLE_DEFAULTS["leagle_checkpoint_attn_chunks"],
+        json_schema_extra=_CLI_BOOL_OPTIONAL,
+        description="Recompute sparse attention chunks during backward. Disable "
+        "to keep their activations. Layer-level checkpointing is independent.",
     )
     leagle_candidate_grad_addmm: bool = Field(
         default=LEAGLE_DEFAULTS["leagle_candidate_grad_addmm"],

@@ -49,8 +49,14 @@ def test_unset_masters_preserve_individual_controls(parse):
     assert not resolve_optimization_groups(result)
 
 
-def test_groups_cover_every_execution_boolean_once():
-    covered = [*SAFE_OPTIONS, *NUMERICAL_OPTIONS, "leagle_candidate_backward_recompute"]
+def test_groups_and_independent_chunk_policies_cover_execution_booleans_once():
+    covered = [
+        *SAFE_OPTIONS,
+        *NUMERICAL_OPTIONS,
+        "leagle_candidate_backward_recompute",
+        "leagle_checkpoint_attn_chunks",
+        "leagle_checkpoint_loss_chunks",
+    ]
     booleans = {
         name
         for name, value in {**TRAINING_DEFAULTS, **RUNTIME_DEFAULTS}.items()

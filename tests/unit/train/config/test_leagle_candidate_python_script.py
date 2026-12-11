@@ -78,6 +78,7 @@ def test_real_dry_run_resolves_stage_two_from_any_working_directory(tmp_path):
     assert cfg.draft.draft_attn_impl == "sdpa"
     assert cfg.optimizer.lr == 6e-4
     assert cfg.data.noise_std == 0
+    assert cfg.data.max_anchors == 0
     assert not output.exists()
     for flag in (
         "--num-layers",
@@ -91,7 +92,12 @@ def test_real_dry_run_resolves_stage_two_from_any_working_directory(tmp_path):
         assert flag not in argv
 
 
-def test_resume_keeps_saved_training_settings(launcher, tmp_path):
+@pytest.mark.parametrize(
+    ("anchor_args", "expected_anchors"), [([], 128), (["--max-anchors", "0"], 0)]
+)
+def test_resume_keeps_saved_training_settings(
+    launcher, tmp_path, anchor_args, expected_anchors
+):
     parser = launcher.build_parser()
     original = parser.parse_args(
         [
@@ -103,6 +109,8 @@ def test_resume_keeps_saved_training_settings(launcher, tmp_path):
             "random",
             "--candidate-head-rank",
             "320",
+            "--max-anchors",
+            "128",
             "--lr",
             "0.0002",
             "--fsdp-shard",
@@ -119,6 +127,7 @@ def test_resume_keeps_saved_training_settings(launcher, tmp_path):
         ]
     )
     cfg = TrainConfig.resolve(launcher.training_arguments(original))
+    assert cfg.data.max_anchors == 128
     checkpoints = tmp_path / "checkpoints"
     checkpoints.mkdir()
     (checkpoints / "run.yaml").write_text(cfg.dump_yaml(), encoding="utf-8")
@@ -137,11 +146,13 @@ def test_resume_keeps_saved_training_settings(launcher, tmp_path):
             "0.1",
             "--vllm-endpoint",
             "http://localhost:9999/v1",
+            *anchor_args,
         ]
     )
     launcher.validate_launch(args)
     launcher.validate_run_files(args, tmp_path)
     restored = TrainConfig.resolve(launcher.training_arguments(args))
+    assert restored.data.max_anchors == expected_anchors
     assert restored.draft.candidate_head_only
     assert restored.draft.from_pretrained == "original"
     assert restored.draft.candidate_head_rank == 320
@@ -263,3 +274,12 @@ def test_missing_source_and_nested_torchrun_fail_before_launch(launcher, monkeyp
     monkeypatch.setenv("LOCAL_RANK", "0")
     with pytest.raises(ValueError, match="not inside torchrun"):
         launcher.validate_launch(args)
+
+
+def test_negative_anchor_budget_fails_before_launch(launcher, capsys):
+    with pytest.raises(SystemExit) as exc:
+        launcher.main(
+            ["--from-pretrained", "draft", "--dry-run", "--max-anchors", "-1"]
+        )
+    assert exc.value.code == 2
+    assert "--max-anchors" in capsys.readouterr().err

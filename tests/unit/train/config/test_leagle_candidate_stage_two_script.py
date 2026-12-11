@@ -22,6 +22,7 @@ def launch(*, cwd=ROOT, **settings):
             "DRY_RUN": "1",
             "MODEL": "target",
             "DRAFT_MODEL": "draft",
+            "MAX_ANCHORS": "",
             **settings,
         },
         capture_output=True,
@@ -66,6 +67,7 @@ def test_standalone_defaults_match_e2e_paths_and_training_budget(tmp_path):
     ):
         assert actual[name] == e2e[name], name
     assert actual["from_pretrained"] == "draft with spaces"
+    assert actual["max_anchors"] == 0
     assert actual["candidate_head_only"]
     assert actual["candidate_rerank"]
     assert actual["candidate_head_rank"] == 640
@@ -136,10 +138,14 @@ def test_source_head_settings_and_main_stage_defaults(initialization):
         assert flag not in argv
 
 
-def test_resume_inherits_source_policy_and_optimizer(tmp_path):
+@pytest.mark.parametrize(("anchor_value", "expected_anchors"), [("", 128), ("0", 0)])
+def test_resume_inherits_source_policy_and_optimizer(
+    tmp_path, anchor_value, expected_anchors
+):
     result = launch(
         CANDIDATE_HEAD_INIT="random",
         CANDIDATE_HEAD_RANK="64",
+        MAX_ANCHORS="128",
         LR="0.0002",
         FSDP_SHARD="1",
         ACTIVATION_CHECKPOINTING="1",
@@ -153,6 +159,7 @@ def test_resume_inherits_source_policy_and_optimizer(tmp_path):
     assert result.returncode == 0, result.stderr
     cmd = shlex.split(result.stdout)
     cfg = TrainConfig.resolve(cmd[cmd.index("speculators.train") + 1 :])
+    assert cfg.data.max_anchors == 128
     checkpoint = tmp_path / "checkpoints"
     checkpoint.mkdir()
     (checkpoint / "run.yaml").write_text(cfg.dump_yaml())
@@ -160,12 +167,14 @@ def test_resume_inherits_source_policy_and_optimizer(tmp_path):
         RESUME="1",
         OUTPUT_DIR=tmp_path.as_posix(),
         DRAFT_MODEL="",
+        MAX_ANCHORS=anchor_value,
         CANDIDATE_HEAD_INIT="svd",
         LR="0.8",
     )
     assert resumed.returncode == 0, resumed.stderr
     cmd = shlex.split(resumed.stdout)
     loaded = TrainConfig.resolve(cmd[cmd.index("speculators.train") + 1 :])
+    assert loaded.data.max_anchors == expected_anchors
     assert loaded.draft.candidate_head_only
     assert loaded.draft.from_pretrained == "draft"
     assert loaded.draft.candidate_head_init == "random"
@@ -181,10 +190,38 @@ def test_resume_inherits_source_policy_and_optimizer(tmp_path):
     assert loaded.trainer.leagle_attention_mask_cache_mb == 2048
 
 
-@pytest.mark.parametrize(
-    "settings", [{"DRAFT_MODEL": ""}, {"CANDIDATE_HEAD_INIT": "invalid"}]
-)
-def test_invalid_stage_two_settings_stop_before_launch(settings):
-    result = launch(**settings)
+def test_missing_source_stops_stage_two_launch():
+    result = launch(DRAFT_MODEL="")
     assert result.returncode == 2
     assert "speculators.train" not in result.stdout
+
+
+@pytest.mark.parametrize("standalone", [True, False], ids=["head", "backbone"])
+@pytest.mark.parametrize(
+    ("setting", "value"),
+    [
+        ("CANDIDATE_HEAD_INIT", "invalid"),
+        ("MAX_ANCHORS", "-1"),
+        ("PROFILE_FREQ", "-1"),
+        ("LEAGLE_ATTN_CHUNK_SIZE", "0"),
+        ("CANDIDATE_HEAD_TRAIN_STRIDE", "0"),
+    ],
+)
+def test_trainer_rejects_invalid_recipe_values(standalone, setting, value, capsys):
+    settings = {setting: value}
+    if standalone:
+        result = launch(**settings)
+        assert result.returncode == 0, result.stderr
+        cmd = shlex.split(result.stdout)
+        argv = cmd[cmd.index("speculators.train") + 1 :]
+    else:
+        argv = launch_args(
+            "leagle", DRAFT_MODEL="draft", CANDIDATE_HEAD_ONLY="1", **settings
+        )
+    flag = "--" + setting.lower().replace("_", "-")
+    assert argv[argv.index(flag) + 1] == value
+    with pytest.raises(SystemExit) as exc:
+        TrainConfig.resolve(argv)
+    assert exc.value.code == 2
+    error = capsys.readouterr().err.partition("error:")[2]
+    assert setting.lower() in error.replace("-", "_")

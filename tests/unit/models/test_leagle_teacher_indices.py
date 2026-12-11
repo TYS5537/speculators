@@ -93,6 +93,88 @@ def test_plans_are_opt_in_and_check_width():
         cache.plan_chunks(4, 0, indices=torch.arange(4))
 
 
+@pytest.mark.parametrize("priority", [False, True])
+def test_full_coverage_keeps_lookup_plan_on_device(priority, monkeypatch):
+    hidden, weight = torch.randn(1, 7, 16), torch.randn(24, 16)
+    mask = torch.tensor([[0, 1, 0, 1, 1, 0, 1]], dtype=torch.bool)
+    cache = TeacherCache(
+        hidden,
+        weight,
+        budget_bytes=2048,
+        chunk_size=3,
+        priority_mask=mask if priority else None,
+        cache_indices=True,
+    )
+    positions = torch.tensor([6, 1, 4, 6, 3])
+    expected = cache.get(hidden[:, positions], weight, indices=positions)
+
+    def reject_host_copy(*_args, **_kwargs):
+        pytest.fail("A fully covered lookup must keep its indices on device")
+
+    monkeypatch.setattr(torch.Tensor, "tolist", reject_host_copy)
+    assert (
+        cache.plan_chunks(0, 2, indices=positions[:0], supervised_only=priority) == ()
+    )
+    plans = cache.plan_chunks(
+        len(positions), 2, indices=positions, supervised_only=priority
+    )
+    for chunk, plan in enumerate(plans):
+        columns = slice(chunk * 2, (chunk + 1) * 2)
+        actual = cache.get(hidden[:, positions[columns]], weight, plan=plan)
+        torch.testing.assert_close(
+            actual, tuple(x[:, columns] for x in expected), rtol=0, atol=0
+        )
+
+
+def test_supervised_lookup_with_limited_capacity_recomputes_uncached_rows():
+    hidden, weight = torch.randn(1, 6, 16), torch.randn(24, 16)
+    mask = torch.tensor([[0, 1, 1, 0, 1, 1]], dtype=torch.bool)
+    cache = TeacherCache(
+        hidden,
+        weight,
+        budget_bytes=6 * 8 + 2 * (24 * 4 + 8),
+        chunk_size=2,
+        priority_mask=mask,
+        cache_indices=True,
+    )
+    positions = torch.tensor([4, 1, 4, 2])
+    (plan,) = cache.plan_chunks(4, 4, indices=positions, supervised_only=True)
+    actual = cache.get(hidden[:, positions], weight, plan=plan)
+    expected = cache.get(hidden[:, positions], weight, indices=positions)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_masked_anchor_training_uses_device_plans_for_full_supervised_cache(
+    monkeypatch,
+):
+    original = make_model(layers=1, loops=1, attention="sdpa")
+    inputs = packed_batch()
+    options = {
+        "max_anchors": 3,
+        "ttt_steps": 4,
+        "leagle_teacher_cache": True,
+        "leagle_teacher_cache_supervised": True,
+        "leagle_chunked_loss": True,
+        "leagle_loss_chunk_size": 2,
+        "leagle_masked_head": True,
+        "loss_config": resolve_training_loss(
+            '{"ce":0.1,"tv":0.9}', loss_implementation="eager"
+        ),
+    }
+    results = []
+    for planned in (False, True):
+        model = copy.deepcopy(original)
+        torch.manual_seed(12)
+        if planned:
+            monkeypatch.setattr(
+                torch.Tensor, "tolist", lambda *_: pytest.fail("host index copy")
+            )
+        _, loss, _ = model(**inputs, leagle_cache_teacher_indices=planned, **options)
+        loss.backward()
+        results.append((loss, [p.grad for p in model.parameters()]))
+    torch.testing.assert_close(*results, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize(
     "mode", ["dense", "masked", "candidate", "empty", "ar", "stream"]
 )

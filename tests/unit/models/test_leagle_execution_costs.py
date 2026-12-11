@@ -6,7 +6,7 @@ from collections import Counter
 import pytest
 import torch
 
-from speculators.models.leagle import sparse_attention
+from speculators.models.leagle import chunked_loss, sparse_attention
 from speculators.models.leagle.candidate_loss import CandidateLossAccumulator
 from speculators.models.leagle.sparse_attention import (
     TrajectoryAttention,
@@ -38,6 +38,59 @@ def run(model, inputs, **options):
         if parameter.grad is not None
     }
     return result, gradients, torch.get_rng_state()
+
+
+@pytest.mark.parametrize("masked", [False, True])
+@pytest.mark.parametrize("head", ["dense", "low_rank", "auxiliary", "fp32_stream"])
+def test_loss_chunk_retention_skips_replay_and_preserves_gradients(
+    monkeypatch, masked, head
+):
+    base = make_model(
+        layers=1,
+        loops=1,
+        attention="sdpa",
+        candidate_head=head in ("low_rank", "auxiliary"),
+        candidate_rerank=head != "low_rank",
+    )
+    inputs = packed_batch()
+    projection_count = 0
+    original = chunked_loss.project_output
+
+    def counted_projection(*args):
+        nonlocal projection_count
+        projection_count += 1
+        return original(*args)
+
+    monkeypatch.setattr(chunked_loss, "project_output", counted_projection)
+    results = []
+    for replay in (True, False):
+        model = copy.deepcopy(base)
+        projection_count = 0
+        torch.manual_seed(42)
+        with torch.autocast("cpu", dtype=torch.bfloat16, enabled=head != "fp32_stream"):
+            result = model(
+                **inputs,
+                ttt_steps=3,
+                max_anchors=3,
+                loss_config=resolve_training_loss(
+                    '{"ce":0.1,"tv":0.9}', loss_implementation="eager"
+                ),
+                return_predictions=False,
+                leagle_masked_head=masked,
+                leagle_chunked_loss=True,
+                leagle_loss_chunk_size=2,
+                leagle_teacher_cache=True,
+                leagle_teacher_cache_supervised=True,
+                leagle_stream_main_loss=head == "fp32_stream",
+                leagle_checkpoint_loss_chunks=replay,
+            )
+        fwd_count = projection_count
+        assert fwd_count > 0
+        (0.37 * result[1]).backward()
+        assert (projection_count > fwd_count) == (replay and head != "fp32_stream")
+        gradients = {name: p.grad for name, p in model.named_parameters()}
+        results.append((result, gradients, torch.get_rng_state()))
+    torch.testing.assert_close(*results, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("path", ["dense", "chunked", "masked"])
@@ -160,6 +213,41 @@ def test_attention_execution_matches_original_with_packing_and_shared_loops(
     )
     torch.testing.assert_close(actual[1], reference[1], **tolerance)
     torch.testing.assert_close(actual[2], reference[2], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    ("anchors", "checkpoint_layer", "selective"),
+    [
+        (0, False, False),
+        (3, False, False),
+        (3, True, False),
+        (3, True, True),
+    ],
+)
+def test_attention_chunk_checkpoint_is_independent(
+    monkeypatch, anchors, checkpoint_layer, selective
+):
+    model = make_model(layers=1, loops=2, attention="sdpa")
+    model.set_activation_checkpointing(checkpoint_layer)
+    inputs = packed_batch()
+    options = {
+        "max_anchors": anchors,
+        "leagle_sparse_attention": True,
+        "leagle_reuse_training_kv": True,
+        "leagle_cache_attention_masks": True,
+        "leagle_selective_checkpoint": selective,
+        "leagle_attn_chunk_size": 2,
+    }
+    rng = torch.get_rng_state()
+    reference = run(copy.deepcopy(model), inputs, **options)
+    torch.set_rng_state(rng)
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("Disabled attention chunks must use native autograd")
+
+    monkeypatch.setattr(sparse_attention, "checkpoint", unexpected)
+    actual = run(model, inputs, leagle_checkpoint_attn_chunks=False, **options)
+    torch.testing.assert_close(actual, reference, rtol=0, atol=0)
 
 
 def test_selective_checkpoint_reduces_recomputation_and_mask_construction(monkeypatch):

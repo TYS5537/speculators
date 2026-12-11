@@ -3,13 +3,13 @@
 from functools import partial
 
 import torch
-from torch.utils.checkpoint import checkpoint
 
 from speculators.models.leagle.chunked_loss import (
     _project_chunk,
     _reduce_terms,
     main_head_gradients,
     predict_chunks,
+    run_loss_chunk,
 )
 
 
@@ -20,7 +20,10 @@ def masked_training_step(objective, hidden, step, mask, rows):
     all_target_indices = indices + step if isinstance(rows, slice) else rows[indices]
     plans = (
         objective.teacher_cache.plan_chunks(
-            indices.numel(), objective.chunk_size, indices=all_target_indices
+            indices.numel(),
+            objective.chunk_size,
+            indices=all_target_indices,
+            supervised_only=True,
         )
         if objective.teacher_cache is not None
         else None
@@ -54,16 +57,9 @@ def masked_training_step(objective, hidden, step, mask, rows):
             objective.teacher_weight,
             objective.down_weight,
         )
-        result = (
-            gradients.project(function, arguments, selected)
-            if gradients is not None
-            else checkpoint(
-                function, *arguments, use_reentrant=False, preserve_rng_state=True
-            )
-            if torch.is_grad_enabled()
-            else function(*arguments)
+        terms, predicted, targets, overlap, logits = run_loss_chunk(
+            function, arguments, selected, gradients, objective.checkpoint_chunks
         )
-        terms, predicted, targets, overlap, logits = result
         for destination, values in zip(parts, terms, strict=True):
             destination.append(values)
         if objective.collect_metrics:

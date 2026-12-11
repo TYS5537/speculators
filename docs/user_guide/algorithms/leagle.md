@@ -7,7 +7,7 @@ LEAGLE is an autoregressive drafter for experiments in decoder depth and weight 
 All paths are relative to the repository root.
 
 - `src/speculators/models/leagle/` contains the model configuration, shared loops, attention, and autoregressive draft generation.
-- `examples/train/leagle_qwen3_4b_700k/` contains standalone `server.sh` and `train.sh` scripts for LEAGLE. Their defaults are one layer and one loop.
+- `examples/train/leagle_qwen3_4b_700k/` contains `server.sh` for target hidden states, `train.sh` for the draft, and `train_candidate_head.sh` for second-stage head training. Each training script defines and launches its own recipe.
 - `examples/train/eagle3_qwen3_4b_700k/` contains the corresponding `server.sh` and `train.sh` scripts for standard EAGLE-3.
 - `tests/unit/models/test_leagle.py` covers CPU numerics and the training interface using the repository's test and lint configuration.
 - `output/` holds logs, checkpoints, and reproducibility artifacts. Git ignores the output directories for both experiments.
@@ -332,7 +332,7 @@ The `trainer` configuration group holds the output-head options. `LEAGLE_TEACHER
 
 `LEAGLE_CACHE_FROZEN_HEAD_WEIGHTS` applies to a chunked output head with frozen FP32 weights and BF16/FP16 autocast. DDP retains FP32 parameters, and autocast does not cache frozen parameters, so each small chunk and its backward recomputation can recast the whole vocabulary matrix. This option casts each distinct weight once per loss graph. Shared draft and teacher weights use a single cast. The head uses the original weights when they are already BF16, low-precision autocast is off, or the parameters are trainable. Cast reuse requires chunking to be enabled separately and ends with the batch. Each distinct output matrix needs an extra low-precision copy. For the full Qwen3-4B vocabulary, one copy takes about **742 MiB** and two unshared copies take about **1.45 GiB**, outside the teacher probability cache budget. FSDP with BF16 compute weights needs no such copy.
 
-`LEAGLE_CACHE_TEACHER_INDICES` preserves cache capacity, projected positions and matrix shapes. For supervised subsets or compacted positions, each TTT step reads a short index vector once and transfers the packed indices back in one operation, avoiding repeated dynamic `nonzero` calls in each chunk's forward and backward passes. Contiguous prefix lookups still use arithmetic slicing. The indices belong to the current forward pass's loss graph and use a small amount of metadata outside the teacher probability cache budget. CPU comparisons of chunked and masked heads, partial cache hits, candidate heads, FP32 and BF16 autocast matched on losses, gradients and updates. The effect on NPU synchronization and indexing overhead still needs measurement.
+`LEAGLE_CACHE_TEACHER_INDICES` keeps lookup indices on the device when the cache covers every position, or when the masked head requests only supervised positions and the cache covers all of them. With partial coverage, the trainer reads an index vector on the host once per TTT step to plan hits and misses for all chunks. Contiguous prefix lookups use arithmetic slicing. The lookup metadata lives for one forward and backward pass and uses a small amount of memory outside the teacher probability cache budget.
 
 Under DDP, the safe group enables `gradient_as_bucket_view` and the numerical group requests `batched_grad_copy`. The optimizer keeps its existing `zero_grad()` behavior and communication precision. Batched copies can change floating-point rounding during division, which places this option in the numerical group. At runtime, the trainer checks the installed PyTorch DDP signature, warns about unsupported options and records them as disabled in `run.yaml`. Group settings skip both options under FSDP. Explicitly enabling an individual DDP option together with FSDP raises an error. Non-distributed runs also disable DDP options and record the effective configuration.
 
@@ -404,10 +404,14 @@ These paths are experimental. CPU FP32/BF16 tests cover forward passes, loss, gr
 
 Each switch supports a corresponding `--no-…` flag and is recorded in `run.yaml`. These options add no model parameters or on-disk data cache.
 
+The two chunk checkpoint settings apply independently of the optimization groups. On resume, the training script inherits the saved settings unless explicitly overridden. Disabling recomputation retains activations across the rollout and can increase peak memory substantially at 15 steps with a full vocabulary. Change one setting at a time and compare peak memory and steady-state tokens per second on the same training packs.
+
 | Script environment variable | CLI option | Behavior |
 | ------------------------------- | --------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
 | `LEAGLE_ALIGN_CANDIDATE_CHUNKS` | `--leagle-align-candidate-chunks` | Enable chunked loss and set the effective main chunk size to `max(LEAGLE_LOSS_CHUNK_SIZE, CANDIDATE_HEAD_CHUNK_SIZE)`. Requires a candidate head. |
-| `LEAGLE_SELECTIVE_CHECKPOINT` | `--leagle-selective-checkpoint` | Recompute only the MLP in selected decoder layers and retain sparse attention's internal chunk checkpoints. This avoids recomputation at both levels. Requires sparse attention and activation checkpointing. |
+| `LEAGLE_SELECTIVE_CHECKPOINT` | `--leagle-selective-checkpoint` | Recompute only the MLP in selected decoder layers. Sparse attention follows its own chunk policy. Requires sparse attention and activation checkpointing. |
+| `LEAGLE_CHECKPOINT_ATTN_CHUNKS` | `--leagle-checkpoint-attn-chunks` | Defaults to 1. Set to 0 to retain sparse attention chunk activations for backward. A full-layer checkpoint can still recompute that layer. |
+| `LEAGLE_CHECKPOINT_LOSS_CHUNKS` | `--leagle-checkpoint-loss-chunks` | Defaults to 1. Set to 0 to retain the main vocabulary projection and loss activations for backward. Applies to the standard chunked and masked loss paths. FP32 streaming and candidate-only KL manage their gradients separately. |
 | `LEAGLE_CACHE_ATTENTION_MASKS` | `--leagle-cache-attention-masks` | Reuse visibility masks for the same TTT step, window and query chunk during the current forward and backward passes. Requires sparse attention. |
 
 Candidate KL runs inside each main-loss chunk, so a main chunk of 128 limits a candidate chunk configured as 512 to 128 positions. The training entry point reports this configuration. Chunk alignment enlarges the main chunk without buffering vocabulary distributions for the full sequence. It needs additional temporary memory for projection and softmax, and the change in chunk sizes can affect gradient rounding. The loss, masks, denominator, TTT decay and candidate KL weight all retain their original values.
@@ -417,6 +421,10 @@ Selective checkpointing follows `ACTIVATION_CHECKPOINTING` and `--activation-che
 `LEAGLE_ATTENTION_MASK_CACHE_MB` / `--leagle-attention-mask-cache-mb` is **2048 MiB per device** in the 4B script and defaults to **64 MiB per device** in the training CLI. The budget covers only mask tensors held by the cache. Temporary workspaces and attention storage are additional. Once the cache is full, subsequent chunks build their masks normally with the same visibility rules. Each mask is specific to its documents, window and TTT step. Masks expire at the end of the batch and are excluded from checkpoints.
 
 ```bash
+# Keep the same sampled anchors and compare sparse attention chunk sizes or replay policies.
+MAX_ANCHORS=512 LEAGLE_ATTN_CHUNK_SIZE=256 LEAGLE_CHECKPOINT_ATTN_CHUNKS=0 \
+bash examples/train/leagle_qwen3_4b_700k/train.sh
+
 # With a main-loss chunk size of 128, candidate chunk alignment increases the effective main chunk to 512.
 CANDIDATE_HEAD=1 CANDIDATE_HEAD_CHUNK_SIZE=512 LEAGLE_LOSS_CHUNK_SIZE=128 \
 bash examples/train/leagle_qwen3_4b_700k/train.sh

@@ -61,6 +61,7 @@ class TrainingObjective:
         cache_supervised=False,
         shared_normalization=False,
         stream_main_loss=False,
+        checkpoint_chunks=True,
         candidate_train_stride=1,
         loop_hs_loss=False,
         loop_hs_loss_weight=0.1,
@@ -74,6 +75,7 @@ class TrainingObjective:
             teacher_hidden
         )
         self.stream_main_loss = stream_main_loss
+        self.checkpoint_chunks = checkpoint_chunks
         self.candidate_backward_recompute = candidate_backward_recompute
         self.candidate_train_stride = candidate_train_stride
         self.masked_head, self.need_predictions = masked_head, need_predictions

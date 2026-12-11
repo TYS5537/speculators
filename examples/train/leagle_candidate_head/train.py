@@ -21,6 +21,7 @@ DRAFT_MODEL = ""  # Required: your existing LEAGLE checkpoint directory.
 OUTPUT_DIR = "./output/leagle_candidate_r640"
 TRAIN_NPUS = "2,3,4,5,6,7"  # Target server uses 0,1.
 VLLM_ENDPOINT = "http://127.0.0.1:8003/v1"
+MAX_ANCHORS = None  # All positions on a new run, saved value on resume.
 
 # Keys are the actual training CLI flags. Every setting can also be overridden
 # on this script's command line, e.g. --lr 0.0002 --candidate-head-rank 640.
@@ -89,6 +90,12 @@ def build_parser():
     parser.add_argument("--output-dir", default=OUTPUT_DIR)
     parser.add_argument("--train-npus", default=TRAIN_NPUS)
     parser.add_argument("--vllm-endpoint", default=VLLM_ENDPOINT)
+    parser.add_argument(
+        "--max-anchors",
+        type=int,
+        default=MAX_ANCHORS,
+        help="Maximum rollout starts per pack (0 uses all). Also applies on resume.",
+    )
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     for name, value in TRAIN_SETTINGS.items():
@@ -109,7 +116,7 @@ def repo_path(value):
 
 def training_arguments(args):
     output = repo_path(args.output_dir)
-    paths = [
+    run_args = [
         "--save-path",
         str(output / "checkpoints"),
         "--log-dir",
@@ -119,12 +126,14 @@ def training_arguments(args):
         "--vllm-endpoint",
         args.vllm_endpoint,
     ]
+    if args.max_anchors is not None:
+        run_args.extend(("--max-anchors", str(args.max_anchors)))
     if args.resume:
         return [
             "--config",
             str(output / "checkpoints/run.yaml"),
             "--resume-from-checkpoint",
-            *paths,
+            *run_args,
         ]
     flags = [
         "--training-recipe",
@@ -149,7 +158,7 @@ def training_arguments(args):
         "--no-resume-from-checkpoint",
         "--run-name",
         output.name,
-        *paths,
+        *run_args,
     ]
     for name in TRAIN_SETTINGS:
         value = getattr(args, name.replace("-", "_"))
@@ -163,6 +172,8 @@ def training_arguments(args):
 
 
 def validate_launch(args):
+    if args.max_anchors is not None and args.max_anchors < 0:
+        raise ValueError("--max-anchors must be a nonnegative integer.")
     if "LOCAL_RANK" in os.environ:
         raise ValueError("Run this launcher with python, not inside torchrun.")
     if not re.fullmatch(r"[0-9]+(?:,[0-9]+)*", args.train_npus):

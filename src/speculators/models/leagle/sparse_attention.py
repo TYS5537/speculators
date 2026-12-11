@@ -50,6 +50,7 @@ class TrajectoryAttention:
     chunk_size: int
     mask_cache: TrajectoryMaskCache | None = field(default=None, compare=False)
     anchor_indices: torch.Tensor | None = None
+    checkpoint_chunks: bool = True
 
     def context_end(self, end):
         # Sampled query indices address compact draft rows, not context rows.
@@ -123,13 +124,12 @@ def trajectory_attention(module, layout, query, context_k, context_v, draft_k, d
             min(start + layout.chunk_size, query.shape[-2]),
         )
         arguments = (query, context_k, context_v, draft_k, draft_v)
-        # Rebuild compact KV concatenations in backward instead of retaining a
-        # copy of the target prefix for every query chunk.
+        # Checkpointing avoids retaining a copy of the prefix for each chunk.
         output = (
             checkpoint(
                 function, *arguments, use_reentrant=False, preserve_rng_state=True
             )
-            if torch.is_grad_enabled()
+            if layout.checkpoint_chunks and torch.is_grad_enabled()
             else function(*arguments)
         )
         outputs.append(output)
