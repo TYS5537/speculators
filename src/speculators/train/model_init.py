@@ -62,6 +62,10 @@ def load_leagle_training_weights(args, config, t2d, d2t):
     )
     if info.get("missing_keys") or info.get("mismatched_keys"):
         raise ValueError("Source draft checkpoint has missing or incompatible weights")
+    block_size = getattr(args, "leagle_block_size", config.leagle_block_size)
+    if block_size != config.leagle_block_size:
+        # Only add the parallel prediction head after a strict AR weight load.
+        model.enable_block_training(block_size)
     return model
 
 
@@ -95,6 +99,10 @@ def build_from_config_only(
     model_class = SpeculatorModel.registered_model_class_from_config(config)
     if training_args is not None:
         reconcile_pretrained_config_args(training_args, config, logger=logger)
+        if config.speculators_model_type == "leagle" and hasattr(
+            training_args, "leagle_block_size"
+        ):
+            config.leagle_block_size = training_args.leagle_block_size
     if draft_attn_impl is not None:
         # HF exposes its runtime attention backend through this private field.
         config.transformer_layer_config._attn_implementation = (  # noqa: SLF001

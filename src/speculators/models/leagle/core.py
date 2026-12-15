@@ -14,6 +14,7 @@ from speculators.config import SpeculatorsConfig
 from speculators.model import DraftVocabMixin, SpeculatorModel
 from speculators.models.attention import create_float_mask
 from speculators.models.leagle.attention import rollout_mask, trajectory_mask
+from speculators.models.leagle.block import BlockHead, pool_block_embeddings
 from speculators.models.leagle.cache import ReusableDraftKV, StaticDraftKV
 from speculators.models.leagle.candidate_head import LowRankCandidateHead
 from speculators.models.leagle.candidate_training import CandidateOnlyObjective
@@ -112,6 +113,37 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
         self.static_target_kv = False
         self.selective_target_hidden_states = False
         self._inference_shared_output = False
+        self._inference_block_size = None
+        self.block_head = None
+        if config.leagle_block_size > 1:
+            self._init_block_head(config.leagle_block_size)
+
+    def _init_block_head(self, size):
+        weight = self.input_fc.weight
+        self.block_head = BlockHead(
+            self.hidden_size,
+            size,
+            self.config.transformer_layer_config.initializer_range,
+        ).to(device=weight.device, dtype=weight.dtype)
+
+    def enable_block_training(self, size: int) -> None:
+        """Upgrade a fully loaded AR model before wrapping or building optimizers."""
+        if type(size) is not int or size < 1:
+            raise ValueError("LEAGLE block size must be a positive integer")
+        if size == self.config.leagle_block_size:
+            return
+        if self.block_head is not None or self.candidate_head_only:
+            raise ValueError("Only an AR backbone can initialize block training")
+        self._init_block_head(size)
+        self.config.leagle_block_size = size
+        self._inference_block_size = None
+
+    def set_inference_block_size(self, size: int | None) -> None:
+        """Limit proposal width without changing the checkpoint or training."""
+        maximum = self.config.leagle_block_size
+        if size is not None and (type(size) is not int or not 1 <= size <= maximum):
+            raise ValueError(f"LEAGLE inference block size must be in [1, {maximum}]")
+        self._inference_block_size = size
 
     def set_inference_optimizations(
         self,
@@ -219,6 +251,13 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
         self.candidate_rerank = selected_rerank
 
     def _prepare_missing_checkpoint_weights(self, loading_info):
+        for kind in ("missing_keys", "unexpected_keys", "mismatched_keys"):
+            for key in loading_info.get(kind, []):
+                name = key[0] if isinstance(key, tuple) else key
+                if name.startswith("block_head."):
+                    raise ValueError(
+                        f"Incompatible LEAGLE block head weights ({kind}: {name})"
+                    )
         if self.candidate_head is None:
             if any(
                 key.startswith("candidate_head.")
@@ -295,6 +334,14 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
             return tuple(value[:, :-1] for value in self.rotary_emb(hidden, positions))
         return self.rotary_emb(hidden, positions)
 
+    def _fuse_input(self, token_ids, state):
+        embeddings = self.embed_tokens(token_ids)
+        if embeddings.ndim > state.ndim:
+            embeddings = pool_block_embeddings(embeddings)
+        return self.input_fc(
+            torch.cat([self.embed_norm(embeddings), self.state_norm(state)], dim=-1)
+        )
+
     def _step(
         self,
         token_ids,
@@ -313,17 +360,9 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
         loop_hs_loss=None,
         ttt_step=0,
         sampled=False,
+        block_width=1,
     ):
-        embeddings = self.embed_tokens(token_ids)
-        hidden = self.input_fc(
-            torch.cat(
-                [
-                    self.embed_norm(embeddings),
-                    self.state_norm(state),
-                ],
-                dim=-1,
-            )
-        )
+        hidden = self._fuse_input(token_ids, state)
         position_embeddings = self._position_embeddings(
             hidden, context_positions, query_positions, context_kv, sampled, ttt_step
         )
@@ -381,6 +420,8 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
                 and loop + 1 < self.config.num_loops
             ):
                 loop_hs_loss.add(hidden, ttt_step)
+        rows = hidden.shape[1]
+        hidden = self.block_head(hidden, block_width) if block_width > 1 else hidden
         normalized = self.norm(hidden)
         logits = (
             self.candidate_head.coarse_logits(normalized)
@@ -390,6 +431,8 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
             else None
         )
         state = normalized if self.config.norm_output else hidden
+        # Only the last predicted state crosses a block boundary.
+        state = state[:, -rows:] if block_width > 1 else state
         return logits, state, next_caches, normalized
 
     def _run_layer(self, index, arguments, selective_checkpoint, options):
@@ -465,6 +508,7 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
         mask_cache=None,
         anchor_indices=None,
         checkpoint_chunks=True,
+        block_offsets=None,
     ):
         length = document_ids.shape[1]
         queries = length if anchor_indices is None else anchor_indices.numel()
@@ -478,11 +522,17 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
                 mask_cache,
                 anchor_indices,
                 checkpoint_chunks=checkpoint_chunks,
+                block_offsets=block_offsets,
             )
             if chunk_size
             else self._create_mask(
                 trajectory_mask(
-                    document_ids[0], positions[0], step, window, anchor_indices
+                    document_ids[0],
+                    positions[0],
+                    step,
+                    window,
+                    anchor_indices,
+                    block_offsets=block_offsets,
                 ),
                 queries,
                 length + (step + 1) * queries,
@@ -750,16 +800,20 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
         caches = [None] * self.config.attention_depth
         context_cache = [None] * len(self.layers) if leagle_reuse_training_kv else None
         windows = {layer.self_attn.sliding_window for layer in self.layers}
-        for step in range(ttt_steps):
+        block_size = self.config.leagle_block_size
+        offsets = tuple(range(0, ttt_steps, block_size))
+        for block, step in enumerate(offsets):
+            width = min(block_size, ttt_steps - step)
             masks = self._training_masks(
                 document_ids,
                 positions,
-                step,
+                block,
                 windows,
                 leagle_attn_chunk_size if leagle_sparse_attention else 0,
                 mask_cache,
                 anchor_indices,
                 checkpoint_chunks=leagle_checkpoint_attn_chunks,
+                block_offsets=offsets if block_size > 1 else None,
             )
             with torch.set_grad_enabled(
                 torch.is_grad_enabled() and not self.candidate_head_only
@@ -781,22 +835,38 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
                     else None,
                     ttt_step=step,
                     sampled=anchor_indices is not None,
+                    block_width=width,
                 )
+            block_tokens = self._read_training_block(
+                logits, normalized, objective, step, width
+            )
+            if return_predictions:
+                predictions.extend(token.detach() for token in block_tokens)
+            if step + width < ttt_steps:
+                if teacher_tokens is not None:
+                    # Only a completed block is visible to the next decoder call.
+                    block_tokens = [
+                        teacher_tokens[:, i : i + input_ids.shape[1]][:, starts]
+                        for i in range(step + 1, step + width + 1)
+                    ]
+                tokens = (
+                    block_tokens[0] if width == 1 else torch.stack(block_tokens, dim=-1)
+                )
+        return objective.finish(predictions) if objective is not None else predictions
+
+    def _read_training_block(self, logits, normalized, objective, step, width):
+        """Keep teacher alignment, masks, metrics and loss decay in token units."""
+        scores = logits.chunk(width, dim=1) if logits is not None else (None,) * width
+        tokens = []
+        for i, hidden in enumerate(normalized.chunk(width, dim=1)):
             draft_ids = (
-                objective.step(logits, normalized, step)
+                objective.step(scores[i], hidden, step + i)
                 if objective is not None
-                else logits.argmax(-1)
+                else scores[i].argmax(-1)
             )
             if draft_ids is not None:
-                tokens = self._target_token_ids(draft_ids)
-                if return_predictions:
-                    predictions.append(tokens.detach())
-            if teacher_tokens is not None and step + 1 < ttt_steps:
-                next_tokens = teacher_tokens[
-                    :, step + 1 : step + 1 + input_ids.shape[1]
-                ]
-                tokens = next_tokens[:, starts]
-        return objective.finish(predictions) if objective is not None else predictions
+                tokens.append(self._target_token_ids(draft_ids))
+        return tokens
 
     def _proposal_caches(self, length, num_tokens, prepared_context, rollout_buffers):
         if self.reuse_rollout_buffers and rollout_buffers is None:
@@ -894,15 +964,24 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
         skip_full_mask = self.static_kv and bool(
             (position_ids <= position_ids[:, -1:] + 1).all()
         )
-        for step in range(num_tokens):
+        block_size = self._inference_block_size or self.config.leagle_block_size
+        offsets = tuple(range(0, num_tokens, block_size))
+        for block, step in enumerate(offsets):
+            width = min(block_size, num_tokens - step)
             query_positions = position_ids[:, -1:] + 1 + step
             masks = {
                 window: None
                 if skip_full_mask and window is None
                 else self._create_mask(
-                    rollout_mask(position_ids[0], query_positions[0, 0], step, window),
+                    rollout_mask(
+                        position_ids[0],
+                        query_positions[0, 0],
+                        block,
+                        window,
+                        block_offsets=offsets if block_size > 1 else None,
+                    ),
                     1,
-                    length + step + 1,
+                    length + block + 1,
                     hidden_states.device,
                 )
                 for window in windows
@@ -917,9 +996,12 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
                 caches,
                 context_kv=context_kv,
                 use_candidate_head=self.candidate_head_enabled,
+                block_width=width,
             )
             tokens, logits = self._sample_proposal(logits, temperature)
             proposals.append(tokens)
+            if width > 1:
+                tokens = tokens.unsqueeze(1)
             if return_logits:
                 all_logits.append(logits)
         scores = (
@@ -959,6 +1041,7 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
             num_loops=kwargs.get("num_loops", 1),
             loop_mode=kwargs.get("loop_mode", "full"),
             norm_output=kwargs.get("norm_output", True),
+            leagle_block_size=kwargs.get("leagle_block_size", 1),
             candidate_head=kwargs.get("candidate_head", False),
             candidate_rerank=kwargs.get("candidate_rerank", True),
             candidate_head_rank=kwargs.get("candidate_head_rank", 256),

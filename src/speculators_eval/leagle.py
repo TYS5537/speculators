@@ -27,6 +27,12 @@ def build_parser():
     parser.add_argument("--datasets", help="Comma-separated JSONL dataset names")
     parser.add_argument("--output-dir", type=Path, default=Path("output/leagle_eval"))
     parser.add_argument("--spec-tokens", type=int, default=7)
+    parser.add_argument(
+        "--leagle-block-size",
+        type=int,
+        help="Draft tokens per LEAGLE decoder call. Defaults to the trained block "
+        "size (1 for older checkpoints). A smaller size keeps --spec-tokens fixed.",
+    )
     parser.add_argument("--max-new-tokens", type=int, default=512)
     parser.add_argument("--max-samples", type=int, default=None)
     parser.add_argument(
@@ -162,6 +168,7 @@ def _validate_candidate_args(args):
 def validate_args(args):
     _validate_persistent_workers(args)
     _validate_candidate_args(args)
+    _resolve_block_size(args)
     if args.spec_tokens < 1 or args.max_new_tokens < 0:
         raise ValueError("--spec-tokens must be >= 1 and --max-new-tokens >= 0")
     if not math.isfinite(args.temperature) or args.temperature < 0:
@@ -187,6 +194,27 @@ def validate_args(args):
                 "--ascend-devices requires distinct numeric IDs and --device npu:0"
             )
     data.discover_datasets(args.datasets_root, data.split_csv(args.datasets) or None)
+
+
+def _resolve_block_size(args, config=None):
+    """Check the requested width in the parent before dispatching NPU workers."""
+    requested = getattr(args, "leagle_block_size", None)
+    if requested is not None and requested < 1:
+        raise ValueError("--leagle-block-size must be positive")
+    if config is None:
+        return requested
+    if config.get("speculators_model_type") != "leagle":
+        if requested is not None:
+            raise ValueError("--leagle-block-size is supported only for LEAGLE")
+        return None
+    trained = config.get("leagle_block_size", 1)
+    if type(trained) is not int or trained < 1:
+        raise ValueError("Invalid leagle_block_size in draft checkpoint")
+    if requested is not None and requested > trained:
+        raise ValueError(
+            f"--leagle-block-size={requested} exceeds the trained block size {trained}"
+        )
+    return trained if requested is None else requested
 
 
 def candidate_head_settings(args, config=None):
@@ -320,6 +348,7 @@ def load_models(args):
     if config.speculators_model_type not in ("leagle", "eagle3"):
         raise ValueError("This entrypoint requires an EAGLE3 or LEAGLE checkpoint")
     draft_config = config.to_dict()
+    block_size = _resolve_block_size(args, draft_config)
     head_settings = candidate_head_settings(args, draft_config)
     optimizations = optimization_settings(
         args, draft_config, head_settings=head_settings
@@ -372,6 +401,8 @@ def load_models(args):
         # otherwise silently propose the wrong target-vocabulary token IDs.
         draft.load_vocab_mappings(draft.t2d, draft.d2t)
     if config.speculators_model_type == "leagle":
+        draft.set_inference_block_size(block_size)
+        logger.info("LEAGLE draft tokens per decoder call: %d", block_size)
         draft.set_candidate_head(
             head_settings["enabled"],
             top_k=head_settings["top_k"],
@@ -412,6 +443,7 @@ def save_provenance(args, draft_config=None, *, argv=None, persistent=False):
     config_path = Path(args.draft_model) / "config.json"
     if config is None and config_path.is_file():
         config = json.loads(config_path.read_text(encoding="utf-8"))
+    block_size = _resolve_block_size(args, config)
     head_settings = candidate_head_settings(args, config)
     metadata = {
         "proposal": (
@@ -451,6 +483,8 @@ def save_provenance(args, draft_config=None, *, argv=None, persistent=False):
             else "local generation without serving optimizations"
         ),
     }
+    if block_size is not None:
+        metadata["leagle_block_size"] = block_size
     if draft_config is not None:
         metadata["draft_config"] = config
         metadata["algorithm"] = draft_config.speculators_model_type

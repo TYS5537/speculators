@@ -10,6 +10,7 @@ NUM_LAYERS="${NUM_LAYERS:-1}"
 NUM_LOOPS="${NUM_LOOPS:-1}"
 LOOP_MODE="${LOOP_MODE:-full}"      # full, attn or ffn
 TTT_STEPS="${TTT_STEPS:-}"          # New draft: 7. Existing draft: inherit.
+LEAGLE_BLOCK_SIZE="${LEAGLE_BLOCK_SIZE:-}"  # Tokens per decoder call. Blank inherits, 1 is token AR.
 MAX_ANCHORS="${MAX_ANCHORS:-}"      # New run: 512. Resume: inherit. 0: all.
 EPOCHS="${EPOCHS:-5}"
 SEQ_LENGTH="${SEQ_LENGTH:-3072}"
@@ -175,6 +176,8 @@ else
     if [[ "$ACTIVATION_CHECKPOINTING" == 1 ]]; then TRAIN_ARGS+=(--activation-checkpointing); fi
 fi
 
+# An explicit block width must match the saved architecture on resume.
+if [[ -n "$LEAGLE_BLOCK_SIZE" ]]; then TRAIN_ARGS+=(--leagle-block-size "$LEAGLE_BLOCK_SIZE"); fi
 # Runtime overrides also apply on resume.
 if [[ "$RESUME" == 0 || -n "$MAX_ANCHORS" ]]; then TRAIN_ARGS+=(--max-anchors "${MAX_ANCHORS:-512}"); fi
 if [[ -n "${PROFILE_FREQ:-}" ]]; then TRAIN_ARGS+=(--profile-freq "$PROFILE_FREQ"); fi

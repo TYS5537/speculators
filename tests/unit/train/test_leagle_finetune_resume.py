@@ -15,8 +15,9 @@ from tests.unit.evaluate.test_leagle_offline_eval import make_real_models
     ("batches_per_epoch", "checkpoint", "epoch", "local_step"),
     [(3, "interrupted", 0, 1), (1, "0", 1, 0)],
 )
+@pytest.mark.parametrize("block_size", [1, 3])
 def test_resume_finetune_without_original_checkpoint(
-    tmp_path, monkeypatch, batches_per_epoch, checkpoint, epoch, local_step
+    tmp_path, monkeypatch, batches_per_epoch, checkpoint, epoch, local_step, block_size
 ):
     target, draft = make_real_models(loops=2, reduced=True)
     verifier, source, stage = (
@@ -42,7 +43,10 @@ def test_resume_finetune_without_original_checkpoint(
 
     def run_on_cpu(instance):
         instance.device_type = "cpu"
+        assert instance.model.config.leagle_block_size == block_size
         weight = instance.model.input_fc.weight
+        if block_size > 1:
+            weight = instance.model.block_head.up.weight
         optimizer = instance.optimizers[0]
         scheduler = instance.schedulers[0]
         if instance.resume_from_checkpoint:
@@ -97,6 +101,7 @@ def test_resume_finetune_without_original_checkpoint(
             "--no-resume-from-checkpoint",
             "--ttt-steps",
             "15",
+            *(["--leagle-block-size", str(block_size)] if block_size > 1 else []),
             "--epochs",
             "2",
             "--optimizer",
@@ -126,6 +131,14 @@ def test_resume_finetune_without_original_checkpoint(
     checkpoint_config.write_text(json.dumps(metadata), encoding="utf-8")
 
     manifest = ["--config", str(stage / "run.yaml")]
+    assert TrainConfig.resolve(manifest).draft.leagle_block_size == block_size
+    if block_size > 1:
+        with pytest.raises(ValueError, match="leagle_block_size"):
+            cli.main(
+                TrainConfig.resolve(
+                    [*manifest, "--resume-from-checkpoint", "--leagle-block-size", "2"]
+                )
+            )
     cli.main(
         TrainConfig.resolve([*manifest, "--resume-from-checkpoint", "--max-steps", "2"])
     )

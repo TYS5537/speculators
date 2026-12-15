@@ -32,11 +32,47 @@ Token-by-token autoregressive checkpoints support continued training and evaluat
 | -------------- | ------------------------------- | -------- |
 | `--num-layers` | Physical decoder layers with independent parameters | 1 |
 | `--num-loops` | Stack or selected-sublayer repeats per token | 1 |
-| `--ttt-steps` | Token prediction steps unrolled during training | 7 |
+| `--ttt-steps` | Total number of supervised token positions per training trajectory | 7 |
+| `--leagle-block-size` | Tokens predicted together in one decoder call | 1 |
 
 With full-stack looping, the effective decoder depth is `num_layers × num_loops`, excluding the fusion layer and output head. Each additional loop increases compute and reuses the same decoder parameters. For sublayer looping, count attention and FFN calls separately.
 
-The position ID advances only when the drafter moves to the next token. Each logical attention call has a separate draft KV history. The target context stays fixed throughout the rollout. Backpropagation covers every loop and token step without detaching or truncating the graph.
+Each logical attention call has a separate draft KV history. The target context stays fixed throughout the rollout. Backpropagation covers every loop and decoder step without detaching or truncating the graph.
+
+### Block autoregressive drafting
+
+Set `LEAGLE_BLOCK_SIZE` to the number of tokens to predict together. The total token budget is `TTT_STEPS` for training and `SPEC_TOKENS` for evaluation. A round uses `ceil(budget / block_size)` decoder calls. The final call predicts just the remaining tokens. For a budget of 7, widths 1, 2 and 3 produce seven single-token calls, `2+2+2+1` and `3+3+1`, respectively.
+
+Width 1 preserves the original AR model. For a wider block the first position uses the original decoder output. A shared down projection, SiLU and offset-specific up projections predict residuals for subsequent positions in parallel. The bottleneck width is `min(256, hidden_size)`. The final norm and vocabulary head are shared across positions. Inference scores all positions of a block together. Training retains per-token target alignment, masking, loss decay and metrics, including when the loss is chunked.
+
+The next decoder call consumes the last predicted state and the previous block's token embeddings, averaged with weights 1 through the block width in chronological order. Teacher forcing supplies these tokens only after the entire block has been predicted. Inference feeds back the sampled tokens. Each block adds one draft KV entry per logical attention visit. RoPE and the sliding window use token offsets, so the decoder positions for `3+3+1` advance by 0, 3 and 6 from the anchor. Optional intermediate-loop supervision applies at the start of each block.
+
+For a second training stage, run the following commands from the repository root in separate terminals. Use a trained token AR checkpoint and a fresh output directory.
+
+```bash
+# Terminal 1
+DRAFT_MODEL=/path/to/ar/checkpoints/checkpoint_best TTT_STEPS=7 \
+OUTPUT_DIR=./output/leagle_k7_b3 bash examples/train/leagle_qwen3_4b_700k/server.sh
+
+# Terminal 2
+DRAFT_MODEL=/path/to/ar/checkpoints/checkpoint_best TTT_STEPS=7 LEAGLE_BLOCK_SIZE=3 \
+OUTPUT_DIR=./output/leagle_k7_b3 bash examples/train/leagle_qwen3_4b_700k/train.sh
+```
+
+This loads the original weights before initializing the new residual head and trains the backbone and block head together with fresh optimizer state. A fresh model can also use this option directly. Training width must be in `[1, TTT_STEPS]`. Resuming a run keeps its saved width. The trained width is saved in `config.json` as `leagle_block_size` and in the training recipe. Older LEAGLE checkpoints default to 1.
+
+Offline evaluation inherits the trained width. To compare against narrower blocks, run each width in a separate output directory. No retraining is required for this comparison.
+
+```bash
+for width in 3 2 1; do
+    DRAFT_MODEL=./output/leagle_k7_b3/checkpoints/checkpoint_best \
+    SPEC_TOKENS=7 LEAGLE_BLOCK_SIZE="$width" TEMPERATURE=0 DATASETS=gsm8k \
+    OUTPUT_DIR="./output/leagle_k7_b3/eval_b$width" \
+    bash examples/evaluate/leagle_qwen3_4b_700k.sh
+done
+```
+
+The maximum inference width is the trained width. A smaller width changes the feedback schedule and may change acceptance. Width 1 uses the fine-tuned backbone, which may differ from the original AR weights. Compare the original checkpoint separately. These options apply to the repository's LEAGLE trainer and offline evaluator.
 
 For an initial comparison, use `(layers, loops)` = `(1,1)`, `(2,1)`, `(4,1)`, `(1,2)`, `(1,4)`, and `(2,2)`. The configurations `(4,1)`, `(1,4)`, and `(2,2)` have the same effective depth and vary the degree of weight sharing. Train a separate `(5,1)` model for comparison with five-layer DFlash. Training FLOPs and measured latency can differ even at equal effective depth.
 

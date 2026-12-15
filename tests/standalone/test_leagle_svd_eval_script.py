@@ -20,6 +20,7 @@ def script_command(**overrides):
         "CANDIDATE_RERANK": "auto",
         "CANDIDATE_SVD_RANK": "",
         "CANDIDATE_TOP_K": "",
+        "LEAGLE_BLOCK_SIZE": "",
         **overrides,
     }
     return subprocess.run(  # noqa: S603 -- exec is replaced with an argv printer.
@@ -39,14 +40,20 @@ def script_command(**overrides):
     )
 
 
-@pytest.mark.parametrize(("rank", "top_k"), [("", ""), ("256", "128"), ("192", "64")])
-def test_svd_and_rescore_sizes_reach_eval_arguments(rank, top_k):
-    result = script_command(CANDIDATE_SVD_RANK=rank, CANDIDATE_TOP_K=top_k)
+@pytest.mark.parametrize(
+    ("rank", "top_k", "block_size"),
+    [("", "", ""), ("256", "128", "3"), ("192", "64", "1")],
+)
+def test_numeric_options_reach_eval_arguments(rank, top_k, block_size):
+    result = script_command(
+        CANDIDATE_SVD_RANK=rank, CANDIDATE_TOP_K=top_k, LEAGLE_BLOCK_SIZE=block_size
+    )
     assert result.returncode == 0, result.stderr
     args = result.stdout.split("\0ARGV\0")[1].rstrip("\0").split("\0")
     for flag, expected in (
         ("--candidate-svd-rank", rank),
         ("--candidate-top-k", top_k),
+        ("--leagle-block-size", block_size),
     ):
         if expected:
             assert args[args.index(flag) + 1] == expected
@@ -61,9 +68,11 @@ def test_svd_and_rescore_sizes_reach_eval_arguments(rank, top_k):
         {"CANDIDATE_SVD_RANK": "abc"},
         {"CANDIDATE_TOP_K": "-1"},
         {"CANDIDATE_SVD_RANK": "256", "CANDIDATE_HEAD": "0"},
+        {"LEAGLE_BLOCK_SIZE": "0"},
+        {"LEAGLE_BLOCK_SIZE": "2.5"},
     ],
 )
-def test_invalid_svd_script_options_fail_without_launching(settings):
+def test_invalid_script_options_fail_without_launching(settings):
     result = script_command(**settings)
     assert result.returncode == 2
     assert "\0ARGV\0" not in result.stdout

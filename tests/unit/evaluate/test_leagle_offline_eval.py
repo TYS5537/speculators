@@ -141,6 +141,7 @@ def make_real_models(
     candidate_head=False,
     candidate_rerank=True,
     loop_mode="full",
+    leagle_block_size=1,
 ):
     config = Qwen3Config(
         vocab_size=32,
@@ -168,6 +169,7 @@ def make_real_models(
             aux_hidden_state_layer_ids=[1, 2],
             num_loops=loops,
             loop_mode=loop_mode,
+            leagle_block_size=leagle_block_size,
             candidate_head=candidate_head,
             candidate_rerank=candidate_rerank,
             candidate_head_rank=4,
@@ -221,8 +223,10 @@ def test_check_greedy_detects_incorrect_output():
         check_greedy_output(target, inputs, response, 4, [])
 
 
-def save_fixture(tmp_path, loop_mode="full"):
-    target, draft = make_real_models(layers=2, loops=3, loop_mode=loop_mode)
+def save_fixture(tmp_path, loop_mode="full", leagle_block_size=1):
+    target, draft = make_real_models(
+        layers=2, loops=3, loop_mode=loop_mode, leagle_block_size=leagle_block_size
+    )
     target_path, draft_path = tmp_path / "target", tmp_path / "draft"
     target.save_pretrained(target_path)
     draft.save_pretrained(draft_path)
@@ -267,6 +271,7 @@ def test_saved_checkpoint_to_dataset_results_and_provenance(tmp_path):
     assert rows[0]["num_proposals"] > 0
     metadata = json.loads((args.output_dir / "eval_config.json").read_text())
     assert metadata["draft_config"]["num_loops"] == 3
+    assert metadata["leagle_block_size"] == 1
     assert metadata["arguments"]["check_greedy"] is True
     assert metadata["arguments"]["draft_attn_impl"] == "sdpa"
     assert (args.output_dir / "eval_command.txt").is_file()
@@ -277,6 +282,57 @@ def test_saved_checkpoint_to_dataset_results_and_provenance(tmp_path):
     ]
     assert len(samples) == 2
     assert all("accepted_draft_lengths" in sample for sample in samples)
+
+
+@pytest.mark.parametrize(
+    ("override", "widths"), [(None, [3, 3, 1]), (2, [2, 2, 2, 1]), (1, [1] * 7)]
+)
+def test_eval_block_width_and_worker_override(tmp_path, override, widths):
+    args = save_fixture(tmp_path, leagle_block_size=3)
+    assert args.leagle_block_size is None
+    args.leagle_block_size = override
+    command = parallel.worker_command(
+        args,
+        entrypoint=Path("scripts/evaluate/leagle_offline_eval.py"),
+        dataset_path=args.datasets_root,
+        shard_index=0,
+        num_shards=2,
+        output_dir=tmp_path / "worker",
+    )
+    child = leagle.build_parser().parse_args(command[2:])
+    assert child.leagle_block_size == override
+    assert child.spec_tokens == 7
+    _, draft, _ = leagle.load_models(child)
+    calls = []
+    with draft.lm_head.register_forward_pre_hook(
+        lambda _module, args: calls.append(args[0].shape[-2])
+    ):
+        draft.propose(torch.randn(1, 5, 32), torch.tensor([[3]]), num_tokens=7)
+    assert calls == widths
+    leagle.run(args, entrypoint=Path("scripts/evaluate/leagle_offline_eval.py"))
+    metadata = json.loads((args.output_dir / "eval_config.json").read_text())
+    assert metadata["leagle_block_size"] == widths[0]
+    assert metadata["draft_config"]["leagle_block_size"] == 3
+    assert metadata["spec_tokens"] == 7
+
+
+def test_eval_block_width_rejects_unsupported_settings(tmp_path):
+    args = save_fixture(tmp_path)
+    args.leagle_block_size = 0
+    with pytest.raises(ValueError, match="leagle-block-size must be positive"):
+        leagle.validate_args(args)
+    # Older AR checkpoints don't declare a block width.
+    config_path = Path(args.draft_model) / "config.json"
+    config = json.loads(config_path.read_text())
+    config.pop("leagle_block_size", None)
+    config_path.write_text(json.dumps(config))
+    args.leagle_block_size = 2
+    with pytest.raises(ValueError, match="exceeds the trained block size 1"):
+        leagle.save_provenance(args)
+    config_path.write_text(json.dumps({"speculators_model_type": "eagle3"}))
+    args.leagle_block_size = 1
+    with pytest.raises(ValueError, match="only for LEAGLE"):
+        leagle.save_provenance(args)
 
 
 def test_worker_preserves_budget_sdpa_and_audit_and_shard_statistics(tmp_path):

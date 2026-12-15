@@ -343,7 +343,9 @@ class Trainer:
                 resolve_resume_rollout(
                     checkpoint_path,
                     algorithm,
-                    getattr(model_config, "correction_logit_feedback", True),
+                    getattr(model_config, "leagle_block_size", 1)
+                    if algorithm == "leagle"
+                    else getattr(model_config, "correction_logit_feedback", True),
                 )
 
         distributed_validation(validate, dist if self.is_distributed else None)

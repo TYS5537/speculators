@@ -18,6 +18,7 @@ NUM_LOOPS="${NUM_LOOPS:-1}"
 RUN_DIR="./output/leagle_qwen3_4b_700k_5ep_d1_r1_fullvocab_5hs"
 DRAFT_MODEL="${DRAFT_MODEL:-$RUN_DIR/checkpoints/checkpoint_best}"
 SPEC_TOKENS="${SPEC_TOKENS:-7}"
+LEAGLE_BLOCK_SIZE="${LEAGLE_BLOCK_SIZE:-}"  # Empty inherits the checkpoint. K=7 and width=3 drafts 3+3+1.
 TEMPERATURE="${TEMPERATURE:-1}"  # 0: greedy; >0: draft/target sampling.
 CANDIDATE_HEAD="${CANDIDATE_HEAD:-auto}"  # Follow checkpoint; 0 forces dense, 1 uses the low-rank head.
 CANDIDATE_RERANK="${CANDIDATE_RERANK:-auto}"  # Follow checkpoint; 1: exact rescore, 0: low-rank logits over the draft vocabulary.
@@ -62,7 +63,7 @@ case "$CANDIDATE_HEAD" in
         ;;
     *) echo 'CANDIDATE_HEAD must be auto, 0 or 1.' >&2; exit 2 ;;
 esac
-for setting in CANDIDATE_SVD_RANK CANDIDATE_TOP_K; do
+for setting in CANDIDATE_SVD_RANK CANDIDATE_TOP_K LEAGLE_BLOCK_SIZE; do
     if [[ -n "${!setting}" ]]; then
         if [[ ! "${!setting}" =~ ^[1-9][0-9]*$ ]]; then
             echo "$setting must be a positive integer or empty." >&2; exit 2

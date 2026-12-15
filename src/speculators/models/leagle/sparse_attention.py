@@ -30,7 +30,7 @@ class TrajectoryMaskCache:
         self.masks = {}
 
     def get(self, layout, start, end):
-        key = (layout.step, layout.window, start, end)
+        key = (layout.step, layout.window, layout.block_offsets, start, end)
         if key in self.masks:
             return self.masks[key]
         mask = _chunk_mask(layout, start, end)
@@ -51,6 +51,7 @@ class TrajectoryAttention:
     mask_cache: TrajectoryMaskCache | None = field(default=None, compare=False)
     anchor_indices: torch.Tensor | None = None
     checkpoint_chunks: bool = True
+    block_offsets: tuple[int, ...] | None = None
 
     def context_end(self, end):
         # Sampled query indices address compact draft rows, not context rows.
@@ -78,6 +79,7 @@ def _chunk_mask(layout, start, end):
         layout.step,
         layout.window,
         layout.anchor_indices,
+        layout.block_offsets,
     )(None, None, query_ids[:, None], key_ids[None, :])
 
 

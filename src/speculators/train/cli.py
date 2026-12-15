@@ -58,6 +58,7 @@ from speculators.train.logger import (
 from speculators.train.model_config import (
     resolve_resume_rollout,
     validate_draft_init_args,
+    validate_leagle_block_size,
     validate_pretrained_destination,
 )
 from speculators.train.model_init import (
@@ -223,6 +224,40 @@ def _resolve_checkpoint_recipe(
     return cfg
 
 
+def _resolve_leagle_block_size(
+    cfg: TrainConfig,
+    pretrained: SpeculatorModelConfig | None,
+    checkpoint: Path | None,
+) -> None:
+    name = "leagle_block_size"
+    supplied = (
+        cfg.provenance.get(name, "default") != "default"
+        if cfg.provenance
+        else name in cfg.draft.model_fields_set
+    )
+    width = cfg.draft.leagle_block_size if supplied else None
+    saved = getattr(pretrained, name, None)
+    if checkpoint is not None:
+        width = resolve_resume_rollout(checkpoint, "leagle", width)
+    elif width is None:
+        width = saved or 1
+    validate_leagle_block_size(
+        width,
+        cfg.loss.ttt_steps,
+        saved=saved,
+        upgrade=cfg.trainer.no_resume_from_checkpoint
+        and not cfg.draft.candidate_head_only,
+    )
+    if width != cfg.draft.leagle_block_size:
+        cfg.draft.leagle_block_size = width
+        if cfg.provenance:
+            cfg._provenance[name] = "checkpoint"  # noqa: SLF001
+    if width > 1 and cfg.speculator_type != "leagle":
+        cfg.speculator_type = "leagle"
+        if cfg.provenance:
+            cfg._provenance["speculator_type"] = "checkpoint"  # noqa: SLF001
+
+
 def _resolve_checkpoint_rollout(
     cfg: TrainConfig,
     pretrained: SpeculatorModelConfig | None = None,
@@ -236,29 +271,31 @@ def _resolve_checkpoint_rollout(
     )
     if algorithm not in ("leagle", "mmuse"):
         return
-    name = "correction_logit_feedback"
-    value = None
-    if algorithm == "mmuse":
-        supplied = (
-            cfg.provenance.get(name, "default") != "default"
-            if cfg.provenance
-            else name in cfg.mmuse.model_fields_set
-        )
-        value = cfg.mmuse.correction_logit_feedback if supplied else None
-        if pretrained is not None:
-            saved = pretrained.correction_logit_feedback
-            if value is not None and value != saved:
-                raise ValueError(
-                    "--from-pretrained cannot change learned proposal semantics: "
-                    f"--correction-logit-feedback={value} (checkpoint: {saved})."
-                )
-            value = saved
+    checkpoint = None
     if not cfg.dry_run and not cfg.trainer.no_resume_from_checkpoint:
         checkpoint = (
             resume_checkpoint or SingleGPUCheckpointer(cfg.trainer.save_path).prev_path
         )
-        if checkpoint is not None:
-            value = resolve_resume_rollout(checkpoint, algorithm, value)
+    if algorithm == "leagle":
+        _resolve_leagle_block_size(cfg, pretrained, checkpoint)
+        return
+    name = "correction_logit_feedback"
+    supplied = (
+        cfg.provenance.get(name, "default") != "default"
+        if cfg.provenance
+        else name in cfg.mmuse.model_fields_set
+    )
+    value = cfg.mmuse.correction_logit_feedback if supplied else None
+    if pretrained is not None:
+        saved = pretrained.correction_logit_feedback
+        if value is not None and value != saved:
+            raise ValueError(
+                "--from-pretrained cannot change learned proposal semantics: "
+                f"--correction-logit-feedback={value} (checkpoint: {saved})."
+            )
+        value = saved
+    if checkpoint is not None:
+        value = bool(resolve_resume_rollout(checkpoint, algorithm, value))
     if value is not None and value != cfg.mmuse.correction_logit_feedback:
         cfg.mmuse.correction_logit_feedback = value
         if cfg.provenance:

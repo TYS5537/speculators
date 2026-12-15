@@ -11,6 +11,19 @@ from transformers import PretrainedConfig
 from speculators.models.mmuse.config import MMUSE_OPTION_FIELDS, validate_mmuse_options
 
 
+def validate_leagle_block_size(
+    width: int, steps: int | None, *, saved: int | None = None, upgrade: bool = False
+) -> None:
+    if width < 1 or (steps is not None and width > steps):
+        raise ValueError("--leagle-block-size must be between 1 and --ttt-steps")
+    if saved is not None and width != saved and not (upgrade and saved == 1):
+        raise ValueError(
+            f"--leagle-block-size={width} conflicts with checkpoint width {saved}. "
+            "Only a fresh backbone run from a token AR checkpoint can change "
+            "the block size. Use --no-resume-from-checkpoint and a new --save-path."
+        )
+
+
 def validate_leagle_training_options(
     speculator_type: str,
     draft,
@@ -22,6 +35,13 @@ def validate_leagle_training_options(
     ),
 ) -> None:
     """Check loop supervision and candidate training in both CLI representations."""
+    if draft.leagle_block_size != 1 and speculator_type != "leagle":
+        raise ValueError("--leagle-block-size requires --speculator-type leagle")
+    # A pretrained draft may supply a longer horizon after config loading.
+    if speculator_type == "leagle":
+        validate_leagle_block_size(
+            draft.leagle_block_size, None if draft.from_pretrained else loss.ttt_steps
+        )
     if draft.loop_mode != "full" and speculator_type != "leagle":
         raise ValueError("--loop-mode is only supported by --speculator-type leagle")
     if not math.isfinite(loss.leagle_loop_hs_loss_weight) or (
@@ -80,6 +100,7 @@ DECODER_SHAPING_FLAGS: dict[str, str] = {
 PRETRAINED_MODEL_CONFIG_FLAGS: dict[str, str] = {
     "num_loops": "--num-loops",
     "loop_mode": "--loop-mode",
+    "leagle_block_size": "--leagle-block-size",
     "candidate_head": "--candidate-head",
     "candidate_rerank": "--candidate-rerank",
     "candidate_head_rank": "--candidate-head-rank",
@@ -160,8 +181,8 @@ def validate_pretrained_destination(source, destination):
 
 
 def resolve_resume_rollout(
-    checkpoint: Path, algorithm: str, requested: bool | None
-) -> bool | None:
+    checkpoint: Path, algorithm: str, requested: bool | int | None
+) -> bool | int:
     """Reconcile rollout conditioning with the checkpoint selected for auto-resume."""
     path = checkpoint / "config.json"
     config = json.loads(path.read_text(encoding="utf-8"))
@@ -174,11 +195,15 @@ def resolve_resume_rollout(
             config.get("latent_rollout", False),
             config.get("latent_feedback", "identity"),
         )
-        return None
-    field = "correction_logit_feedback"
-    saved = config.get(field, True)
-    if not isinstance(saved, bool):
-        raise ValueError(f"Invalid {field} in {path}: {saved!r}")
+        field = "leagle_block_size"
+        saved = config.get(field, 1)
+        if type(saved) is not int or saved < 1:
+            raise ValueError(f"Invalid {field} in {path}: {saved!r}")
+    else:
+        field = "correction_logit_feedback"
+        saved = config.get(field, True)
+        if not isinstance(saved, bool):
+            raise ValueError(f"Invalid {field} in {path}: {saved!r}")
     if requested is not None and requested != saved:
         raise ValueError(
             f"Cannot resume {checkpoint} with {field}={requested}: "
@@ -202,6 +227,17 @@ def plan_pretrained_config_overrides(
             continue
         checkpoint_value = getattr(config, dest)
         cli_value = getattr(args, dest)
+        if dest == "leagle_block_size":
+            validate_leagle_block_size(
+                cli_value if dest in provided else checkpoint_value,
+                getattr(args, "ttt_steps", None),
+                saved=checkpoint_value,
+                upgrade=getattr(args, "no_resume_from_checkpoint", False)
+                and not getattr(args, "candidate_head_only", False),
+            )
+            if dest in provided:
+                # Load the source architecture strictly, then add the block head.
+                continue
         if dest not in provided:
             # Trainer kwargs are built from args later. Inherit the saved value so
             # parser defaults cannot silently reset the checkpoint's policy.

@@ -84,6 +84,7 @@ def _proposal_worker_args(args) -> list[str]:
     result = []
     for name in (
         "spec_tokens",
+        "leagle_block_size",
         "target_attn_impl",
         "checkpoint_manifest",
         "candidate_top_k",

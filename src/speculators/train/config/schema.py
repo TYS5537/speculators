@@ -119,8 +119,14 @@ class DraftArgs(_Group):
     num_loops: int = Field(
         default=1,
         ge=1,
-        description="LEAGLE shared stack/sublayer visits per token; independent of "
+        description="LEAGLE shared stack/sublayer visits per block; independent of "
         "--num-layers and --ttt-steps. Other algorithms require 1.",
+    )
+    leagle_block_size: int = Field(
+        default=1,
+        gt=0,
+        description="LEAGLE tokens per decoder call, up to --ttt-steps. "
+        "Defaults to one token or inherits a saved draft's block width.",
     )
     loop_mode: Literal["full", "attn", "ffn"] = Field(
         default="full",

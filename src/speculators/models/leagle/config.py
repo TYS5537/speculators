@@ -42,6 +42,12 @@ class LEagleSpeculatorConfig(SpeculatorModelConfig):
         default=True,
         description="Feed normalized hidden states into the next token step.",
     )
+    leagle_block_size: int = Field(
+        default=1,
+        gt=0,
+        strict=True,
+        description="Tokens predicted together per decoder call. 1 is token AR.",
+    )
     candidate_head: bool = Field(
         default=False, description="Train a low-rank candidate head."
     )
