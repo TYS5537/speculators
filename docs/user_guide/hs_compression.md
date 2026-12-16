@@ -4,7 +4,30 @@
 
 ## 边生成边压缩，直接写离线缓存
 
-有匹配的 `speczip.safetensors` 就可以从第二步开始。首次校准只需保留一小批原始 BF16 样本。以下命令在仓库根目录执行，服务端和离线端都需要安装本仓库的 `hs_connectors`，并能访问支持文件锁和硬链接的共享目录。服务端依赖 [vLLM 的异步隐藏状态写入接口](https://github.com/vllm-project/vllm/blob/v0.27.1/vllm/distributed/kv_transfer/kv_connector/v1/example_hidden_states_connector.py)。
+以下命令在仓库根目录执行，服务端和离线端都需要安装本仓库的 `hs_connectors` 和 `speculators`，并能访问支持文件锁和硬链接的共享目录。服务端依赖 [vLLM 的异步隐藏状态写入接口](https://github.com/vllm-project/vllm/blob/v0.27.1/vllm/distributed/kv_transfer/kv_connector/v1/example_hidden_states_connector.py)。
+
+### Qwen3-4B 700K 单终端生成
+
+在独占 8 张昇腾 NPU 的机器上运行 [generate.sh](../../examples/train/leagle_qwen3_4b_700k/generate.sh)。默认使用卡 0–7、8 个数据并行副本、总并发 128，服务端口为 8003。先确认前 256 条数据都是训练样本。
+
+```bash
+bash examples/train/leagle_qwen3_4b_700k/generate.sh
+```
+
+脚本从 `../../Qwen3-4B` 加载权重，读取 `../../datasets/open_perfectblend_qwen3_4b_700k`。首次运行会提取前 256 条 BF16 样本，拟合辅助层 16×、Teacher BF16 的码本，随后重启服务，逐条压缩并写入 `./zipped_hs/qwen3_4b_700k/`。已有码本时会跳过校准，检查现有行并补齐缺失样本。每个阶段结束时自动停止对应服务。校准样本、暂存目录和服务启动记录保留在旁边的 `qwen3_4b_700k.generation/` 下。
+
+可用 `MODEL`、`DATA_PATH`、`SPECZIP_CACHE` 和 `VLLM_PORT` 覆盖默认路径和端口。更换模型或数据行顺序时请使用新的缓存目录。下面的示例用 4 张卡，限制压缩输出为前 1,024 条。去掉 `MAX_SAMPLES` 后再次运行即可续跑全量。
+
+```bash
+VLLM_NPUS=0,1,2,3 CONCURRENCY=64 MAX_SAMPLES=1024 \
+    bash examples/train/leagle_qwen3_4b_700k/generate.sh
+```
+
+`SPECZIP_RATIO` 和 `TEACHER_COMPRESSION` 只在首次拟合时生效。也可指定 `SPECZIP_CODEC` 复用外部码本。直接运行 `server.sh` 仍默认使用卡 0、1，供在线训练或下面的分步流程使用。
+
+## 手动分步生成
+
+有匹配的 `speczip.safetensors` 就可以从第二步开始。
 
 ### 第一步，校准一次
 

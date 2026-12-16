@@ -3,6 +3,7 @@
 # Run from the repository root. Edit this file directly; no shared settings.
 # Run server.sh and train.sh on the same machine, with matching model, layers,
 # endpoint and hidden-state path. The file backend requires a shared filesystem.
+# For standalone 8-NPU offline extraction run generate.sh instead.
 # These target NPUs overlap the older bestarch servers; the paired trainer's
 # NPUs 2-7 also overlap the older trainers. Run those jobs one at a time.
 set -euo pipefail
@@ -142,5 +143,14 @@ done
 echo "LEAGLE Qwen3-4B target ready on port $VLLM_PORT, NPUs $VLLM_NPUS."
 echo "Hidden states: $HIDDEN_STATES_PATH"
 echo "Provenance: $SERVER_PROVENANCE_DIR"
+if [[ "${1:-}" == "--generate-offline-data" ]]; then
+    shift
+    # Share the server's endpoint and codec. The EXIT trap stops this server
+    # after the client exits, including when validation or extraction fails.
+    CLIENT_ARGS=(--endpoint "http://127.0.0.1:$VLLM_PORT/v1")
+    [[ -n "$SPECZIP_CODEC" ]] && CLIENT_ARGS+=(--speczip-codec "$SPECZIP_CODEC")
+    "$PYTHON" -m speculators generate-offline-data "${CLIENT_ARGS[@]}" "$@"
+    exit 0
+fi
 echo "Keep this terminal running; Ctrl+C stops this server only."
 wait "$VLLM_PID"

@@ -16,6 +16,93 @@ from scripts import launch_vllm
 from tests.standalone.test_qwen4b_bestarch_scripts import run_shell
 
 
+def run_offline_recipe(settings=""):
+    """Run both Bash scripts in a temporary directory with mocked vLLM and CLI."""
+    root = Path(__file__).resolve().parents[3]
+    script = root / "examples/train/leagle_qwen3_4b_700k/generate.sh"
+    return run_shell(
+        r"""
+unset VLLM_NPUS VLLM_PORT CONCURRENCY MAX_SAMPLES SPECZIP_CODEC SPECZIP_CACHE
+unset SPECZIP_RATIO TEACHER_COMPRESSION RESUME DRAFT_MODEL
+export DATA_PATH="prepared data" PYTHON=mock_python
+mkdir "$DATA_PATH"
+export BASH_ENV="$PWD/stubs"
+cat > "$BASH_ENV" <<'SH'
+env() { echo "server $*"; }
+curl() {
+    # Only report readiness after the mock launch has been captured.
+    [[ -n "${VLLM_PID:-}" ]] || return 1
+    wait "$VLLM_PID"
+}
+kill() { echo "stopped $*"; }
+mock_python() {
+    echo "python $*"
+    if [[ "$1" == scripts/speczip.py ]]; then
+        mkdir -p "$SPECZIP_CACHE"
+        touch "$SPECZIP_CACHE/speczip.safetensors"
+    else
+        return "${CLIENT_RC:-0}"
+    fi
+}
+SH
+"""
+        + settings
+        + f'\nbash "{script.as_posix()}"\n'
+    )
+
+
+def test_offline_recipe_calibrates_then_generates_on_eight_npus():
+    result = run_offline_recipe()
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.splitlines()
+    raw, packed = [line for line in lines if line.startswith("server ")]
+    first, fit, full = [line for line in lines if line.startswith("python ")]
+    stops = [i for i, line in enumerate(lines) if line.startswith("stopped ")]
+    assert len(stops) == 2
+    assert lines.index(first) < stops[0] < lines.index(fit) < lines.index(packed)
+    assert lines.index(full) < stops[1]
+    for server in (raw, packed):
+        assert "ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 " in server
+        assert "--data-parallel-size 8" in server
+        assert "--provenance-dir " in server
+    for client in (first, full):
+        assert "--endpoint http://127.0.0.1:8003/v1" in client
+        assert "--concurrency 128 --validate-outputs --fail-on-error" in client
+    assert "--speczip-codec" not in raw + first
+    assert "--max-samples 256" in first
+    assert "scripts/speczip.py --fit-only" in fit
+    assert "--ratio 16 --teacher-compression bf16" in fit
+    assert "--max-samples" not in full
+    for command in (packed, full):
+        assert "/zipped_hs/qwen3_4b_700k/speczip.safetensors" in command
+
+
+def test_offline_recipe_resumes_with_overrides_and_stops_on_error():
+    result = run_offline_recipe("""
+export VLLM_NPUS=2,5 VLLM_PORT=8080 CONCURRENCY=16 MAX_SAMPLES=40 CLIENT_RC=7
+export SPECZIP_CACHE="cached data"
+mkdir "$SPECZIP_CACHE"
+touch "$SPECZIP_CACHE/speczip.safetensors"
+""")
+    assert result.returncode == 7, result.stderr
+    assert "scripts/speczip.py" not in result.stdout
+    assert "ASCEND_RT_VISIBLE_DEVICES=2,5 " in result.stdout
+    assert "--data-parallel-size 2" in result.stdout
+    assert "--endpoint http://127.0.0.1:8080/v1" in result.stdout
+    assert "--concurrency 16 " in result.stdout
+    assert "--max-samples 40 --output cached data" in result.stdout
+    assert result.stdout.count("--speczip-codec cached data/speczip.safetensors") == 2
+    assert result.stdout.count("stopped ") == 1
+
+
+def test_offline_recipe_does_not_refit_an_explicit_missing_codec():
+    result = run_offline_recipe("export SPECZIP_CODEC=missing.safetensors")
+    assert result.returncode == 2
+    assert "Missing SpecZip codebook" in result.stderr
+    assert "scripts/speczip.py" not in result.stdout
+    assert "scripts/launch_vllm.py" not in result.stdout
+
+
 @pytest.mark.parametrize("recipe", ["leagle_qwen3_4b_700k", "qwen3_4b_bestarch"])
 @pytest.mark.parametrize("mode", ["legacy", "defaults", "device", "overrides"])
 def test_qwen_server_speczip_wrapper(recipe, mode):
@@ -26,7 +113,7 @@ def test_qwen_server_speczip_wrapper(recipe, mode):
     command = launch.split(" &\nVLLM_PID=", 1)[0]
     prelude = """
 unset SPECZIP_CODEC SPECZIP_DEVICE SPECZIP_QUEUE_DEPTH SPECZIP_WORKERS
-unset RESUME DRAFT_MODEL
+unset RESUME DRAFT_MODEL VLLM_NPUS
 OUTPUT_DIR="test run"
 curl() { return 1; }
 """
@@ -44,6 +131,8 @@ curl() { return 1; }
     flags = args[: args.index("--")]
     engine = args[args.index("--") + 1 :]
     assert "--provenance-dir" in flags
+    assert "ASCEND_RT_VISIBLE_DEVICES=0,1" in flags
+    assert engine[engine.index("--data-parallel-size") + 1] == "2"
     assert flags[flags.index("--target-layer-ids") + 1 :][:5] == [
         "1",
         "9",
