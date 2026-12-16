@@ -35,7 +35,7 @@ speculators generate-offline-data \
 
 ### Output Arguments
 
-- **`--output`** (str, default: `None`) Directory to save generated `.safetensors` files. Defaults to `<preprocessed-data>/hidden_states`.
+- **`--output`** (str, default: `None`) Directory to save generated `.safetensors` files. With `--speczip-codec` and a dataset directory named `open_perfectblend_qwen3_4b_700k` or `qwen3_4b_700k`, the default is `./zipped_hs/qwen3_4b_700k/` relative to the working directory. Other runs default to `<preprocessed-data>/hidden_states`.
 
 - **`--speczip-codec PATH`** accepts [SpecZip responses](#speczip-responses) from a producer using the matching codebook. Omit this option for raw BF16 or ordinary FP8 responses.
 

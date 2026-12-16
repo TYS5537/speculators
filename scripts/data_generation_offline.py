@@ -81,10 +81,7 @@ def parse_args():
         "--output",
         type=str,
         default=None,
-        help=(
-            "Directory to generated hidden states files "
-            "(default args.preprocessed_data / 'hidden_states')"
-        ),
+        help=_offline_runner.OUTPUT_HELP,
     )
 
     # Hidden states generation arguments

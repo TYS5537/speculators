@@ -48,6 +48,7 @@ htmlcov/
 .coverage.*
 .cache
 /dsv4_greedy_traces/
+/zipped_hs/
 # EAGLE / LEAGLE training outputs, including the former experiment directory.
 /output/eagle3_qwen3_4b_700k_*/
 /output/leagle_qwen3_4b_700k_*/

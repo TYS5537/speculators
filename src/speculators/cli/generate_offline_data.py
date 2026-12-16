@@ -107,12 +107,7 @@ def generate_offline_data(
     ] = None,
     output: Annotated[
         str | None,
-        typer.Option(
-            help=(
-                "Directory to save generated hidden states files "
-                "(default: {preprocessed-data}/hidden_states)"
-            ),
-        ),
+        typer.Option(help=_offline_runner.OUTPUT_HELP),
     ] = None,
     concurrency: Annotated[
         int,

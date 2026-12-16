@@ -104,6 +104,41 @@ def _codec(tmp_path, teacher="bf16"):
 
 
 @pytest.mark.parametrize("legacy", [True, False])
+@pytest.mark.parametrize(
+    ("dataset", "packed", "output", "expected"),
+    [
+        ("open_perfectblend_qwen3_4b_700k", True, None, "zipped_hs/qwen3_4b_700k"),
+        ("qwen3_4b_700k", True, None, "zipped_hs/qwen3_4b_700k"),
+        ("qwen3_4b_700k", True, "custom", "custom"),
+        ("qwen3_4b_700k", False, None, "data/qwen3_4b_700k/hidden_states"),
+        ("other", True, None, "data/other/hidden_states"),
+    ],
+)
+def test_offline_output_directory(
+    tmp_path, monkeypatch, legacy, dataset, packed, output, expected
+):
+    monkeypatch.chdir(tmp_path)
+    _service(monkeypatch)
+    source = tmp_path / "response.safetensors"
+    sample = _payload()
+    if packed:
+        sample = _codec(tmp_path).encode(sample)
+    save_file(sample, source)
+    monkeypatch.setattr(
+        runner, "generate_hidden_states_async", AsyncMock(return_value=str(source))
+    )
+    args = _args(
+        tmp_path,
+        preprocessed_data=f"data/{dataset}/",
+        output=output,
+        speczip_codec="producer.safetensors" if packed else None,
+    )
+    asyncio.run(runner.run_generation(args, [_row()], legacy=legacy))
+    assert (tmp_path / expected / "hs_0.safetensors").is_file()
+    assert (tmp_path / expected / "speczip.safetensors").is_file() == packed
+
+
+@pytest.mark.parametrize("legacy", [True, False])
 @pytest.mark.parametrize("teacher", ["bf16", "fp8"])
 def test_speczip_generation_and_resume_without_pca(
     tmp_path, monkeypatch, legacy, teacher

@@ -35,6 +35,12 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+QWEN_4B_CACHE = Path("zipped_hs/qwen3_4b_700k")
+OUTPUT_HELP = (
+    "Directory for generated hidden states. With --speczip-codec the Qwen3-4B "
+    f"700K recipe defaults to ./{QWEN_4B_CACHE.as_posix()}/ in the current "
+    "working directory. Otherwise defaults to <preprocessed-data>/hidden_states."
+)
 SPECZIP_CODEC_HELP = (
     "Path to the SpecZip codebook used by the vLLM producer. "
     "Accept only precompressed responses and install the codebook in the output."
@@ -419,16 +425,19 @@ async def shutdown_workers(workers, queue, cancel_event, *, log=logger):
 
 async def run_generation(args, dataset, *, legacy=False, log=logger):
     """Run either existing entrypoint's recipe over its already-loaded dataset."""
-    directory = (
-        Path(args.preprocessed_data) / "hidden_states"
-        if args.output is None
-        else Path(args.output)
-    )
+    codec_path = getattr(args, "speczip_codec", None)
+    if args.output is not None:
+        directory = Path(args.output)
+    elif codec_path is not None and Path(args.preprocessed_data).name in {
+        "open_perfectblend_qwen3_4b_700k",
+        "qwen3_4b_700k",
+    }:
+        directory = QWEN_4B_CACHE
+    else:
+        directory = Path(args.preprocessed_data) / "hidden_states"
     directory.mkdir(parents=True, exist_ok=True)
     existing = get_existing_hidden_state_indices(directory)
-    codec = await asyncio.to_thread(
-        _prepare_output, directory, existing, getattr(args, "speczip_codec", None)
-    )
+    codec = await asyncio.to_thread(_prepare_output, directory, existing, codec_path)
     num_samples = len(dataset)
     requested: set[int] = set()
     if args.validate_outputs:
@@ -534,9 +543,7 @@ async def run_generation(args, dataset, *, legacy=False, log=logger):
             stats["total_write_s"] / stats["ok"] * 1000,
         )
     num_saved = len(to_process) - len(skipped_indices)
-    log.info(
-        f"Saved {num_saved} new data points to {args.output if legacy else directory}"
-    )
+    log.info(f"Saved {num_saved} new data points to {directory}")
     if skipped_indices:
         log.warning(
             f"Skipped {len(skipped_indices)} samples due to errors: {skipped_indices}"

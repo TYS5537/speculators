@@ -15,7 +15,7 @@ speculators generate-offline-data --endpoint http://127.0.0.1:8003/v1 \
     --preprocessed-data ../../datasets/open_perfectblend_qwen3_4b_700k \
     --max-samples 256 --output ./cache/calibration_train --validate-outputs --fail-on-error
 
-python scripts/speczip.py --input-dir ./cache/calibration_train --output-dir ./cache/direct16 \
+python scripts/speczip.py --input-dir ./cache/calibration_train --output-dir ./zipped_hs/qwen3_4b_700k \
     --fit-only --ratio 16 --calibration-tokens 131072
 ```
 
@@ -26,7 +26,7 @@ python scripts/speczip.py --input-dir ./cache/calibration_train --output-dir ./c
 停止原来的服务。在终端 A 启动生成端压缩。LEAGLE 和 DSpark 示例在相同权重、层序和数据行映射下可共用这一份缓存，运行一个服务即可。
 
 ```bash
-SPECZIP_CODEC="$PWD/cache/direct16/speczip.safetensors" \
+SPECZIP_CODEC="$PWD/zipped_hs/qwen3_4b_700k/speczip.safetensors" \
 SPECZIP_DEVICE=auto SPECZIP_QUEUE_DEPTH=4 SPECZIP_WORKERS=1 \
     bash examples/train/leagle_qwen3_4b_700k/server.sh
 ```
@@ -40,11 +40,13 @@ SPECZIP_DEVICE=auto SPECZIP_QUEUE_DEPTH=4 SPECZIP_WORKERS=1 \
 ```bash
 speculators generate-offline-data --endpoint http://127.0.0.1:8003/v1 \
     --preprocessed-data ../../datasets/open_perfectblend_qwen3_4b_700k \
-    --speczip-codec "$PWD/cache/direct16/speczip.safetensors" \
-    --output ./cache/direct16 --validate-outputs --fail-on-error
+    --speczip-codec "$PWD/zipped_hs/qwen3_4b_700k/speczip.safetensors" \
+    --validate-outputs --fail-on-error
 ```
 
-中断后重跑同一条命令即可补齐缺失行。续跑会读取已有文件的头和指纹，`--validate-outputs` 还会检查已有行的内容。在大规模共享存储上需计入这段启动时间。码本或格式不匹配时停止，避免混入其他缓存。待生成完成后停止服务，按下文的训练示例设置 `SPECZIP_CACHE=./cache/direct16`。
+使用 `--speczip-codec` 且预处理数据目录名为 `open_perfectblend_qwen3_4b_700k` 或 `qwen3_4b_700k` 时，压缩缓存默认写入当前工作目录下的 `./zipped_hs/qwen3_4b_700k/`。可用 `--output` 指定其他目录。
+
+中断后重跑同一条命令即可补齐缺失行。续跑会读取已有文件的头和指纹，`--validate-outputs` 还会检查已有行的内容。在大规模共享存储上需计入这段启动时间。码本或格式不匹配时停止，避免混入其他缓存。待生成完成后停止服务，按下文的训练示例设置 `SPECZIP_CACHE=./zipped_hs/qwen3_4b_700k`。
 
 ### 并发与内存
 
@@ -90,20 +92,20 @@ python scripts/speczip.py --input-dir ./cache/bf16 --output-dir ./cache/speczip1
 
 ### 用完整缓存训练
 
-两套 Qwen3-4B 示例使用相同的 NPU，分开运行。模型和 Arrow 数据路径须与生成缓存时一致。对 LEAGLE 续训也要传入相同的 `SPECZIP_CACHE`。
+两套 Qwen3-4B 示例使用相同的 NPU，分开运行。模型和 Arrow 数据路径须与生成缓存时一致。对 LEAGLE 续训也要传入相同的 `SPECZIP_CACHE`。 如果使用上文离线转码的结果，将 `SPECZIP_CACHE` 改为对应的转码输出目录。
 
 ```bash
-SPECZIP_CACHE=./cache/speczip16 OUTPUT_DIR=./output/leagle_sz16 \
+SPECZIP_CACHE=./zipped_hs/qwen3_4b_700k OUTPUT_DIR=./output/leagle_sz16 \
     bash examples/train/leagle_qwen3_4b_700k/train.sh
 
-SPECZIP_CACHE=./cache/speczip16 OUTPUT_DIR=./output/dspark_sz16 \
+SPECZIP_CACHE=./zipped_hs/qwen3_4b_700k OUTPUT_DIR=./output/dspark_sz16 \
     bash examples/train/qwen3_4b_bestarch/train_dspark.sh
 ```
 
 设置 `SPECZIP_CACHE` 后，示例跳过在线服务探测，等价于为训练命令添加以下参数。缺失行会报错。未设置时保持原有的在线流程。
 
 ```bash
---hidden-states-backend speczip --hidden-states-path ./cache/speczip16 --on-missing raise
+--hidden-states-backend speczip --hidden-states-path ./zipped_hs/qwen3_4b_700k --on-missing raise
 ```
 
 ### 边训练边缓存
