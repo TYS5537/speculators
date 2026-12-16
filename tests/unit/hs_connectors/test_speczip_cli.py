@@ -34,6 +34,17 @@ def _run(source, dest, *args):
     speczip.main(["--input-dir", str(source), "--output-dir", str(dest), *args])
 
 
+def test_transcode_only_canonical_row_files(source, tmp_path):
+    (source / "hs_11.safetensors").mkdir()
+    (source / "hs_006.safetensors").touch()
+    dest = tmp_path / "cache"
+    _run(source, dest)
+    assert {path.name for path in dest.glob("hs_*")} == {
+        "hs_3.safetensors",
+        "hs_41.safetensors",
+    }
+
+
 def test_convert_preserves_teacher_and_reports_actual_sizes(source, tmp_path, capsys):
     dest = tmp_path / "cache"
     original = {path.name: path.read_bytes() for path in source.iterdir()}
@@ -129,6 +140,24 @@ def test_fit_only_reuse_and_resume(source, tmp_path, capsys):
     assert codec.read_bytes() == original
     assert (dest / "hs_4.safetensors").is_file()
     assert json.loads(capsys.readouterr().out)["skipped"] == 2
+
+
+def test_device_placement_only_once_and_only_for_new_rows(
+    source, tmp_path, monkeypatch
+):
+    dest = tmp_path / "cache"
+    placements = []
+    original = SpecZipCodec.to
+
+    def place(codec, device):
+        placements.append(device)
+        return original(codec, "cpu")
+
+    monkeypatch.setattr(SpecZipCodec, "to", place)
+    _run(source, dest, "--device", "cuda")
+    assert placements == ["cuda"]
+    _run(source, dest, "--resume", "--device", "cuda")
+    assert placements == ["cuda"]
 
 
 @pytest.mark.parametrize("key", ["token_ids", "hidden_states", "speczip_codes"])

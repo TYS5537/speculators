@@ -4,7 +4,7 @@ from importlib.metadata import version as pkg_version
 
 import typer
 
-from speculators.cli.generate_offline_data import generate_offline_data
+from speculators.cli.generate_offline_data import generate_offline_data_command
 from speculators.cli.prepare_data import prepare_data
 from speculators.cli.regenerate_responses import regenerate_responses
 from speculators.cli.train import train_command
@@ -36,15 +36,20 @@ def _main(
 
 
 app.command(rich_help_panel="Pipeline")(prepare_data)
-app.command(rich_help_panel="Pipeline")(generate_offline_data)
 app.command(rich_help_panel="Pipeline")(regenerate_responses)
-app.command(
-    name="train",
-    rich_help_panel="Pipeline",
-    context_settings={
-        "allow_extra_args": True,
-        "allow_interspersed_args": False,
-        "ignore_unknown_options": True,
-        "help_option_names": [],
-    },
-)(train_command)
+
+# These commands share their argument parsers with standalone entrypoints.
+for name, command in (
+    ("generate-offline-data", generate_offline_data_command),
+    ("train", train_command),
+):
+    app.command(
+        name=name,
+        rich_help_panel="Pipeline",
+        context_settings={
+            "allow_extra_args": True,
+            "allow_interspersed_args": False,
+            "ignore_unknown_options": True,
+            "help_option_names": [],
+        },
+    )(command)

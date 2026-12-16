@@ -5,16 +5,14 @@ from __future__ import annotations
 import argparse
 import json
 import random
-import re
-from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
 from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING
-from uuid import uuid4
 
 import torch
+from hs_connectors.cache_io import atomic_publish, cache_indices
 from hs_connectors.speczip import SpecZipCodec, tensor_sha256
 from safetensors import safe_open
 from safetensors.torch import load_file, save_file
@@ -71,14 +69,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
-def _indices(directory: Path) -> set[int]:
-    return {
-        int(match[1])
-        for path in directory.iterdir()
-        if (match := re.fullmatch(r"hs_(0|[1-9][0-9]*)\.safetensors", path.name))
-    }
-
-
 def _read(path: Path) -> dict[str, torch.Tensor]:
     raw = load_file(path)
     if not {"hidden_states", "token_ids"} <= raw.keys():
@@ -102,17 +92,6 @@ def _calibration_batches(
         remaining -= len(batch)
         if remaining == 0:
             break
-
-
-@contextmanager
-def _publish(path: Path) -> Iterator[Path]:
-    """Publish complete files only. A concurrent writer cannot be overwritten."""
-    temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
-    try:
-        yield temporary
-        path.hardlink_to(temporary)
-    finally:
-        temporary.unlink(missing_ok=True)
 
 
 def _prepare_codec(
@@ -152,7 +131,7 @@ def _prepare_codec(
             if args.escape_fraction is None
             else args.escape_fraction,
         )
-    with _publish(path) as temporary:
+    with atomic_publish(path) as temporary:
         codec.save(temporary)
     return codec
 
@@ -179,7 +158,7 @@ def _verify(
 def _transcode(
     args: argparse.Namespace, codec: SpecZipCodec, indices: set[int], existing: set[int]
 ) -> dict:
-    codec.to(args.device)
+    encoder = None
     source_bytes = cache_bytes = plain_aux = packed_aux = tokens = escaped = 0
     plain_teacher = packed_teacher = 0
     # Verify all existing entries before publishing any new files.
@@ -191,12 +170,15 @@ def _transcode(
         if idx in existing:
             packed = _verify(target, sample, codec)
         else:
-            packed = codec.encode(sample, device=args.device)
+            # A complete resume only verifies hashes and needs no accelerator.
+            if encoder is None:
+                encoder = codec.to(args.device)
+            packed = encoder.encode(sample)
             metadata = {
                 "source_sha256": tensor_sha256(sample),
                 "encoded_sha256": tensor_sha256(packed),
             }
-            with _publish(target) as temporary:
+            with atomic_publish(target) as temporary:
                 save_file(packed, temporary, metadata=metadata)
         source_bytes += source.stat().st_size
         cache_bytes += target.stat().st_size
@@ -227,12 +209,12 @@ def _transcode(
 
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
-    indices = _indices(args.input_dir)
+    indices = cache_indices(args.input_dir)
     if not indices:
         raise ValueError(f"No hs_<index>.safetensors files in {args.input_dir}")
     args.output_dir.mkdir(parents=True, exist_ok=True)
     path = args.output_dir / "speczip.safetensors"
-    existing = _indices(args.output_dir)
+    existing = cache_indices(args.output_dir)
     if not args.resume and (existing or path.exists()):
         raise FileExistsError("Select a fresh output directory or use --resume")
     if existing - indices:

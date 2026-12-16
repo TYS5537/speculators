@@ -16,7 +16,7 @@ import torch
 from safetensors.torch import load_file, save_file
 
 from hs_connectors.fp8_utils import dequantize_fp8_tensor, quantize_tensor_to_fp8
-from hs_connectors.speczip_bits import allocate_bits, pack_codes, unpack_codes
+from hs_connectors.speczip_bits import CodeLayout, allocate_bits
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator
@@ -160,6 +160,20 @@ def _tokens(sample: dict[str, torch.Tensor]) -> torch.Tensor:
     return tokens.cpu().contiguous()
 
 
+def _teacher_chunks(
+    sample: dict[str, torch.Tensor],
+) -> Iterator[tuple[slice, torch.Tensor]]:
+    """Apply FP8 scales in FP32 before rounding to BF16 on validation or copy."""
+    teacher = sample["speczip_teacher"]
+    scales = sample.get(_TEACHER_SCALES)
+    for start in range(0, len(teacher), _ROWS):
+        part = slice(start, start + _ROWS)
+        block = teacher[part]
+        if scales is not None:
+            block = dequantize_fp8_tensor(block, scales[part], dtype=torch.float32)
+        yield part, block
+
+
 @dataclass
 class SpecZipCodec:
     """One reusable PCA codebook for a fixed verifier and ordered set of taps."""
@@ -175,9 +189,12 @@ class SpecZipCodec:
     teacher_compression: str = "bf16"
     codec_id: torch.Tensor = field(init=False)
     levels: torch.Tensor = field(init=False, repr=False)
+    _codes: CodeLayout = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         self._validate()
+        # Packing stays on CPU even when the projection moves to an accelerator.
+        self._codes = CodeLayout(self.bits.cpu())
         self.levels = (1 << self.bits).float()
         digest = bytes.fromhex(tensor_sha256(self._tensors()))
         self.codec_id = torch.tensor(list(digest), dtype=torch.uint8)
@@ -396,7 +413,7 @@ class SpecZipCodec:
                 scaled = (projected / step + half_levels).floor().clamp_min_(0)
                 quantized = torch.minimum(scaled, max_code).to(torch.uint8)
             # Bounded D2H transfer. All bit operations and scatter stay on CPU.
-            codes.append(pack_codes(quantized.cpu(), self.bits))
+            codes.append(self._codes.pack(quantized.cpu()))
         if valid and not torch.stack(valid).all():
             raise ValueError("SpecZip cannot encode non-finite hidden states")
         return {
@@ -416,7 +433,7 @@ class SpecZipCodec:
 
     @property
     def row_bytes(self) -> int:
-        return (int(self.bits.sum()) + 7) // 8
+        return self._codes.row_bytes
 
     def _check_payload(self, sample: dict[str, torch.Tensor], length: int) -> None:
         fingerprint = sample.get("speczip_id")
@@ -488,21 +505,11 @@ class SpecZipCodec:
         indices = sample["speczip_indices"]
         rows = sample["speczip_rows"]
         codes = sample["speczip_codes"]
-        teacher = sample["speczip_teacher"]
-        scales = sample.get(_TEACHER_SCALES)
-        used = int(self.bits.sum()) % 8
-        if used and (codes[:, -1] >> used).any():
-            raise ValueError("Nonzero padding in packed SpecZip codes")
+        self._codes.check_padding(codes)
         if not torch.isfinite(rows).all():
             raise ValueError("Non-finite SpecZip escape rows")
-        for start in range(0, len(ids), _ROWS):
-            part = slice(start, start + _ROWS)
-            block = teacher[part]
-            if scales is not None:
-                block = dequantize_fp8_tensor(
-                    block, scales[part], dtype=torch.float32
-                ).bfloat16()
-            if not torch.isfinite(block).all():
+        for _, block in _teacher_chunks(sample):
+            if not torch.isfinite(block.bfloat16()).all():
                 raise ValueError("Non-finite SpecZip teacher")
         if n == len(ids):
             return sample
@@ -514,10 +521,10 @@ class SpecZipCodec:
             "speczip_indices": indices[:escaped].clone(),
             "speczip_rows": rows[:escaped].clone(),
             "speczip_codes": codes[: n - escaped].clone(),
-            "speczip_teacher": teacher[:n].clone(),
+            "speczip_teacher": sample["speczip_teacher"][:n].clone(),
         }
-        if scales is not None:
-            prefix[_TEACHER_SCALES] = scales[:n].clone()
+        if _TEACHER_SCALES in sample:
+            prefix[_TEACHER_SCALES] = sample[_TEACHER_SCALES][:n].clone()
         return prefix
 
     @torch.no_grad()
@@ -527,16 +534,8 @@ class SpecZipCodec:
         self._check_payload(sample, len(tokens))
         indices = sample["speczip_indices"]
         out = torch.empty(len(tokens), *self.layout, dtype=torch.bfloat16)
-        teacher = sample["speczip_teacher"]
-        if self.teacher_compression == "fp8":
-            # Apply the FP32 scale before the single rounding to BF16 on copy.
-            for start in range(0, len(tokens), _ROWS):
-                part = slice(start, start + _ROWS)
-                out[part, -1] = dequantize_fp8_tensor(
-                    teacher[part], sample[_TEACHER_SCALES][part], dtype=torch.float32
-                )
-        else:
-            out[:, -1] = teacher
+        for part, block in _teacher_chunks(sample):
+            out[part, -1] = block
         aux = out[:, :-1].flatten(1)
         aux[indices] = sample["speczip_rows"]
         ordinary = torch.ones(len(tokens), dtype=torch.bool)
@@ -549,7 +548,7 @@ class SpecZipCodec:
         for start in range(0, len(positions), _ROWS):
             selected = positions[start : start + _ROWS]
             packed = sample["speczip_codes"][start : start + _ROWS]
-            codes = unpack_codes(packed, self.bits).to(torch.uint8)
+            codes = self._codes.unpack(packed)
             codes = codes.to(self.mean.device, non_blocking=True)
             with torch.autocast(device_type=self.mean.device.type, enabled=False):
                 coeffs = (codes.float() - center) * self.step

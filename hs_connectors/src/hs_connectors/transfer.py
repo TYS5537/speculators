@@ -13,11 +13,11 @@ from abc import ABC, abstractmethod
 from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
-from uuid import uuid4
 
 import torch
-from safetensors.torch import load_file, save_file
+from safetensors.torch import load_file
 
+from hs_connectors.cache_io import publish_packed
 from hs_connectors.fp8_utils import SCALES_KEY, dequantize_fp8_tensor
 from hs_connectors.mooncake_store import MooncakeHiddenStatesStore, MooncakeStoreConfig
 
@@ -311,7 +311,8 @@ class SpecZipTransfer(FileTransfer):
 
     def __init__(self, hidden_states_path: Path):
         super().__init__(hidden_states_path)
-        self._pending: dict[str, dict[str, torch.Tensor]] = {}
+        # None marks an already-packed response that can be linked directly.
+        self._pending: dict[str, dict[str, torch.Tensor] | None] = {}
 
     def __reduce__(self):
         # Spawned workers reopen the shared codec without copying its large basis
@@ -341,49 +342,46 @@ class SpecZipTransfer(FileTransfer):
         sample = _load_hs_file(Path(handle), lock_timeout=300.0)
         if sample is None:
             raise FileNotFoundError(f"Missing generated hidden states at {handle}")
-        packed = (
-            sample
-            if any(name.startswith("speczip_") for name in sample)
-            else self._codec.encode(sample)
-        )
+        prepacked = any(name.startswith("speczip_") for name in sample)
+        packed = sample if prepacked else self._codec.encode(sample)
         decoded = self._codec.decode(packed)
-        self._pending[handle] = packed
+        self._pending[handle] = None if prepacked else packed
         return decoded
 
     def cache(self, handle: str, file_idx: int) -> None:
-        packed = self._pending.pop(handle, None)
-        if packed is None:
+        if handle not in self._pending:
             raise ValueError("SpecZip cache requires a successful get_generated call")
+        packed = self._pending.pop(handle)
+        source = Path(handle)
         target = self.hidden_states_path / f"hs_{file_idx}.safetensors"
-        temporary = target.with_name(f".{target.name}.{uuid4().hex}.tmp")
         try:
-            save_file(packed, temporary)
-            # Publish only a complete row. Another worker can finish first when
-            # distributed sampling pads the last batch with duplicate indices.
-            try:
-                os.link(temporary, target)
-            except FileExistsError:
-                existing = super().get_cached(file_idx)
-                if (
-                    existing is None
-                    or existing.keys() != packed.keys()
-                    or any(
-                        existing[key].dtype != value.dtype
-                        or not torch.equal(existing[key], value)
-                        for key, value in packed.items()
-                    )
-                ):
-                    raise ValueError(
-                        f"Conflicting SpecZip cache entry at {target}"
-                    ) from None
-        finally:
-            temporary.unlink(missing_ok=True)
-        super().delete(handle)
+            publish_packed(source, target, packed)
+        except FileExistsError:
+            # Distributed sampling can pad the last batch with duplicate IDs.
+            # Reopen a linked response only on this rare conflict path.
+            if packed is None:
+                packed = load_file(source)
+            existing = super().get_cached(file_idx)
+            if (
+                existing is None
+                or existing.keys() != packed.keys()
+                or any(
+                    existing[key].dtype != value.dtype
+                    or not torch.equal(existing[key], value)
+                    for key, value in packed.items()
+                )
+            ):
+                raise ValueError(
+                    f"Conflicting SpecZip cache entry at {target}"
+                ) from None
+            if source.resolve() != target.resolve():
+                source.unlink()
 
     def delete(self, handle: str) -> None:
         # Error cleanup can run even when opening the handle or publishing a
         # cache entry failed. Leave the source intact for those failures.
-        if self._pending.pop(handle, None) is not None:
+        if handle in self._pending:
+            del self._pending[handle]
             super().delete(handle)
 
 

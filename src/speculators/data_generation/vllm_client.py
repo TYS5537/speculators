@@ -1,5 +1,4 @@
 import asyncio
-import fcntl
 import functools
 import logging
 import os
@@ -7,6 +6,7 @@ import time
 from typing import TYPE_CHECKING, Any, TypedDict
 
 import openai
+from hs_connectors.transfer import wait_for_lock  # noqa: F401 -- compatibility export
 from openai.types.chat import ChatCompletion, ChatCompletionMessageParam
 from openai.types.completion import Completion
 from typing_extensions import NotRequired
@@ -140,6 +140,8 @@ class ClientItem(TypedDict):
 
 
 async def _poll_lock_async(fd, poll_interval):
+    import fcntl  # noqa: PLC0415 -- Only live producers need POSIX locks.
+
     while True:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -152,27 +154,6 @@ async def wait_for_lock_async(lock_path, timeout=10.0, poll_interval=0.1):
     fd = os.open(lock_path, os.O_RDWR)
     try:
         await asyncio.wait_for(_poll_lock_async(fd, poll_interval), timeout=timeout)
-    except BaseException:
-        os.close(fd)
-        raise
-    os.close(fd)
-    os.remove(lock_path)
-
-
-def wait_for_lock(lock_path, timeout=10.0, poll_interval=0.1):
-    fd = os.open(lock_path, os.O_RDWR)
-    try:
-        deadline = time.monotonic() + timeout
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(
-                        f"Timed out waiting for lock: {lock_path}"
-                    ) from None
-                time.sleep(poll_interval)
     except BaseException:
         os.close(fd)
         raise

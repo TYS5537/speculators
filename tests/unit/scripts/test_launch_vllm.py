@@ -18,20 +18,31 @@ from speculators.data_generation.preprocessing import default_preprocessing_work
 @pytest.mark.parametrize(
     ("kind", "options", "expected"),
     [
-        ("dspark", [], ["--spec-tokens", "6", "--spec-method", "dspark"]),
+        ("dspark", "", "--spec-tokens 6 --spec-method dspark"),
+        ("dspark", "--spec-tokens 3", "--spec-tokens 3 --spec-method dspark"),
+        ("dspark", "--spec-method custom", "--spec-method custom"),
+        ("dspark", "-- --spec-tokens 3", "--spec-method dspark --spec-tokens 3"),
+        ("dspark", "-- --spec_method=dspark", "--spec-tokens 6 --spec_method=dspark"),
+        ("dspark", "-- --spec-method=custom", "--spec-method=custom"),
         (
             "dspark",
-            ["--spec-tokens", "3"],
-            ["--spec-tokens", "3", "--spec-method", "dspark"],
+            "--spec-tokens 2 -- --spec_tokens=3",
+            "--spec-method dspark --spec_tokens=3",
         ),
-        ("dspark", ["--spec-method", "custom"], ["--spec-method", "custom"]),
+        ("dspark", "-- --speculative-config {}", "--speculative-config {}"),
+        ("dspark", "-- -sc={}", "-sc={}"),
         (
             "dspark",
-            ["--", "--speculative-config", "{}"],
-            ["--speculative-config", "{}"],
+            "-- --speculative_config.method=custom",
+            "--speculative_config.method=custom",
         ),
-        ("leagle", [], []),
-        ("eagle3", [], []),
+        (
+            "dspark",
+            "-- --spec-tokens-extra 1",
+            "--spec-tokens 6 --spec-method dspark --spec-tokens-extra 1",
+        ),
+        ("leagle", "", ""),
+        ("eagle3", "", ""),
     ],
 )
 def test_eval_uses_local_dspark_metadata(
@@ -58,12 +69,12 @@ def test_eval_uses_local_dspark_metadata(
             "--provenance-dir",
             str(tmp_path / "run"),
             "--dry-run",
-            *options,
+            *options.split(),
         ],
     )
     args, extra = launch_vllm.parse_args()
     cmd = launch_vllm._build_eval_cmd(args, [arg for arg in extra if arg != "--"])
-    assert cmd[cmd.index("--spec-model") + 1 :] == [str(draft), *expected]
+    assert cmd[cmd.index("--spec-model") + 1 :] == [str(draft), *expected.split()]
 
 
 def test_render_defaults_are_added():

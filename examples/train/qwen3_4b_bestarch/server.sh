@@ -24,15 +24,13 @@ SERVER_PROVENANCE_DIR="./output/qwen3_4b_bestarch/server/$(date +%Y%m%d_%H%M%S)_
 # The trainer must be able to read the absolute staging path on shared storage.
 STAGING_DIR="output/qwen3_4b_bestarch/hidden_states"
 SPECZIP_CODEC="${SPECZIP_CODEC:-}"
-SPECZIP_DEVICE="${SPECZIP_DEVICE:-auto}"
-SPECZIP_QUEUE_DEPTH="${SPECZIP_QUEUE_DEPTH:-4}"
-SPECZIP_WORKERS="${SPECZIP_WORKERS:-1}"
 HS_ARGS=()
 if [[ -n "$SPECZIP_CODEC" ]]; then
     HS_ARGS=(--include-last-layer --hidden-states-backend speczip
-        --hidden-states-path "$PWD/$STAGING_DIR" --speczip-codec "$SPECZIP_CODEC"
-        --speczip-device "$SPECZIP_DEVICE" --speczip-queue-depth "$SPECZIP_QUEUE_DEPTH"
-        --speczip-workers "$SPECZIP_WORKERS")
+        --hidden-states-path "$PWD/$STAGING_DIR" --speczip-codec "$SPECZIP_CODEC")
+    [[ -n "${SPECZIP_DEVICE:-}" ]] && HS_ARGS+=(--speczip-device "$SPECZIP_DEVICE")
+    [[ -n "${SPECZIP_QUEUE_DEPTH:-}" ]] && HS_ARGS+=(--speczip-queue-depth "$SPECZIP_QUEUE_DEPTH")
+    [[ -n "${SPECZIP_WORKERS:-}" ]] && HS_ARGS+=(--speczip-workers "$SPECZIP_WORKERS")
     VLLM_EXTRA_ARGS+=(--dtype bfloat16)
 fi
 

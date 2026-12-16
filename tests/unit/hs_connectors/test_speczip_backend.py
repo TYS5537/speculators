@@ -204,15 +204,20 @@ def test_producer_packed_hs_skip_trainer_encoding(
     expected = codec.decode(packed)["hidden_states"]
     lock = Path(str(handle) + ".lock")
     lock.touch()
+    original = tmp_path / "original.safetensors"
 
     def finish_write(path, timeout):
         assert Path(path) == lock
         assert timeout == 300
-        save_file(packed, handle)
+        save_file(packed, handle, metadata={"producer": "vllm"})
+        original.hardlink_to(handle)
         lock.unlink()
 
     monkeypatch.setattr("hs_connectors.transfer.wait_for_lock", finish_write)
-    with patch.object(SpecZipCodec, "encode", side_effect=AssertionError):
+    with (
+        patch.object(SpecZipCodec, "encode", side_effect=AssertionError),
+        patch("hs_connectors.cache_io.save_file", side_effect=AssertionError),
+    ):
         row = dataset[0]
     assert not handle.exists()
     assert not dataset.transfer._pending
@@ -220,6 +225,7 @@ def test_producer_packed_hs_skip_trainer_encoding(
     assert torch.equal(row["verifier_last_hidden_states"], expected[:, -1])
     cached = tmp_path / "hs_0.safetensors"
     if action == "cache":
+        assert cached.samefile(original)
         published = load_file(cached)
         assert published.keys() == packed.keys()
         for name, tensor in packed.items():
@@ -251,7 +257,7 @@ def test_write_failure_keeps_source_and_removes_partial_cache(
         Path(path).write_bytes(b"partial")
         raise OSError("disk full")
 
-    monkeypatch.setattr("hs_connectors.transfer.save_file", fail)
+    monkeypatch.setattr("hs_connectors.cache_io.save_file", fail)
     with pytest.raises(OSError, match="disk full"):
         dataset[0]
     assert handle.exists()
@@ -261,10 +267,12 @@ def test_write_failure_keeps_source_and_removes_partial_cache(
 
 
 @pytest.mark.parametrize("changed", ["token_ids", "hidden_states", "teacher", "scale"])
+@pytest.mark.parametrize("prepacked", [False, True])
 def test_overlapping_workers_cannot_replace_a_conflicting_row(
-    tmp_path, sample, changed
+    tmp_path, sample, changed, prepacked
 ):
     handles = [str(tmp_path / f"request-{idx}.safetensors") for idx in range(3)]
+    codec = SpecZipCodec.load(tmp_path / "speczip.safetensors")
     transfers = [SpecZipTransfer(tmp_path) for _ in handles]
     for idx, (handle, transfer) in enumerate(zip(handles, transfers, strict=True)):
         if idx == 2:
@@ -276,10 +284,12 @@ def test_overlapping_workers_cannot_replace_a_conflicting_row(
                 sample["hidden_states"][:, -1].mul_(2)
             else:
                 sample[changed] += 1
-        save_file(sample, handle)
+        save_file(codec.encode(sample) if prepacked else sample, handle)
         transfer.get_generated(handle)
     transfers[0].cache(handles[0], 1)
     transfers[1].cache(handles[1], 1)
+    assert not Path(handles[0]).exists()
+    assert not Path(handles[1]).exists()
     with pytest.raises(ValueError, match="Conflicting"):
         transfers[2].cache(handles[2], 1)
     assert Path(handles[2]).exists()

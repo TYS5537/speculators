@@ -4,7 +4,12 @@ import itertools
 
 import pytest
 import torch
-from hs_connectors.speczip_bits import allocate_bits, pack_codes, unpack_codes
+from hs_connectors.speczip_bits import (
+    CodeLayout,
+    allocate_bits,
+    pack_codes,
+    unpack_codes,
+)
 
 
 @pytest.mark.parametrize("budget", [0, 1, 2, 5, 11, 24, 25, 500])
@@ -72,6 +77,7 @@ def test_matches_reference_bit_stream(widths, n_tokens):
         for value, width in zip(reversed(row), reversed(widths), strict=True):
             stream = (stream << width) | value
         assert bytes(encoded) == stream.to_bytes(n_bytes, "little")
+    torch.testing.assert_close(CodeLayout(bits).unpack(packed), codes)
     torch.testing.assert_close(unpack_codes(packed, bits), codes.long())
 
 

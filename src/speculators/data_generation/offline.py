@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING
 from uuid import uuid4
 
 import torch
+from hs_connectors.cache_io import cache_indices
 
 if TYPE_CHECKING:
     from hs_connectors.speczip import SpecZipCodec
@@ -169,23 +170,18 @@ def validate_existing_hidden_states(
 
 
 def get_existing_hidden_state_indices(output_path: Path) -> list[int]:
-    """Find existing `hs_i.safetensors` files (where i is the file index)"""
+    """Only count canonical names that a subsequent cache read can open."""
+    return sorted(cache_indices(output_path)) if output_path.exists() else []
 
-    existing_file_indices_set: set[int] = set()
 
-    if not output_path.exists():
-        return []
-
-    for file_path in output_path.iterdir():
-        if file_path.name.startswith("hs_") and file_path.name.endswith(".safetensors"):
-            index_str = file_path.stem[3:]  # Remove "hs_" prefix
-            try:
-                file_index = int(index_str)
-                existing_file_indices_set.add(file_index)
-            except ValueError:
-                continue
-
-    return sorted(existing_file_indices_set)
+def rank_indices(
+    num_samples: int, max_samples: int | None, world_size: int, rank: int
+) -> range:
+    """Assign a contiguous shard of the requested prefix without materializing it."""
+    target = num_samples if max_samples is None else min(max_samples, num_samples)
+    size, remainder = divmod(max(0, target), world_size)
+    start = rank * size + min(rank, remainder)
+    return range(start, start + size + (rank < remainder))
 
 
 def get_indices_to_process(
@@ -195,44 +191,13 @@ def get_indices_to_process(
     world_size: int,
     rank: int,
 ) -> list[int]:
-    """Determines which indices should be processed. If max_samples is None
-    returns all dataset indices not in existing. Otherwise gets the first
-    `max_samples - len(existing)` samples not already in existing.
-
-    Args:
-        num_samples: Total size of preprocessed dataset
-        max_samples: (Optional) limit for number of samples to process
-        existing: list of ids that have already been processed
-        world_size: Number of nodes to generate on
-        rank: The rank of the local node
-
-    Returns:
-        list of dataset indices to process
-    """
-
-    target = min(max_samples, num_samples) if max_samples is not None else num_samples
-
-    if target <= 0:
-        return []
-
-    chunk_size = target // world_size
-    remainder = target % world_size
-    # Distribute remainder across the first `remainder` ranks so chunks differ
-    # by at most 1.
-    start = rank * chunk_size + min(rank, remainder)
-    end = start + chunk_size + (1 if rank < remainder else 0)
-
-    existing_s = set(existing)
-    to_process = [i for i in range(start, end) if i not in existing_s]
-
+    """Return missing rows from this rank's shard in dataset order."""
+    requested = rank_indices(num_samples, max_samples, world_size, rank)
+    cached = set(existing)
+    to_process = [i for i in requested if i not in cached]
+    hits = len(requested) - len(to_process)
     if not to_process:
         logger.info("All samples for this rank already processed!")
-        return []
-
-    if len(existing_s & set(range(start, end))) > 0:
-        logger.info(
-            f"Found {len(existing_s & set(range(start, end)))} existing samples"
-            f" for rank {rank}."
-        )
-
+    elif hits:
+        logger.info("Found %d existing samples for rank %d.", hits, rank)
     return to_process

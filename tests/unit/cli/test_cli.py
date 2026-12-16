@@ -5,6 +5,7 @@ from importlib import import_module
 from unittest.mock import AsyncMock, Mock
 
 import click
+import pytest
 from typer.testing import CliRunner
 
 from speculators.cli import app
@@ -108,15 +109,30 @@ class TestGenerateOfflineDataCommand:
         assert "--max-retries" in output
         assert "--validate-outputs" in output
 
-    def test_invalid_rank(self):
-        result = runner.invoke(
-            app, ["generate-offline-data", "--rank", "5", "--world-size", "2"]
-        )
-        assert result.exit_code != 0
-
-    def test_invalid_concurrency(self):
-        result = runner.invoke(app, ["generate-offline-data", "--concurrency", "0"])
-        assert result.exit_code != 0
+    @pytest.mark.parametrize(
+        "options",
+        [
+            ["--rank", "5", "--world-size", "2"],
+            ["--concurrency", "0"],
+            ["--concurrency", "-1"],
+        ],
+    )
+    def test_offline_scripts_reject_invalid_options_before_loading(
+        self, monkeypatch, options
+    ):
+        typed = import_module("speculators.cli.generate_offline_data")
+        legacy = import_module("scripts.data_generation_offline")
+        load = Mock(side_effect=AssertionError("must reject before loading"))
+        monkeypatch.setattr(typed, "load_from_disk", load)
+        monkeypatch.setattr(legacy, "load_from_disk", load)
+        result = runner.invoke(app, ["generate-offline-data", *options])
+        assert result.exit_code == 2
+        assert options[0] in result.output
+        monkeypatch.setattr(sys, "argv", ["data_generation_offline.py", *options])
+        with pytest.raises(SystemExit) as exc:
+            legacy.main()
+        assert exc.value.code == 2
+        load.assert_not_called()
 
 
 class TestRegenerateResponsesCommand:

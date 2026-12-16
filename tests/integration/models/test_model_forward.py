@@ -239,6 +239,9 @@ def test_speczip_training_step_cpu(spec, teacher_compression, tmp_path, monkeypa
     reloaded = SpeculatorModel.from_pretrained(
         checkpoint, config=config, local_files_only=True, dtype=torch.bfloat16
     )
+    # The factory casts non-persistent RoPE buffers too. Match that policy
+    # before comparing greedy proposals near a logit tie.
+    reloaded.to(dtype=model.dtype)
     assert type(reloaded) is type(model)
     assert reloaded.target_layer_ids == model.target_layer_ids
     assert reloaded.fc.in_features == HIDDEN_MULTIPLIER * HIDDEN_SIZE

@@ -3,7 +3,7 @@
 import pytest
 import torch
 from hs_connectors.speczip import SpecZipCodec
-from hs_connectors.speczip_bits import unpack_codes
+from hs_connectors.speczip_bits import CodeLayout, unpack_codes
 from safetensors.torch import load_file, save_file
 
 
@@ -74,6 +74,30 @@ def test_uniform_quantization_uses_bin_centers_and_saturates():
     packed["speczip_codes"][-1, -1] |= 128
     with pytest.raises(ValueError, match="padding"):
         codec.prepare_for_cache(packed, [100], allow_prefix=True)
+
+
+def test_codec_reuses_layout_across_chunks_and_validates_teacher_tail(monkeypatch):
+    hs = _data(513)
+    codec = _fit(hs, teacher_compression="fp8")
+
+    def unexpected_layout(*_args, **_kwargs):
+        pytest.fail("bit layout must be built once per codebook")
+
+    monkeypatch.setattr(CodeLayout, "__init__", unexpected_layout)
+    packed = codec.encode(_sample(hs))
+    prefix = codec.prepare_for_cache(packed, [100, 101], allow_prefix=True)
+    decoded = codec.decode(packed)["hidden_states"]
+    assert torch.equal(codec.decode(prefix)["hidden_states"], decoded[:2])
+
+    # This product is finite in FP32 but overflows BF16 after scaling. The
+    # last chunk must be checked even when saving only a short prefix.
+    packed["speczip_teacher"][-1].zero_()
+    packed["speczip_teacher"][-1, 0] = 1.0
+    packed["speczip_teacher_scales"][-1] = torch.finfo(torch.float32).max
+    with pytest.raises(ValueError, match="Non-finite"):
+        codec.prepare_for_cache(packed, [100], allow_prefix=True)
+    with pytest.raises(ValueError, match="Non-finite"):
+        codec.decode(packed)
 
 
 @pytest.mark.parametrize("teacher", ["bf16", "fp8"])

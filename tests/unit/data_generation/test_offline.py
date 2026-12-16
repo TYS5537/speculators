@@ -5,6 +5,7 @@ from speculators.data_generation.offline import (
     check_hidden_states,
     get_existing_hidden_state_indices,
     get_indices_to_process,
+    rank_indices,
 )
 
 
@@ -23,6 +24,19 @@ def test_check_hidden_states_reports_nan_layer_slots():
 
 
 # ===== get_indices_to_process Tests =====
+
+
+def test_shards_use_constant_space_and_handle_empty_ranks():
+    assert rank_indices(700000, None, 2, 1) == range(350000, 700000)
+    assert rank_indices(6, 2, 4, 2) == range(2, 2)
+    assert rank_indices(6, 0, 1, 0) == range(0)
+
+
+def test_resume_ignores_ambiguous_names_and_directories(tmp_path):
+    for name in ("hs_01", "hs_-1", "hs_+2", "hs_3", "hs_1_0"):
+        (tmp_path / f"{name}.safetensors").touch()
+    (tmp_path / "hs_4.safetensors").mkdir()
+    assert get_existing_hidden_state_indices(tmp_path) == [3]
 
 
 class TestGetIndicesToProcess:

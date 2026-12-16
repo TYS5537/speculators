@@ -15,6 +15,7 @@ from hs_connectors.speczip import SpecZipCodec
 from safetensors.torch import save_file
 
 from speculators.data_generation import offline_runner
+from speculators.data_generation.offline_args import parse_args
 
 ROOT = Path(__file__).parents[3]
 
@@ -157,7 +158,8 @@ def test_speczip_codebook_errors_preserve_packed_rows(offline, speczip_cache, mi
 def test_generation_rejects_speczip_cache_before_resume(speczip_cache, legacy, missing):
     if missing:
         (speczip_cache / "speczip.safetensors").unlink()
-    args = SimpleNamespace(output=speczip_cache, validate_outputs=not missing)
+    args = parse_args(["--output", str(speczip_cache)])
+    args.validate_outputs = not missing
     with pytest.raises(ValueError, match=r"separate raw .*scripts/speczip\.py"):
         asyncio.run(offline_runner.run_generation(args, [{}] * 3, legacy=legacy))
     assert not list(speczip_cache.glob("*.invalid-*"))
@@ -221,8 +223,8 @@ def test_packed_resume_cannot_adopt_incompatible_rows(speczip_cache, failure):
         else:
             save_file(other.encode(_payload()), speczip_cache / "hs_1.safetensors")
     before = {p.name: p.read_bytes() for p in speczip_cache.iterdir()}
-    args = SimpleNamespace(
-        output=speczip_cache, validate_outputs=False, speczip_codec=str(requested)
+    args = parse_args(
+        ["--output", str(speczip_cache), "--speczip-codec", str(requested)]
     )
     with pytest.raises(ValueError, match="SpecZip"):
         asyncio.run(offline_runner.run_generation(args, [{}] * 3))

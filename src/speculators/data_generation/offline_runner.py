@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import errno
 import logging
 import os
 import shutil
@@ -14,6 +13,7 @@ from uuid import uuid4
 
 import openai
 import torch
+from hs_connectors.cache_io import atomic_publish, publish_packed
 from safetensors import SafetensorError, safe_open
 from safetensors.torch import load_file, save_file
 from tqdm import tqdm
@@ -22,8 +22,10 @@ from speculators.data_generation.offline import (
     align_hidden_states,
     get_existing_hidden_state_indices,
     get_indices_to_process,
+    rank_indices,
     validate_existing_hidden_states,
 )
+from speculators.data_generation.offline_args import QWEN_4B_CACHE, validate_options
 from speculators.data_generation.vllm_client import (
     generate_hidden_states_async,
     wait_for_lock_async,
@@ -34,17 +36,6 @@ if TYPE_CHECKING:
     from hs_connectors.speczip import SpecZipCodec
 
 logger = logging.getLogger(__name__)
-
-QWEN_4B_CACHE = Path("zipped_hs/qwen3_4b_700k")
-OUTPUT_HELP = (
-    "Directory for generated hidden states. With --speczip-codec the Qwen3-4B "
-    f"700K recipe defaults to ./{QWEN_4B_CACHE.as_posix()}/ in the current "
-    "working directory. Otherwise defaults to <preprocessed-data>/hidden_states."
-)
-SPECZIP_CODEC_HELP = (
-    "Path to the SpecZip codebook used by the vLLM producer. "
-    "Accept only precompressed responses and install the codebook in the output."
-)
 
 
 class _SpecZipError(ValueError):
@@ -125,54 +116,24 @@ def _prepare_output(
                 "hidden states and no speczip.safetensors. Use an empty output."
             )
         codec = SpecZipCodec.load(requested)
-        temporary = directory / f".speczip.{uuid4().hex}.tmp"
         try:
-            shutil.copyfile(requested, temporary)
-            try:
-                marker.hardlink_to(temporary)
-            except FileExistsError:
-                # Another rank published its complete codebook first.
-                _check_id(marker, codec, "codec_id")
-        finally:
-            temporary.unlink(missing_ok=True)
+            with atomic_publish(marker) as temporary:
+                shutil.copyfile(requested, temporary)
+        except FileExistsError:
+            # Another rank published its complete codebook first.
+            _check_id(marker, codec, "codec_id")
 
     return codec
 
 
 def _check_remaining_ids(
-    directory: Path, codec: SpecZipCodec, existing: list[int], validated: set[int]
+    directory: Path, codec: SpecZipCodec, existing: list[int], validated: range
 ) -> None:
     # Full validation already checked the fingerprint. Avoid opening the same
     # file twice on shared storage when resuming a large extraction.
     for index in existing:
         if index not in validated:
             _check_id(directory / f"hs_{index}.safetensors", codec, "speczip_id")
-
-
-def _publish_packed(
-    source: Path, target: Path, prefix: dict | None, codec: SpecZipCodec
-) -> None:
-    """Link a complete sample into place before releasing the producer file."""
-    _check_id(target.parent / "speczip.safetensors", codec, "codec_id")
-    if prefix is None:
-        try:
-            target.hardlink_to(source)
-        except OSError as exc:
-            if exc.errno != errno.EXDEV:
-                raise
-        else:
-            source.unlink()
-            return
-    temporary = target.with_name(f".{target.name}.{uuid4().hex}.tmp")
-    try:
-        if prefix is None:
-            shutil.copyfile(source, temporary)
-        else:
-            save_file(prefix, temporary)
-        target.hardlink_to(temporary)
-    finally:
-        temporary.unlink(missing_ok=True)
-    source.unlink()
 
 
 def publish_hidden_states(
@@ -184,7 +145,8 @@ def publish_hidden_states(
 ) -> None:
     """Publish atomically, even when the source is on another filesystem."""
     if codec is not None:
-        _publish_packed(Path(source), target, prefix, codec)
+        _check_id(target.parent / "speczip.safetensors", codec, "codec_id")
+        publish_packed(Path(source), target, prefix)
         return
     _check_raw_output(target.parent)
     if prefix is None and _packed_header(source):
@@ -425,6 +387,7 @@ async def shutdown_workers(workers, queue, cancel_event, *, log=logger):
 
 async def run_generation(args, dataset, *, legacy=False, log=logger):
     """Run either existing entrypoint's recipe over its already-loaded dataset."""
+    validate_options(args)
     codec_path = getattr(args, "speczip_codec", None)
     if args.output is not None:
         directory = Path(args.output)
@@ -439,12 +402,10 @@ async def run_generation(args, dataset, *, legacy=False, log=logger):
     existing = get_existing_hidden_state_indices(directory)
     codec = await asyncio.to_thread(_prepare_output, directory, existing, codec_path)
     num_samples = len(dataset)
-    requested: set[int] = set()
+    requested = range(0)
     if args.validate_outputs:
-        requested = set(
-            get_indices_to_process(
-                num_samples, args.max_samples, [], args.world_size, args.rank
-            )
+        requested = rank_indices(
+            num_samples, args.max_samples, args.world_size, args.rank
         )
         local_existing = [index for index in existing if index in requested]
         valid = await asyncio.to_thread(
@@ -454,8 +415,9 @@ async def run_generation(args, dataset, *, legacy=False, log=logger):
             local_existing,
             codec=codec,
         )
-        invalid = set(local_existing) - set(valid)
-        existing = [index for index in existing if index not in invalid]
+        if len(valid) != len(local_existing):
+            invalid = set(local_existing).difference(valid)
+            existing = [index for index in existing if index not in invalid]
     if codec is not None and existing:
         await asyncio.to_thread(
             _check_remaining_ids, directory, codec, existing, requested

@@ -817,15 +817,21 @@ def _build_train_cmd(args, vllm_args):
 
 
 def _eval_draft_options(args, vllm_args):
-    """Read only the serving metadata of a local Speculators DSpark draft."""
-    method, tokens = args.spec_method, args.spec_tokens
-    # Preserve custom methods and explicit vLLM settings after the separator.
-    if method not in (None, "dspark") or any(
-        flag.replace("_", "-").startswith(
-            ("--speculative-config", "-sc", "--spec-method", "--spec-tokens")
-        )
-        for flag in vllm_args
-    ):
+    """Fill missing DSpark options without repeating flags forwarded to vLLM."""
+    # A full speculative config owns both fields, including dotted overrides.
+    flags = {
+        arg.partition("=")[0].partition(".")[0].replace("_", "-") for arg in vllm_args
+    }
+    if flags & {"--speculative-config", "-sc"}:
+        return args.spec_method, args.spec_tokens
+
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--spec-method", "--spec_method")
+    parser.add_argument("--spec-tokens", "--spec_tokens")
+    forwarded, _ = parser.parse_known_args(vllm_args)
+    method = args.spec_method if forwarded.spec_method is None else None
+    tokens = args.spec_tokens if forwarded.spec_tokens is None else None
+    if (forwarded.spec_method or method) not in (None, "dspark"):
         return method, tokens
     path = Path(args.spec_model) / "config.json"
     if not path.is_file():
@@ -833,11 +839,11 @@ def _eval_draft_options(args, vllm_args):
     config = json.loads(path.read_text(encoding="utf-8"))
     if config.get("speculators_model_type") != "dspark":
         return method, tokens
-    if tokens is None:
+    if tokens is None and forwarded.spec_tokens is None:
         proposals = config.get("speculators_config", {}).get("proposal_methods")
         if proposals:
             tokens = proposals[0].get("speculative_tokens")
-    return "dspark", tokens
+    return "dspark" if forwarded.spec_method is None else None, tokens
 
 
 def _build_eval_cmd(args, vllm_args):

@@ -13,7 +13,6 @@ from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
 
 import torch
 from safetensors.torch import save_file
@@ -22,6 +21,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.example_hidden_states_connecto
     extract_from_kv_cache,
 )
 
+from hs_connectors.cache_io import atomic_publish
 from hs_connectors.speczip import SpecZipCodec
 
 
@@ -179,13 +179,8 @@ class SpecZipHiddenStatesConnector(ExampleHiddenStatesConnector):
             with self._source_device():
                 ready.synchronize()
             packed = self._encode(sample)
-            temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
-            try:
+            with atomic_publish(path) as temporary:
                 save_file(packed, str(temporary))
-                # Refuse to overwrite an earlier response with the same name.
-                path.hardlink_to(temporary)
-            finally:
-                temporary.unlink(missing_ok=True)
         finally:
             try:
                 os.close(fd)

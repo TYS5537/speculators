@@ -72,14 +72,12 @@ SERVER_READY_TIMEOUT="${SERVER_READY_TIMEOUT:-600}"
 SERVER_PROVENANCE_DIR="$OUTPUT_DIR/server/$(date +%Y%m%d_%H%M%S)_$$"
 # Set SPECZIP_CODEC to the trainer's speczip.safetensors to pack before writing.
 SPECZIP_CODEC="${SPECZIP_CODEC:-}"
-SPECZIP_DEVICE="${SPECZIP_DEVICE:-auto}"
-SPECZIP_QUEUE_DEPTH="${SPECZIP_QUEUE_DEPTH:-4}"
-SPECZIP_WORKERS="${SPECZIP_WORKERS:-1}"
 HS_ARGS=(--hidden-states-backend file)
 if [[ -n "$SPECZIP_CODEC" ]]; then
-    HS_ARGS=(--hidden-states-backend speczip --speczip-codec "$SPECZIP_CODEC"
-        --speczip-device "$SPECZIP_DEVICE" --speczip-queue-depth "$SPECZIP_QUEUE_DEPTH"
-        --speczip-workers "$SPECZIP_WORKERS")
+    HS_ARGS=(--hidden-states-backend speczip --speczip-codec "$SPECZIP_CODEC")
+    [[ -n "${SPECZIP_DEVICE:-}" ]] && HS_ARGS+=(--speczip-device "$SPECZIP_DEVICE")
+    [[ -n "${SPECZIP_QUEUE_DEPTH:-}" ]] && HS_ARGS+=(--speczip-queue-depth "$SPECZIP_QUEUE_DEPTH")
+    [[ -n "${SPECZIP_WORKERS:-}" ]] && HS_ARGS+=(--speczip-workers "$SPECZIP_WORKERS")
 fi
 
 # ============ Launch ============

@@ -17,7 +17,7 @@ from tests.standalone.test_qwen4b_bestarch_scripts import run_shell
 
 
 @pytest.mark.parametrize("recipe", ["leagle_qwen3_4b_700k", "qwen3_4b_bestarch"])
-@pytest.mark.parametrize("mode", ["legacy", "defaults", "overrides"])
+@pytest.mark.parametrize("mode", ["legacy", "defaults", "device", "overrides"])
 def test_qwen_server_speczip_wrapper(recipe, mode):
     """Exercise the actual Bash argument arrays with no network or model launch."""
     root = Path(__file__).resolve().parents[3]
@@ -34,6 +34,8 @@ curl() { return 1; }
         prelude += 'SPECZIP_CODEC="test codebook.safetensors"\ntouch "$SPECZIP_CODEC"\n'
     if mode == "overrides":
         prelude += "SPECZIP_DEVICE=npu:2 SPECZIP_QUEUE_DEPTH=8 SPECZIP_WORKERS=3\n"
+    elif mode == "device":
+        prelude += "SPECZIP_DEVICE=npu:2\n"
     result = run_shell(
         prelude + setup + "\nprintf '%s\\0' ASCEND_RT_VISIBLE_DEVICES=" + command
     )
@@ -66,10 +68,13 @@ curl() { return 1; }
     for flag, expected in {
         "--hidden-states-backend": "speczip",
         "--speczip-codec": "test codebook.safetensors",
-        "--speczip-device": "npu:2" if mode == "overrides" else "auto",
-        "--speczip-queue-depth": "8" if mode == "overrides" else "4",
-        "--speczip-workers": "3" if mode == "overrides" else "1",
+        "--speczip-device": "npu:2" if mode in {"overrides", "device"} else None,
+        "--speczip-queue-depth": "8" if mode == "overrides" else None,
+        "--speczip-workers": "3" if mode == "overrides" else None,
     }.items():
+        if expected is None:
+            assert flag not in args
+            continue
         assert flags.count(flag) == 1
         assert flags[flags.index(flag) + 1] == expected
 
