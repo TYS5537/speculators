@@ -38,7 +38,7 @@ python -m speculators.train --speculator-type dspark \
 
 ### Data Arguments
 
-- **`--hidden-states-backend`** selects the transfer implementation. Use `file` for ordinary safetensors, `fp8` for FP8 files, `speczip` for [PCA–RWF caches](../user_guide/hs_compression.md), or `http` or `mooncake` for a remote service. SpecZip requires a calibrated `speczip.safetensors` in the cache directory and keeps the teacher in BF16. Set `--on-missing raise` for a complete offline cache.
+- **`--hidden-states-backend`** selects the transfer implementation. Use `file` for ordinary safetensors, `fp8` for FP8 files, `speczip` for [PCA–RWF caches](../user_guide/hs_compression.md), or `http` or `mooncake` for a remote service. SpecZip reads the teacher format from `speczip.safetensors` in the cache directory. Use `--teacher-compression fp8` with `scripts/speczip.py` to opt into lossy per-token FP8. Both modes deliver BF16 tensors to the trainer. Set `--on-missing raise` for a complete offline cache.
 
 - **`--data-path`** (str, default: `"./data"`) Path to the processed training data directory.
 

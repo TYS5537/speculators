@@ -133,16 +133,23 @@ def draft_vocab_model(request):
 
 
 @pytest.mark.parametrize("spec", ALL_SPECS)
-def test_speczip_training_step_cpu(spec):
+@pytest.mark.parametrize("teacher_compression", ["bf16", "fp8"])
+def test_speczip_training_step_cpu(spec, teacher_compression):
     """Round-trip a held-out sequence before alignment, collation and loss."""
     rng = torch.Generator().manual_seed(32)
     data = torch.randn(
         512, HIDDEN_MULTIPLIER + 1, HIDDEN_SIZE, dtype=torch.bfloat16, generator=rng
     )
-    codec = SpecZipCodec.fit(lambda: [data[:400]], ratio=16)
+    codec = SpecZipCodec.fit(
+        lambda: [data[:400]], ratio=16, teacher_compression=teacher_compression
+    )
     sample = _make_samples([48])[0]
     raw = {"token_ids": sample["input_ids"], "hidden_states": data[400:448]}
     restored = codec.decode(codec.encode(raw))["hidden_states"]
+    assert restored.dtype == torch.bfloat16
+    assert torch.equal(restored[:, -1], raw["hidden_states"][:, -1]) == (
+        teacher_compression == "bf16"
+    )
     sample["hidden_states"] = restored[:, :-1].flatten(1)
     sample["verifier_last_hidden_states"] = restored[:, -1]
     batch = make_batch(

@@ -107,10 +107,12 @@ def test_corrupt_safetensors_are_quarantined_not_deleted(offline, tmp_path):
     assert quarantined.read_bytes() == b"incomplete safetensors"
 
 
-@pytest.fixture
-def speczip_cache(tmp_path):
+@pytest.fixture(params=["bf16", "fp8"])
+def speczip_cache(tmp_path, request):
     states = torch.arange(48, dtype=torch.bfloat16).reshape(4, 3, 4)
-    codec = SpecZipCodec.fit(lambda: [states], escape_fraction=0)
+    codec = SpecZipCodec.fit(
+        lambda: [states], escape_fraction=0, teacher_compression=request.param
+    )
     codec.save(tmp_path / "speczip.safetensors")
     for index in range(2):
         save_file(codec.encode(_payload()), tmp_path / f"hs_{index}.safetensors")

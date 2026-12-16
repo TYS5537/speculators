@@ -7,6 +7,7 @@ import json
 import random
 import re
 from contextlib import contextmanager
+from dataclasses import replace
 from functools import partial
 from itertools import chain
 from pathlib import Path
@@ -29,6 +30,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--output-dir", type=Path, required=True, help="New HS cache")
     parser.add_argument("--device", default="cpu", help="Encoding device (default cpu)")
     parser.add_argument("--codec", type=Path, help="Reuse a fitted speczip.safetensors")
+    parser.add_argument(
+        "--teacher-compression",
+        choices=("bf16", "fp8"),
+        help=(
+            "Store the final teacher slot in BF16 or lossy per-token FP8. "
+            "New fits default to BF16. Reused codecs retain their mode unless "
+            "overridden for a fresh output directory."
+        ),
+    )
     parser.add_argument(
         "--resume",
         action="store_true",
@@ -108,16 +118,24 @@ def _publish(path: Path) -> Iterator[Path]:
 def _prepare_codec(
     args: argparse.Namespace, indices: set[int], path: Path
 ) -> SpecZipCodec:
-    if args.resume:
-        codec = SpecZipCodec.load(path)
-        if args.codec and not torch.equal(
-            codec.codec_id, SpecZipCodec.load(args.codec).codec_id
-        ):
-            raise ValueError("--codec does not match the output codec")
-        return codec
     if args.codec:
         codec = SpecZipCodec.load(args.codec)
-    else:
+        if (
+            args.teacher_compression
+            and args.teacher_compression != codec.teacher_compression
+        ):
+            codec = replace(codec, teacher_compression=args.teacher_compression)
+    if args.resume:
+        output_codec = SpecZipCodec.load(path)
+        if (
+            args.teacher_compression
+            and args.teacher_compression != output_codec.teacher_compression
+        ):
+            raise ValueError("--teacher-compression does not match the output codec")
+        if args.codec and not torch.equal(output_codec.codec_id, codec.codec_id):
+            raise ValueError("--codec does not match the output codec")
+        return output_codec
+    if not args.codec:
         order = sorted(indices)
         random.Random(0).shuffle(order)
         batches = partial(
@@ -129,6 +147,7 @@ def _prepare_codec(
         codec = SpecZipCodec.fit(
             batches,
             ratio=16.0 if args.ratio is None else args.ratio,
+            teacher_compression=args.teacher_compression or "bf16",
             escape_fraction=0.0012
             if args.escape_fraction is None
             else args.escape_fraction,
@@ -162,6 +181,7 @@ def _transcode(
 ) -> dict:
     codec.to(args.device)
     source_bytes = cache_bytes = plain_aux = packed_aux = tokens = escaped = 0
+    plain_teacher = packed_teacher = 0
     # Verify all existing entries before publishing any new files.
     order = chain(sorted(existing), sorted(indices - existing))
     for idx in tqdm(order, total=len(indices), unit="file"):
@@ -187,6 +207,10 @@ def _transcode(
             packed[k].nbytes
             for k in ("speczip_codes", "speczip_indices", "speczip_rows")
         )
+        plain_teacher += sample["hidden_states"][:, -1].nbytes
+        packed_teacher += packed["speczip_teacher"].nbytes
+        if "speczip_teacher_scales" in packed:
+            packed_teacher += packed["speczip_teacher_scales"].nbytes
     return {
         "files": len(indices),
         "skipped": len(existing),
@@ -195,6 +219,8 @@ def _transcode(
         "input_bytes": source_bytes,
         "cache_bytes": cache_bytes,
         "auxiliary_ratio": plain_aux / packed_aux if packed_aux else None,
+        "teacher_bytes": packed_teacher,
+        "teacher_ratio": plain_teacher / packed_teacher if packed_teacher else None,
         "cache_ratio": source_bytes / cache_bytes,
     }
 
@@ -217,6 +243,7 @@ def main(argv: list[str] | None = None) -> None:
         "codec_id": bytes(codec.codec_id.tolist()).hex(),
         "codec_bytes": path.stat().st_size,
         "target_ratio": codec.ratio,
+        "teacher_compression": codec.teacher_compression,
         "code_bytes_per_ordinary_token": codec.row_bytes,
         "dimensions": codec.mean.numel(),
         "kept_directions": codec.bits.numel(),

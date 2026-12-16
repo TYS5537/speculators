@@ -135,6 +135,89 @@ def test_teacher_is_independent_of_pca_and_escape():
     assert not torch.equal(a["speczip_teacher"], b["speczip_teacher"])
 
 
+def test_legacy_teacher_codebook_keeps_original_fingerprint():
+    # Fixture encoded by commit 65a9681, before the teacher option was added.
+    codec = SpecZipCodec(
+        (2, 2),
+        torch.tensor([2.0, 3.0]),
+        torch.eye(2),
+        torch.tensor([5, 3]),
+        torch.tensor([0.5, 1.0]),
+        torch.empty(0, dtype=torch.int64),
+        0.0,
+        4.0,
+    )
+    assert bytes(codec.codec_id.tolist()).hex() == (
+        "a00251a588681d6b2d10470d2d32ae349f18bfacf73912d31665a27f4c5ecac5"
+    )
+
+
+def test_fp8_teacher_only_changes_supervision(tmp_path):
+    hs = _data(1024)
+    hs[5, 2, 3] = 8192
+    hs[0, -1] = 0
+    hs[1, -1] = torch.finfo(torch.bfloat16).max
+    bf16 = _fit(hs)
+    fp8 = _fit(hs, teacher_compression="fp8")
+    assert not torch.equal(fp8.codec_id, bf16.codec_id)
+    raw = _sample(hs)
+    original = bf16.encode(raw)
+    packed = fp8.encode(raw)
+    assert packed["speczip_indices"].tolist() == [5]
+    for key in ("token_ids", "speczip_codes", "speczip_rows", "speczip_indices"):
+        assert torch.equal(original[key], packed[key])
+    for codec, wrong in ((bf16, packed), (fp8, original)):
+        with pytest.raises(ValueError, match="codebook ID"):
+            codec.decode(wrong)
+    fp8.save(tmp_path / "speczip.safetensors")
+    save_file(packed, tmp_path / "hs_0.safetensors")
+    reader = SpecZipCodec.load(tmp_path / "speczip.safetensors")
+    assert reader.teacher_compression == "fp8"
+    out = reader.decode(load_file(tmp_path / "hs_0.safetensors"))["hidden_states"]
+    assert torch.equal(out[:, :-1], bf16.decode(original)["hidden_states"][:, :-1])
+    assert torch.equal(out[:2, -1], hs[:2, -1])
+    teacher = hs[2:, -1].float()
+    error = (out[2:, -1].float() - teacher).square().mean()
+    assert 0 < error / teacher.square().mean() < 0.002
+    for part in (hs[:0], hs[:1], hs[5:6]):
+        assert (
+            reader.decode(reader.encode(_sample(part)))["hidden_states"].shape
+            == part.shape
+        )
+
+
+def test_teacher_mode_and_scale_validation():
+    hs = _data(32)
+    with pytest.raises(ValueError, match="teacher_compression"):
+        _fit(hs, teacher_compression="unknown")
+    codec = _fit(hs, teacher_compression="fp8")
+    packed = codec.encode(_sample(hs))
+    scales = packed.pop("speczip_teacher_scales")
+    with pytest.raises(ValueError, match="teacher scales"):
+        codec.decode(packed)
+    for invalid in (
+        scales.unsqueeze(-1),
+        scales.bfloat16(),
+        scales * 0,
+        -scales,
+        scales * torch.nan,
+        scales * torch.inf,
+    ):
+        with pytest.raises(ValueError, match="teacher scales"):
+            codec.decode({**packed, "speczip_teacher_scales": invalid})
+    packed["speczip_teacher_scales"] = scales
+    with pytest.raises(ValueError, match="speczip_teacher"):
+        codec.decode({**packed, "speczip_teacher": hs[:, -1]})
+    packed["speczip_teacher"][0, 0] = torch.nan
+    with pytest.raises(ValueError, match="Non-finite"):
+        codec.decode(packed)
+    original = _fit(hs)
+    with pytest.raises(ValueError, match="Unexpected teacher scales"):
+        original.decode(
+            {**original.encode(_sample(hs)), "speczip_teacher_scales": scales}
+        )
+
+
 @pytest.mark.parametrize("ratio", [0, 1, float("nan"), float("inf"), 2000])
 def test_invalid_budget(ratio):
     with pytest.raises(ValueError, match="ratio"):

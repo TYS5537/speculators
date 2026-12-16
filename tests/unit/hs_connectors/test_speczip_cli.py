@@ -51,6 +51,9 @@ def test_convert_preserves_teacher_and_reports_actual_sizes(source, tmp_path, ca
     assert summary["output_bytes"] == sum(p.stat().st_size for p in dest.iterdir())
     assert summary["total_ratio"] == summary["input_bytes"] / summary["output_bytes"]
     assert summary["auxiliary_ratio"] == pytest.approx(8)
+    assert summary["teacher_compression"] == "bf16"
+    assert summary["teacher_bytes"] == 256 * 16 * 2
+    assert summary["teacher_ratio"] == 1
     for name, contents in original.items():
         assert (source / name).read_bytes() == contents
         decoded = codec.decode(load_file(dest / name))
@@ -59,6 +62,40 @@ def test_convert_preserves_teacher_and_reports_actual_sizes(source, tmp_path, ca
         hs = decoded["hidden_states"]
         assert hs.shape == sample["hidden_states"].shape
         assert torch.equal(hs[:, -1], sample["hidden_states"][:, -1])
+
+
+def test_fp8_fit_only_and_resume_include_scale_bytes(source, tmp_path, capsys):
+    dest = tmp_path / "fp8"
+    _run(source, dest, "--fit-only", "--teacher-compression", "fp8")
+    assert json.loads(capsys.readouterr().out)["teacher_compression"] == "fp8"
+    _run(source, dest, "--resume")
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["teacher_bytes"] == 256 * (16 + 4)
+    assert summary["teacher_ratio"] == pytest.approx(32 / 20)
+    packed = load_file(dest / "hs_3.safetensors")
+    assert packed["speczip_teacher"].dtype == torch.float8_e4m3fn
+    assert packed["speczip_teacher_scales"].shape == (128, 1)
+    with pytest.raises(ValueError, match="teacher-compression"):
+        _run(source, dest, "--resume", "--teacher-compression", "bf16")
+
+
+def test_reuse_codec_with_teacher_override(source, tmp_path, capsys):
+    original, dest = tmp_path / "raw", tmp_path / "fp8"
+    _run(source, original, "--fit-only")
+    path = original / "speczip.safetensors"
+    args = ["--codec", str(path), "--teacher-compression", "fp8"]
+    _run(source, dest, *args)
+    raw = SpecZipCodec.load(path)
+    fp8 = SpecZipCodec.load(dest / "speczip.safetensors")
+    assert raw.teacher_compression == "bf16"
+    assert fp8.teacher_compression == "fp8"
+    assert not torch.equal(raw.codec_id, fp8.codec_id)
+    assert torch.equal(raw.basis, fp8.basis)
+    capsys.readouterr()
+    _run(source, dest, "--resume", *args)
+    assert json.loads(capsys.readouterr().out)["skipped"] == 2
+    with pytest.raises(ValueError, match="--codec does not match"):
+        _run(source, dest, "--resume", "--codec", str(path))
 
 
 def test_calibration_stream_restarts_and_caps_tokens(source):

@@ -12,7 +12,7 @@ The filesystem backend enables the transfer of hidden states between vLLM and Sp
 
 ### SpecZip
 
-The `speczip` training backend compresses auxiliary layers with a shared PCA basis, reverse water-filling and packed scalar codes. It preserves the final BF16 teacher slot and token IDs. Calibrate with `scripts/speczip.py` before training. A complete cache consists of `speczip.safetensors` and one `hs_<index>.safetensors` file per sample. See the [SpecZip guide](../docs/user_guide/hs_compression.md) for conversion, offline training and online caching.
+The `speczip` training backend compresses auxiliary layers with a shared PCA basis, reverse water-filling and packed scalar codes. It preserves token IDs and stores the teacher in BF16 by default. Calibrate with `scripts/speczip.py` before training. Add `--teacher-compression fp8` for independent per-token FP8 teacher quantization. The loader reads the mode from the codebook and restores BF16 tensors. A complete cache consists of `speczip.safetensors` and one `hs_<index>.safetensors` file per sample. See the [SpecZip guide](../docs/user_guide/hs_compression.md) for conversion, offline training and online caching.
 
 ### Mooncake
 

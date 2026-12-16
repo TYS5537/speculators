@@ -1,6 +1,6 @@
 # LEAGLE 与 DSpark 的 HS 压缩方案
 
-`speczip` 后端已经接入 [LEAGLE](algorithms/leagle.md) 和 [DSpark](algorithms/dspark.md)。它对辅助层做有损压缩，逐位保留最后一层 BF16 Teacher HS 和 token ID。两个模型可以共用缓存。真实训练的接受长度和吞吐仍需分别测量。
+`speczip` 后端已经接入 [LEAGLE](algorithms/leagle.md) 和 [DSpark](algorithms/dspark.md)。辅助层使用 PCA–RWF，最后一层 Teacher HS 默认原样保留 BF16，也可单独使用 FP8 有损量化。两种模式均保留原始 token ID。两个模型可以共用缓存。真实训练的接受长度和吞吐仍需分别测量。
 
 ## 从 BF16 缓存开始
 
@@ -23,6 +23,19 @@ python scripts/speczip.py --input-dir ./cache/bf16 --output-dir ./cache/all16 \
 # 仅在上述转码中断时运行
 python scripts/speczip.py --input-dir ./cache/bf16 --output-dir ./cache/all16 --resume
 ```
+
+### 可选的 Teacher HS 压缩
+
+在校准或转码时传入 `--teacher-compression fp8`。下面的命令复用上面生成的 PCA 码本，单独更改 Teacher 的存储格式。输入仍为原始 BF16 缓存。首次校准时也可以直接使用 `--ratio 16 --teacher-compression fp8`，省去 BF16 Teacher 对照组。
+
+```bash
+python scripts/speczip.py --input-dir ./cache/bf16 --output-dir ./cache/speczip16_fp8 \
+    --codec ./cache/speczip16/speczip.safetensors --teacher-compression fp8
+```
+
+- `bf16` 是新码本的默认值。已有 BF16 码本和缓存可以直接读取。`fp8` 只量化 Teacher，每个 token 的最后一层单独使用 E4M3FN 编码和一个 FP32 缩放值。解码时先用 FP32 乘回缩放值，再转回 BF16。辅助层的位分配、异常行和量化结果不受影响。
+- `--codec` 默认沿用原码本的 Teacher 设置。显式更改模式会生成不同的码本指纹，须使用新的输出目录。`--resume` 不允许更改已有缓存的模式。在线缓存可在 `--fit-only` 时选用相同参数。训练端从码本自动读取模式，继续使用 `--hidden-states-backend speczip`。下方示例中的 `SPECZIP_CACHE` 改为 `./cache/speczip16_fp8` 即可。
+- JSON 输出中的 `teacher_bytes` 和 `teacher_ratio` 已计入缩放值。以宽度 2,560 为例，每个 token 的 Teacher 从 5,120 B 减至 2,564 B。FP8 会改变用于计算损失的监督分布，建议用同一批样本比较 Teacher 的 Top-1 一致率、分布差异和最终接受长度。
 
 ### 用完整缓存训练
 
@@ -51,7 +64,7 @@ SPECZIP_CACHE=./cache/speczip16 OUTPUT_DIR=./output/dspark_sz16 \
 ### 编码细节与边界
 
 - [编解码器](../../hs_connectors/src/hs_connectors/speczip.py)按 [SpecZip 附录 A](https://arxiv.org/html/2611.35534v1)对所有辅助层联合拟合去均值 PCA。FP64 统计量在 CPU 分块累积，码本保存 FP32 均值、保留方向和量化步长。令 `D = 辅助层数 × H`，完整协方差矩阵需要 `8D²` 字节。D 为 12,800 时约为 1.22 GiB，特征分解和工作区还需额外内存。
-- 异常检测由本实现自适应校准。取校准集绝对峰值最大的 8 个坐标，按这些坐标的向量范数设阈值。超过阈值的行不参与 PCA，按 BF16 保存。`--escape-fraction 0` 关闭异常分流。实际比例随数据变化。
+- 异常检测由本实现自适应校准。取校准集绝对峰值最大的 8 个坐标，按这些坐标的向量范数设阈值。超过阈值的辅助层行不参与 PCA，按 BF16 保存。Teacher 始终按所选模式处理。`--escape-fraction 0` 关闭异常分流。实际比例随数据变化。
 - [反向注水和打包](../../hs_connectors/src/hs_connectors/speczip_bits.py)先预留校准集异常行及其索引开销，然后按每多一位可降低的估计方差分配 0 至 8 位。每个保留方向在 ±3σ 上做均匀量化，解码取区间中点。普通 token 使用定长字节串，不保存逐 token scale。
 - 校准始终使用 CPU。`--device cuda` 可选择在可用的 CUDA 设备上转码，训练侧当前在 CPU 解码后再交给原有数据管线。尚未实现论文的可选首层投影和异步 GPU 解码。
 - 文件内嵌码本指纹。读取时检查指纹、类型、形状和异常行索引。原始 HS 不包含层语义，维度相同的不同模型或层序无法自动区分。请按目标权重、层序、数据与样本索引映射隔离缓存。
@@ -96,7 +109,7 @@ SPECZIP_CACHE=./cache/speczip16 OUTPUT_DIR=./output/dspark_sz16 \
 ## 4. 实验与验收
 
 1. **先验证文件缓存。** [LEAGLE](../../examples/train/leagle_qwen3_4b_700k/train.sh#L67) 和 [DSpark](../../examples/train/qwen3_4b_bestarch/train_dspark.sh#L43) 的训练脚本默认生成后删除。离线实验用独立目录，显式统一 `--hidden-states-path`。首轮 `--on-missing generate --on-generate cache`，缓存覆盖全部评测行后，复用轮改为 `--on-missing raise`。计入一次性生成成本，避免把重新提取混入读取吞吐。
-2. **先测数据正确性。** 校准集与评估集分离，记录模型与校准参数哈希。比对新生成和缓存命中两条路径、token ID、层序、Teacher 位模式、样本裁剪、文档边界和两种时间对齐。压缩缓存复用[离线校验](../../src/speculators/data_generation/offline.py)和[缓存读取](../../hs_connectors/src/hs_connectors/transfer.py#L300)。
+2. **先测数据正确性。** 校准集与评估集分离，记录模型与校准参数哈希。比对新生成和缓存命中两条路径、token ID、层序、Teacher 还原值、样本裁剪、文档边界和两种时间对齐。压缩缓存复用[离线校验](../../src/speculators/data_generation/offline.py)和[缓存读取](../../hs_connectors/src/hs_connectors/transfer.py#L300)。
 3. **再测训练质量。** 每个架构单独固定初始化、数据顺序、训练 token 预算、噪声、锚点和推理设置。用压缩缓存训练后，用完整目标 HS 推理。主指标为同架构平均接受长度相对 BF16 的比值，同时报告各步或各块位置结果和多种子的波动。不能用 DFlash 或 EAGLE-3 的数字代替。
 4. **最后测系统收益。** 记录磁盘总字节、每 token 字节、命中率、读取及解码耗时、NPU 峰值显存、训练 tokens/s 和多轮总时间。启动 vLLM 时传入 `--provenance-dir`，保留命令、补丁、模型哈希及校准配置。
 
@@ -111,6 +124,6 @@ SPECZIP_CACHE=./cache/speczip16 OUTPUT_DIR=./output/dspark_sz16 \
 | 16×         | BF16                |        6,720 |      6.72 |      4.57× |
 | 32×         | BF16                |        5,920 |      5.92 |      5.19× |
 | 16×         | 假设无损压到 1.324× |     约 5,467 |      5.47 |      5.62× |
-| 16×         | FP8 理想 2×，有损   |        4,160 |      4.16 |      7.38× |
+| 16×         | FP8 含缩放值，有损  |        4,164 |     4.164 |      7.38× |
 
 1.324× 来自 [SplitZip 表 2](https://arxiv.org/html/2605.01708v4) 的 Qwen3-32B BF16 KV 实验。这里只作容量分析，Qwen3-4B Teacher HS 的可压缩性和 NPU 解码性能需要独立测量。

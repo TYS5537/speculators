@@ -22,11 +22,21 @@ from speculators.train.config.schema import TrainConfig
 from speculators.train.legacy_cli import parse_train_args
 
 
+@pytest.fixture(params=["bf16", "fp8"])
+def teacher_compression(request):
+    return request.param
+
+
 @pytest.fixture
-def sample(tmp_path):
+def sample(tmp_path, teacher_compression):
     data = torch.randn(96, 3, 8, generator=torch.Generator().manual_seed(42))
     data = data.bfloat16()
-    codec = SpecZipCodec.fit(lambda: [data], ratio=8, escape_fraction=0.0)
+    codec = SpecZipCodec.fit(
+        lambda: [data],
+        ratio=8,
+        escape_fraction=0.0,
+        teacher_compression=teacher_compression,
+    )
     codec.save(tmp_path / "speczip.safetensors")
     return {"hidden_states": data[:8], "token_ids": torch.arange(8)}
 
@@ -130,16 +140,24 @@ def _online_dataset(tmp_path, sample, monkeypatch, on_generate="cache"):
 
 @pytest.mark.parametrize("action", ["cache", "delete"])
 def test_arrow_generation_uses_decoded_hs_from_the_first_step(
-    tmp_path, sample, monkeypatch, action
+    tmp_path, sample, monkeypatch, action, teacher_compression
 ):
     dataset, handle = _online_dataset(tmp_path, sample, monkeypatch, action)
     first = dataset[0]
     assert not handle.exists()
     assert not dataset.transfer._pending
     assert torch.equal(first["input_ids"], sample["token_ids"])
-    assert torch.equal(
-        first["verifier_last_hidden_states"], sample["hidden_states"][:, -1]
-    )
+    teacher = sample["hidden_states"][:, -1]
+    if teacher_compression == "fp8":
+        fp8_max = torch.finfo(torch.float8_e4m3fn).max
+        scales = teacher.float().abs().amax(dim=1, keepdim=True) / fp8_max
+        quantized = (teacher.float() / scales).to(torch.float8_e4m3fn)
+        restored = (quantized.float() * scales).bfloat16()
+        assert not torch.equal(restored, teacher)
+    else:
+        restored = teacher
+    assert first["verifier_last_hidden_states"].dtype == torch.bfloat16
+    assert torch.equal(first["verifier_last_hidden_states"], restored)
     assert first["loss_mask"].tolist() == [0, 0, 1, 1, 1, 1, 1, 1]
     assert first["hidden_states"].shape == (8, 16)
     assert not torch.equal(
@@ -153,6 +171,14 @@ def test_arrow_generation_uses_decoded_hs_from_the_first_step(
         packed = load_file(cached)
         assert "speczip_codes" in packed
         assert "hidden_states" not in packed
+        if teacher_compression == "fp8":
+            assert packed["speczip_teacher"].dtype == torch.float8_e4m3fn
+            assert packed["speczip_teacher_scales"].dtype == torch.float32
+            assert torch.equal(packed["speczip_teacher_scales"], scales)
+            assert torch.equal(packed["speczip_teacher"].float(), quantized.float())
+        else:
+            assert "speczip_teacher_scales" not in packed
+            assert packed["speczip_teacher"].dtype == torch.bfloat16
         dataset.on_missing = "raise"
         second = dataset[0]
         for key, tensor in first.items():
@@ -186,7 +212,7 @@ def test_write_failure_keeps_source_and_removes_partial_cache(
     assert not (tmp_path / "hs_0.safetensors").exists()
 
 
-@pytest.mark.parametrize("changed", ["token_ids", "hidden_states"])
+@pytest.mark.parametrize("changed", ["token_ids", "hidden_states", "teacher", "scale"])
 def test_overlapping_workers_cannot_replace_a_conflicting_row(
     tmp_path, sample, changed
 ):
@@ -194,7 +220,14 @@ def test_overlapping_workers_cannot_replace_a_conflicting_row(
     transfers = [SpecZipTransfer(tmp_path) for _ in handles]
     for idx, (handle, transfer) in enumerate(zip(handles, transfers, strict=True)):
         if idx == 2:
-            sample[changed] += 1
+            # Flipping signs changes FP8 codes only. Doubling magnitudes
+            # changes the per-token scales alone for this nonzero sample.
+            if changed == "teacher":
+                sample["hidden_states"][:, -1].neg_()
+            elif changed == "scale":
+                sample["hidden_states"][:, -1].mul_(2)
+            else:
+                sample[changed] += 1
         save_file(sample, handle)
         transfer.get_generated(handle)
     transfers[0].cache(handles[0], 1)
