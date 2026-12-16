@@ -6,9 +6,11 @@ import shutil
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
+from hs_connectors.speczip import SpecZipCodec
 from safetensors.torch import save_file
 
 from speculators.data_generation import offline_runner
@@ -103,6 +105,67 @@ def test_corrupt_safetensors_are_quarantined_not_deleted(offline, tmp_path):
     )
     quarantined = next(tmp_path.glob("*.invalid-*"))
     assert quarantined.read_bytes() == b"incomplete safetensors"
+
+
+@pytest.fixture
+def speczip_cache(tmp_path):
+    states = torch.arange(48, dtype=torch.bfloat16).reshape(4, 3, 4)
+    codec = SpecZipCodec.fit(lambda: [states], escape_fraction=0)
+    codec.save(tmp_path / "speczip.safetensors")
+    for index in range(2):
+        save_file(codec.encode(_payload()), tmp_path / f"hs_{index}.safetensors")
+    return tmp_path
+
+
+def test_speczip_validation_decodes_with_one_shared_codebook(offline, speczip_cache):
+    dataset = [{"input_ids": torch.tensor([1, 2])}] * 2
+    with patch.object(SpecZipCodec, "load", wraps=SpecZipCodec.load) as load:
+        validate = partial(
+            offline.validate_existing_hidden_states, speczip_cache, dataset
+        )
+        assert validate([]) == []
+        load.assert_not_called()
+        assert validate([0, 1]) == [0, 1]
+        load.assert_called_once_with(speczip_cache / "speczip.safetensors")
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_speczip_codebook_errors_preserve_packed_rows(offline, speczip_cache, missing):
+    codebook = speczip_cache / "speczip.safetensors"
+    if missing:
+        codebook.unlink()
+    else:
+        SpecZipCodec.fit(lambda: [_payload()["hidden_states"]], ratio=8).save(codebook)
+    row = speczip_cache / "hs_0.safetensors"
+    before = row.read_bytes()
+    with pytest.raises((FileNotFoundError, ValueError), match="speczip|SpecZip"):
+        offline.validate_existing_hidden_states(
+            speczip_cache, [{"input_ids": torch.tensor([1, 2])}], [0]
+        )
+    assert row.read_bytes() == before
+    assert not list(speczip_cache.glob("*.invalid-*"))
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+@pytest.mark.parametrize("missing", [True, False])
+def test_generation_rejects_speczip_cache_before_resume(speczip_cache, legacy, missing):
+    if missing:
+        (speczip_cache / "speczip.safetensors").unlink()
+    args = SimpleNamespace(output=speczip_cache, validate_outputs=not missing)
+    with pytest.raises(ValueError, match=r"separate raw .*scripts/speczip\.py"):
+        asyncio.run(offline_runner.run_generation(args, [{}] * 3, legacy=legacy))
+    assert not list(speczip_cache.glob("*.invalid-*"))
+
+
+def test_publication_rechecks_speczip_marker(speczip_cache):
+    source = speczip_cache / "response.safetensors"
+    save_file(_payload(), source)
+    target = speczip_cache / "hs_0.safetensors"
+    before = target.read_bytes()
+    with pytest.raises(ValueError, match="SpecZip"):
+        offline_runner.publish_hidden_states(str(source), target)
+    assert source.is_file()
+    assert target.read_bytes() == before
 
 
 def _worker(source, moves, monkeypatch, *, interrupt_copy=False):

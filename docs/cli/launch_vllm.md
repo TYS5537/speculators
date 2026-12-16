@@ -19,7 +19,7 @@ python scripts/launch_vllm.py train Qwen/Qwen3-4B \
 
 ### Speculators Arguments
 
-- **`--hidden-states-backend`** defaults to `file`. The available backends depend on the installed `hs_connectors` package and target integration. Use the same backend on the [training side](train.md).
+- **`--hidden-states-backend`** defaults to `file`. The available backends depend on the installed `hs_connectors` package and target integration. For [SpecZip](../user_guide/hs_compression.md), both `file` and `speczip` launch a regular BF16 file producer. Enable `speczip` on the [training side](train.md) to compress new responses, or transcode the raw files offline. Include the last teacher layer.
 
 - **`--hidden-states-path`** (str, default: `/tmp/hidden_states`) The directory to initially cache hidden states to. Note: hidden states may then be moved or deleted by training/offline data generation.
 

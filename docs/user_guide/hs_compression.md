@@ -1,8 +1,60 @@
 # LEAGLE 与 DSpark 的 HS 压缩方案
 
-分支 `hs_compression` 从 `looped_eagle` 的 `2dc967a` 分出，在 Qwen3-4B 上验证两套训练配方。**复用同一套原始 HS 和编解码接口，按架构分别选择压缩率。** 这是适配计划，尚未实现新后端或跑训练。
+`speczip` 后端已经接入 [LEAGLE](algorithms/leagle.md) 和 [DSpark](algorithms/dspark.md)。它对辅助层做有损压缩，逐位保留最后一层 BF16 Teacher HS 和 token ID。两个模型可以共用缓存。真实训练的接受长度和吞吐仍需分别测量。
 
-配套指南见 [LEAGLE](algorithms/leagle.md) 和 [DSpark](algorithms/dspark.md)。
+## 从 BF16 缓存开始
+
+使用仓库根目录的训练环境，安装本地 `hs_connectors` 和 `speculators`。按[训练教程](tutorials/train.md)提取包含最后一层的原始 BF16 文件，每个 `hs_<index>.safetensors` 包含 `token_ids[T]` 和 `hidden_states[T, 辅助层数 + 1, H]`。输入是未移位的逐 token HS。输出目录必须支持硬链接，并与原始缓存分开。
+
+```bash
+python scripts/speczip.py --input-dir ./cache/bf16 --output-dir ./cache/speczip16 \
+    --ratio 16 --calibration-tokens 131072 --escape-fraction 0.0012
+```
+
+[转码脚本](../../scripts/speczip.py)按固定种子打乱文件顺序，最多取指定数量的 token 校准，然后按原文件名写出压缩结果。原始文件保持不变。输出目录包含共享码本 `speczip.safetensors` 和压缩后的 `hs_<index>.safetensors`。请一起复制或移动。参数 `--ratio` 指定辅助层目标倍率。输出 JSON 中，`auxiliary_ratio` 只计算辅助层编码、异常行和索引，`cache_ratio` 包含 Teacher、token ID 和文件头，`total_ratio` 还计入共享码本。
+
+如果输入目录混有验证集，请用独立的训练子集拟合码本，再将同一码本用于完整数据。断点续跑时，脚本会用 SHA-256 校验已写入的文件及其来源。
+
+```bash
+python scripts/speczip.py --input-dir ./cache/calibration_train --output-dir ./cache/fit16 \
+    --fit-only --ratio 16
+python scripts/speczip.py --input-dir ./cache/bf16 --output-dir ./cache/all16 \
+    --codec ./cache/fit16/speczip.safetensors
+# 仅在上述转码中断时运行
+python scripts/speczip.py --input-dir ./cache/bf16 --output-dir ./cache/all16 --resume
+```
+
+### 用完整缓存训练
+
+两套 Qwen3-4B 示例使用相同的 NPU，分开运行。模型和 Arrow 数据路径须与生成缓存时一致。对 LEAGLE 续训也要传入相同的 `SPECZIP_CACHE`。
+
+```bash
+SPECZIP_CACHE=./cache/speczip16 OUTPUT_DIR=./output/leagle_sz16 \
+    bash examples/train/leagle_qwen3_4b_700k/train.sh
+
+SPECZIP_CACHE=./cache/speczip16 OUTPUT_DIR=./output/dspark_sz16 \
+    bash examples/train/qwen3_4b_bestarch/train_dspark.sh
+```
+
+设置 `SPECZIP_CACHE` 后，示例跳过在线服务探测，等价于为训练命令添加以下参数。缺失行会报错。未设置时保持原有的在线流程。
+
+```bash
+--hidden-states-backend speczip --hidden-states-path ./cache/speczip16 --on-missing raise
+```
+
+### 边训练边缓存
+
+已有校准码本时，也可以只做 `--fit-only`，然后在训练 CLI 中使用 `--hidden-states-backend speczip --hidden-states-path ./cache/fit16 --on-missing generate --on-generate cache`。vLLM 仍以 `file` 后端在共享目录中生成原始 BF16 临时文件。按[训练教程](tutorials/train.md)启动服务并传入 `--provenance-dir`。训练端压缩后立即解码，第一轮和后续缓存命中使用相同的训练输入。`--on-generate delete` 也会往返编解码，但不会保存压缩文件。
+
+`--resume` 只适用于转码脚本生成的缓存。不要将原始离线生成命令的输出指向压缩目录。当前支持 Arrow 数据和共享文件系统，未接入 HTTP、Mooncake、DSV4 专用流程或 `--legacy-data`。
+
+### 编码细节与边界
+
+- [编解码器](../../hs_connectors/src/hs_connectors/speczip.py)按 [SpecZip 附录 A](https://arxiv.org/html/2611.35534v1)对所有辅助层联合拟合去均值 PCA。FP64 统计量在 CPU 分块累积，码本保存 FP32 均值、保留方向和量化步长。令 `D = 辅助层数 × H`，完整协方差矩阵需要 `8D²` 字节。D 为 12,800 时约为 1.22 GiB，特征分解和工作区还需额外内存。
+- 异常检测由本实现自适应校准。取校准集绝对峰值最大的 8 个坐标，按这些坐标的向量范数设阈值。超过阈值的行不参与 PCA，按 BF16 保存。`--escape-fraction 0` 关闭异常分流。实际比例随数据变化。
+- [反向注水和打包](../../hs_connectors/src/hs_connectors/speczip_bits.py)先预留校准集异常行及其索引开销，然后按每多一位可降低的估计方差分配 0 至 8 位。每个保留方向在 ±3σ 上做均匀量化，解码取区间中点。普通 token 使用定长字节串，不保存逐 token scale。
+- 校准始终使用 CPU。`--device cuda` 可选择在可用的 CUDA 设备上转码，训练侧当前在 CPU 解码后再交给原有数据管线。尚未实现论文的可选首层投影和异步 GPU 解码。
+- 文件内嵌码本指纹。读取时检查指纹、类型、形状和异常行索引。原始 HS 不包含层语义，维度相同的不同模型或层序无法自动区分。请按目标权重、层序、数据与样本索引映射隔离缓存。
 
 ## 1. 共用的数据和各自的对齐方式
 
@@ -39,16 +91,12 @@
 
 ## 3. 缓存接入
 
-LEAGLE 训练默认从 `$OUTPUT_DIR/hidden_states` 取缓存，DSpark 文件后端默认从 `$DATA_PATH/hidden_states` 取缓存。复用时给两个训练进程指定同一份已校验的缓存，每种编码与校准版本使用独立目录，模型输出目录仍分开。两个脚本都有 vLLM 服务探测，完全离线时需要直接调用训练 CLI 或让脚本按需探测。
-
-[FileTransfer.cache](../../hs_connectors/src/hs_connectors/transfer.py#L160) 直接移动生成的文件。[离线生成入口](../../src/speculators/data_generation/offline_runner.py#L46) 则直接移动或重写文件，绕过训练端 Transfer。首轮建议从同一批 BF16 文件独立转码，排除重复生成的差异。通过验证后再把编码放进生成端，避免全量 BF16 中间文件。
-
-文件缓存与在线 HTTP 服务分开评估。[Qwen HTTP 后端](../../hs_connectors/src/hs_connectors/transfer.py) 要求生成后删除，不能直接开启缓存保留。
+压缩发生在[转码脚本](../../scripts/speczip.py)或[训练端 SpecZipTransfer](../../hs_connectors/src/hs_connectors/transfer.py#L300)中。[离线生成入口](../../src/speculators/data_generation/offline_runner.py#L70)继续输出原始文件。在线模式减少持久化缓存占用，vLLM 到训练端仍传输完整 BF16。与 HTTP 服务的传输性能分开评估。
 
 ## 4. 实验与验收
 
-1. **先验证文件缓存。** [LEAGLE](../../examples/train/leagle_qwen3_4b_700k/train.sh#L149) 和 [DSpark](../../examples/train/qwen3_4b_bestarch/train_dspark.sh#L97) 的新训练脚本都指定生成后删除。离线实验用独立目录，显式统一 `--hidden-states-path`。首轮 `--on-missing generate --on-generate cache`，缓存覆盖全部评测行后，复用轮改为 `--on-missing raise`。计入一次性生成成本，避免把重新提取混入读取吞吐。
-2. **先测数据正确性。** 校准集与评估集分离，记录模型与校准参数哈希。比对新生成和缓存命中两条路径、token ID、层序、Teacher 位模式、样本裁剪、文档边界和两种时间对齐。压缩格式须同步适配[离线校验](../../src/speculators/data_generation/offline.py)和[缓存读取](../../hs_connectors/src/hs_connectors/transfer.py#L225)。
+1. **先验证文件缓存。** [LEAGLE](../../examples/train/leagle_qwen3_4b_700k/train.sh#L67) 和 [DSpark](../../examples/train/qwen3_4b_bestarch/train_dspark.sh#L43) 的训练脚本默认生成后删除。离线实验用独立目录，显式统一 `--hidden-states-path`。首轮 `--on-missing generate --on-generate cache`，缓存覆盖全部评测行后，复用轮改为 `--on-missing raise`。计入一次性生成成本，避免把重新提取混入读取吞吐。
+2. **先测数据正确性。** 校准集与评估集分离，记录模型与校准参数哈希。比对新生成和缓存命中两条路径、token ID、层序、Teacher 位模式、样本裁剪、文档边界和两种时间对齐。压缩缓存复用[离线校验](../../src/speculators/data_generation/offline.py)和[缓存读取](../../hs_connectors/src/hs_connectors/transfer.py#L300)。
 3. **再测训练质量。** 每个架构单独固定初始化、数据顺序、训练 token 预算、噪声、锚点和推理设置。用压缩缓存训练后，用完整目标 HS 推理。主指标为同架构平均接受长度相对 BF16 的比值，同时报告各步或各块位置结果和多种子的波动。不能用 DFlash 或 EAGLE-3 的数字代替。
 4. **最后测系统收益。** 记录磁盘总字节、每 token 字节、命中率、读取及解码耗时、NPU 峰值显存、训练 tokens/s 和多轮总时间。启动 vLLM 时传入 `--provenance-dir`，保留命令、补丁、模型哈希及校准配置。
 

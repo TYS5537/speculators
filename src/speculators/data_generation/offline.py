@@ -112,12 +112,17 @@ def validate_existing_hidden_states(output_path: Path, dataset, indices: list[in
 
     The caller supplies only this rank's requested rows, so other ranks and files
     beyond max_samples are never renamed. Quarantined files are ignored by cache
-    discovery and can be inspected or recovered by the user.
+    discovery and can be inspected or recovered by the user. SpecZip caches are
+    read-only here. A codebook error can affect every row and must never cause
+    packed data to be quarantined or regenerated as raw hidden states.
     """
     from safetensors import SafetensorError  # noqa: PLC0415
     from safetensors.torch import load_file  # noqa: PLC0415
 
     valid = []
+    codebook = output_path / "speczip.safetensors"
+    speczip_cache = codebook.exists()
+    codec = None
     for index in indices:
         path = output_path / f"hs_{index}.safetensors"
         item = dataset[index]
@@ -126,9 +131,20 @@ def validate_existing_hidden_states(output_path: Path, dataset, indices: list[in
             isinstance(message.get("content"), list)
             for message in item.get("messages", [])
         )
+        packed = speczip_cache
         try:
-            align_hidden_states(load_file(path), tokens, allow_prefix=allow_prefix)
+            sample = load_file(path)
+            packed = packed or any(key.startswith("speczip_") for key in sample)
+            if packed:
+                if codec is None:
+                    from hs_connectors.speczip import SpecZipCodec  # noqa: PLC0415
+
+                    codec = SpecZipCodec.load(codebook)
+                sample = codec.decode(sample)
+            align_hidden_states(sample, tokens, allow_prefix=allow_prefix)
         except (KeyError, ValueError, RuntimeError, SafetensorError) as exc:
+            if packed:
+                raise
             quarantined = path.with_name(f"{path.name}.invalid-{uuid4().hex}")
             path.rename(quarantined)
             logger.warning(

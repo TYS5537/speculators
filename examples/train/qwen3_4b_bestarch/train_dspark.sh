@@ -15,7 +15,7 @@ export GLOO_SOCKET_IFNAME=lo
 # ============ Configuration ============
 MODEL="../../Qwen3-4B"
 DATA_PATH="../../datasets/open_perfectblend_qwen3_4b_700k"
-OUTPUT_DIR="./output/qwen3_4b_bestarch/dspark_custom"
+OUTPUT_DIR="${OUTPUT_DIR:-./output/qwen3_4b_bestarch/dspark_custom}"
 RUN_NAME="dspark_custom"
 VLLM_PORT=8001
 VLLM_ENDPOINT="http://127.0.0.1:${VLLM_PORT}/v1"
@@ -39,6 +39,11 @@ DRAFT_ATTN_IMPL="sdpa"
 MARKOV_RANK=256
 MARKOV_HEAD_TYPE="vanilla"
 LOSS_FN='{"ce": 0.1, "tv": 0.9}'
+SPECZIP_CACHE="${SPECZIP_CACHE:-}"
+HS_ARGS=(--on-missing generate --on-generate delete)
+if [[ -n "$SPECZIP_CACHE" ]]; then
+    HS_ARGS=(--hidden-states-backend speczip --hidden-states-path "$SPECZIP_CACHE" --on-missing raise)
+fi
 
 # ============ Launch ============
 # Fresh-run comparisons: never resume a different optimizer's state.
@@ -56,7 +61,12 @@ if [[ -e "$OUTPUT_DIR/checkpoints" || -e "$OUTPUT_DIR/logs/train.pid" ]]; then
     echo "Run directory already used: $OUTPUT_DIR; choose a new OUTPUT_DIR." >&2
     exit 2
 fi
-if ! curl --noproxy '*' --connect-timeout 2 --max-time 5 -sf \
+if [[ -n "$SPECZIP_CACHE" ]]; then
+    if [[ ! -f "$SPECZIP_CACHE/speczip.safetensors" ]]; then
+        echo "Missing SpecZip codebook in $SPECZIP_CACHE." >&2
+        exit 2
+    fi
+elif ! curl --noproxy '*' --connect-timeout 2 --max-time 5 -sf \
     "${VLLM_ENDPOINT%/}/models" > /dev/null; then
     echo "Target unavailable: start server.sh first ($VLLM_ENDPOINT)." >&2
     exit 2
@@ -94,7 +104,7 @@ nohup env ASCEND_RT_VISIBLE_DEVICES="$TRAIN_NPUS" torchrun \
     --confidence-loss-weighting match-draft --no-confidence-detach-features \
     --first-error-focal-alpha 0.0 --adaptive-loss none \
     --no-ssal-curriculum --ssal-curriculum-start 0.1 --ssal-curriculum-end 0.6 \
-    --on-missing generate --on-generate delete \
+    "${HS_ARGS[@]}" \
     > "$LOG_FILE" 2>&1 &
 
 TRAIN_PID=$!

@@ -1,0 +1,148 @@
+"""Exercise the offline SpecZip workflow on a sparse, indexed BF16 cache."""
+
+import json
+
+import pytest
+import torch
+from hs_connectors.speczip import SpecZipCodec
+from safetensors import safe_open
+from safetensors.torch import load_file, save_file
+
+from scripts import speczip
+
+
+def _write_sample(path, idx, size=128):
+    sample = {
+        "token_ids": torch.arange(idx, idx + size),
+        "hidden_states": torch.randn(
+            size, 3, 16, generator=torch.Generator().manual_seed(idx)
+        ).bfloat16(),
+    }
+    save_file(sample, path / f"hs_{idx}.safetensors")
+
+
+@pytest.fixture
+def source(tmp_path):
+    path = tmp_path / "bf16"
+    path.mkdir()
+    _write_sample(path, 41)
+    _write_sample(path, 3)
+    return path
+
+
+def _run(source, dest, *args):
+    speczip.main(["--input-dir", str(source), "--output-dir", str(dest), *args])
+
+
+def test_convert_preserves_teacher_and_reports_actual_sizes(source, tmp_path, capsys):
+    dest = tmp_path / "cache"
+    original = {path.name: path.read_bytes() for path in source.iterdir()}
+    _run(source, dest, "--ratio", "8", "--escape-fraction", "0")
+    summary = json.loads(capsys.readouterr().out)
+    codec = SpecZipCodec.load(dest / "speczip.safetensors")
+    assert summary["tokens"] == 256
+    assert summary["files"] == 2
+    assert summary["escaped_tokens"] == 0
+    assert summary["skipped"] == 0
+    assert summary["target_ratio"] == 8
+    assert summary["code_bytes_per_ordinary_token"] == 8
+    assert summary["codec_id"] == bytes(codec.codec_id.tolist()).hex()
+    assert summary["input_bytes"] == sum(map(len, original.values()))
+    assert summary["output_bytes"] == sum(p.stat().st_size for p in dest.iterdir())
+    assert summary["total_ratio"] == summary["input_bytes"] / summary["output_bytes"]
+    assert summary["auxiliary_ratio"] == pytest.approx(8)
+    for name, contents in original.items():
+        assert (source / name).read_bytes() == contents
+        decoded = codec.decode(load_file(dest / name))
+        sample = load_file(source / name)
+        assert torch.equal(decoded["token_ids"], sample["token_ids"])
+        hs = decoded["hidden_states"]
+        assert hs.shape == sample["hidden_states"].shape
+        assert torch.equal(hs[:, -1], sample["hidden_states"][:, -1])
+
+
+def test_calibration_stream_restarts_and_caps_tokens(source):
+    _write_sample(source, 9, 300)
+
+    def batches():
+        return list(speczip._calibration_batches(source, [9, 3, 41], 350))
+
+    first = batches()
+    assert [len(x) for x in first] == [256, 44, 50]
+    assert torch.equal(torch.cat(first), torch.cat(batches()))
+    expected = load_file(source / "hs_3.safetensors")["hidden_states"]
+    assert torch.equal(first[-1], expected[:50])
+
+
+def test_fit_only_reuse_and_resume(source, tmp_path, capsys):
+    dest = tmp_path / "train"
+    codec = dest / "speczip.safetensors"
+    _run(source, dest, "--fit-only", "--calibration-tokens", "155")
+    assert list(dest.iterdir()) == [codec]
+    original = codec.read_bytes()
+    _run(source, dest, "--resume")
+    reuse = tmp_path / "eval"
+    _run(source, reuse, "--codec", str(codec))
+    encoded = load_file(dest / "hs_3.safetensors")
+    copy = load_file(reuse / "hs_3.safetensors")
+    assert all(torch.equal(value, copy[key]) for key, value in encoded.items())
+    capsys.readouterr()
+    _write_sample(source, 4)
+    _run(source, dest, "--resume")
+    assert codec.read_bytes() == original
+    assert (dest / "hs_4.safetensors").is_file()
+    assert json.loads(capsys.readouterr().out)["skipped"] == 2
+
+
+@pytest.mark.parametrize("key", ["token_ids", "hidden_states", "speczip_codes"])
+def test_resume_rejects_changed_source_or_encoded_data(key, source, tmp_path):
+    dest = tmp_path / "cache"
+    _run(source, dest)
+    path = (dest if key == "speczip_codes" else source) / "hs_41.safetensors"
+    with safe_open(path, framework="pt") as f:
+        metadata = f.metadata()
+    tensors = {name: value.clone() for name, value in load_file(path).items()}
+    tensors[key][0] += 1
+    save_file(tensors, path, metadata=metadata)
+    _write_sample(source, 0)
+    with pytest.raises(ValueError, match="Stale or corrupt"):
+        _run(source, dest, "--resume")
+    assert not (dest / "hs_0.safetensors").exists()
+
+
+def test_never_replace_an_existing_cache(source, tmp_path):
+    with pytest.raises(SystemExit):
+        _run(source, source)
+    dest = tmp_path / "cache"
+    _run(source, dest, "--fit-only", "--ratio", "4")
+    with pytest.raises(FileExistsError, match="fresh output"):
+        _run(source, dest)
+    other = tmp_path / "other"
+    _run(source, other, "--fit-only", "--ratio", "16")
+    with pytest.raises(ValueError, match="does not match"):
+        _run(source, dest, "--resume", "--codec", str(other / "speczip.safetensors"))
+    with pytest.raises(SystemExit):
+        _run(source, dest, "--resume", "--ratio", "8")
+
+
+def test_partial_write_never_published(source, tmp_path, monkeypatch):
+    dest = tmp_path / "cache"
+
+    def fail(tensors, path, metadata):
+        path.write_bytes(b"partial output")
+        raise OSError("out of space")
+
+    monkeypatch.setattr(speczip, "save_file", fail)
+    with pytest.raises(OSError, match="out of space"):
+        _run(source, dest)
+    assert list(dest.iterdir()) == [dest / "speczip.safetensors"]
+
+
+def test_rejects_non_bf16_cache(source, tmp_path):
+    corrupt = {
+        "hidden_states": torch.zeros(32, 3, 16),
+        "token_ids": torch.arange(32),
+    }
+    save_file(corrupt, source / "hs_3.safetensors")
+    with pytest.raises(ValueError, match="uncompressed BF16"):
+        _run(source, tmp_path / "cache")

@@ -41,6 +41,18 @@ def launch_args(algorithm, **overrides):
     return command[command.index("speculators.train") + 1 :]
 
 
+def test_speczip_cache_disables_online_fetch_for_both_training_recipes():
+    cache = "/cache/auxiliary 16x"
+    for args in (
+        launch_args("leagle", SPECZIP_CACHE=cache),
+        training_arguments("train_dspark.sh", SPECZIP_CACHE=cache),
+    ):
+        config = TrainConfig.resolve(args).flatten()
+        assert config["hidden_states_backend"] == "speczip"
+        assert config["hidden_states_path"] == cache
+        assert config["on_missing"] == "raise"
+
+
 def test_leagle_anchor_budget_reloads_or_overrides_saved_recipe(tmp_path):
     config = TrainConfig.resolve(launch_args("leagle", MODEL="model", MAX_ANCHORS="32"))
     assert config.data.max_anchors == 32

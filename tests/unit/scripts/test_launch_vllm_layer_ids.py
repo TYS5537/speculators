@@ -12,6 +12,24 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
 import launch_vllm  # type: ignore[import-not-found]
 
 
+@pytest.mark.parametrize("layer_ids", [[1, 9], [1, 28, 9], [28]])
+def test_speczip_requires_final_teacher_slot(layer_ids, monkeypatch):
+    monkeypatch.setattr(
+        transformers.AutoConfig,
+        "from_pretrained",
+        classmethod(lambda *_a, **_k: SimpleNamespace(num_hidden_layers=28)),
+    )
+    args = SimpleNamespace(
+        model="target",
+        target_layer_ids=layer_ids,
+        include_last_layer=False,
+        hidden_states_backend="speczip",
+        trust_remote_code=False,
+    )
+    with pytest.raises(ValueError, match="final teacher layer"):
+        launch_vllm._build_train_cmd(args, [])
+
+
 @pytest.mark.parametrize(
     ("num_layers", "extra_args", "ok"),
     [

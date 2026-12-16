@@ -4,17 +4,18 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
-import fcntl
 import os
 import shutil
 import socket
 import time
 from abc import ABC, abstractmethod
+from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
+from uuid import uuid4
 
 import torch
-from safetensors.torch import load_file
+from safetensors.torch import load_file, save_file
 
 from hs_connectors.fp8_utils import SCALES_KEY, dequantize_fp8_tensor
 from hs_connectors.mooncake_store import MooncakeHiddenStatesStore, MooncakeStoreConfig
@@ -22,8 +23,13 @@ from hs_connectors.mooncake_store import MooncakeHiddenStatesStore, MooncakeStor
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from hs_connectors.speczip import SpecZipCodec
+
 
 def wait_for_lock(lock_path: str, timeout: float = 10.0, poll_interval: float = 0.1):
+    # Offline cache conversion never opens vLLM's POSIX producer locks.
+    import fcntl  # noqa: PLC0415
+
     fd = os.open(lock_path, os.O_RDWR)
     try:
         deadline = time.monotonic() + timeout
@@ -289,6 +295,99 @@ class FP8Backend(FileBackend):
                 "shared_storage_path": args.hidden_states_path,
             },
         }
+
+
+class SpecZipTransfer(FileTransfer):
+    """Read packed caches and compress raw vLLM responses on the trainer.
+
+    Each worker decodes the just-encoded response for the first training pass.
+    ArrowDataset validates it before calling cache() or delete() on the handle.
+    """
+
+    strict_errors = True
+
+    def __init__(self, hidden_states_path: Path):
+        super().__init__(hidden_states_path)
+        self._pending: dict[str, dict[str, torch.Tensor]] = {}
+
+    def __reduce__(self):
+        # Spawned workers reopen the shared codec without copying its large basis
+        # or inheriting ownership of any outstanding vLLM request.
+        return type(self), (self.hidden_states_path,)
+
+    @cached_property
+    def _codec(self) -> SpecZipCodec:
+        from hs_connectors.speczip import SpecZipCodec  # noqa: PLC0415
+
+        path = self.hidden_states_path / "speczip.safetensors"
+        if not path.is_file():
+            raise FileNotFoundError(
+                f"Missing SpecZip codec at {path}. Fit it with scripts/speczip.py "
+                "or select a calibrated --hidden-states-path."
+            )
+        return SpecZipCodec.load(path)
+
+    def get_cached(self, file_idx: int) -> dict[str, torch.Tensor] | None:
+        # A missing codec is a configuration error even on the first cache miss.
+        codec = self._codec
+        packed = super().get_cached(file_idx)
+        return None if packed is None else codec.decode(packed)
+
+    def get_generated(self, handle: str) -> dict[str, torch.Tensor]:
+        raw = super().get_generated(handle)
+        if raw is None:
+            raise FileNotFoundError(f"Missing generated BF16 hidden states at {handle}")
+        packed = self._codec.encode(raw)
+        decoded = self._codec.decode(packed)
+        self._pending[handle] = packed
+        return decoded
+
+    def cache(self, handle: str, file_idx: int) -> None:
+        packed = self._pending.pop(handle, None)
+        if packed is None:
+            raise ValueError("SpecZip cache requires a successful get_generated call")
+        target = self.hidden_states_path / f"hs_{file_idx}.safetensors"
+        temporary = target.with_name(f".{target.name}.{uuid4().hex}.tmp")
+        try:
+            save_file(packed, temporary)
+            # Publish only a complete row. Another worker can finish first when
+            # distributed sampling pads the last batch with duplicate indices.
+            try:
+                os.link(temporary, target)
+            except FileExistsError:
+                existing = super().get_cached(file_idx)
+                if (
+                    existing is None
+                    or existing.keys() != packed.keys()
+                    or any(
+                        existing[key].dtype != value.dtype
+                        or not torch.equal(existing[key], value)
+                        for key, value in packed.items()
+                    )
+                ):
+                    raise ValueError(
+                        f"Conflicting SpecZip cache entry at {target}"
+                    ) from None
+        finally:
+            temporary.unlink(missing_ok=True)
+        super().delete(handle)
+
+    def delete(self, handle: str) -> None:
+        # Error cleanup can run even when opening the handle or publishing a
+        # cache entry failed. Leave the source intact for those failures.
+        if self._pending.pop(handle, None) is not None:
+            super().delete(handle)
+
+
+@HiddenStatesBackend.register("speczip")
+class SpecZipBackend(FileBackend):
+    """Shared-filesystem BF16 producer with a calibrated SpecZip training cache."""
+
+    @staticmethod
+    def from_train_args(args: argparse.Namespace, data_path: str) -> SpecZipTransfer:
+        if getattr(args, "legacy_data", False):
+            raise ValueError("SpecZip requires Arrow data. Remove --legacy-data.")
+        return SpecZipTransfer(_training_hidden_states_path(args, data_path))
 
 
 @HiddenStatesBackend.register("http")

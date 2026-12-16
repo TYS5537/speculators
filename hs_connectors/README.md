@@ -10,6 +10,10 @@ The package should be installed alongside Speculators as well as within the same
 
 The filesystem backend enables the transfer of hidden states between vLLM and Speculators on a single node with a shared filesystem. Hidden states are serialized as safetensors files with file-lock synchronization to prevent partial reads. Cached samples are stored by index and can be reused across training runs.
 
+### SpecZip
+
+The `speczip` training backend compresses auxiliary layers with a shared PCA basis, reverse water-filling and packed scalar codes. It preserves the final BF16 teacher slot and token IDs. Calibrate with `scripts/speczip.py` before training. A complete cache consists of `speczip.safetensors` and one `hs_<index>.safetensors` file per sample. See the [SpecZip guide](../docs/user_guide/hs_compression.md) for conversion, offline training and online caching.
+
 ### Mooncake
 
 The Mooncake backend enables multi-node training by transferring hidden states between vLLM and Speculators across nodes over TCP or RDMA, without requiring a shared filesystem. It uses a Mooncake distributed key-value store where each sample is written under a sanitized request ID, with a metadata marker written last to signal that the sample is complete and ready for consumption. This follows a similar pattern to disaggregated prefill and decode.

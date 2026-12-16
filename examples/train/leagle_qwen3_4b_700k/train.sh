@@ -1,5 +1,5 @@
 #!/bin/bash
-# Start the paired server.sh, then run this script from the repository root.
+# Start the paired server.sh or set SPECZIP_CACHE to a complete offline cache.
 set -euo pipefail
 
 # Model, data and training budget
@@ -63,7 +63,11 @@ RUN_NAME="${RUN_NAME:-$DEFAULT_RUN_NAME}"
 CHECKPOINTS="$OUTPUT_DIR/checkpoints"
 LOG_DIR="$OUTPUT_DIR/logs"
 PID_FILE="$LOG_DIR/train.pid"
-HIDDEN_STATES_PATH="$OUTPUT_DIR/hidden_states"
+HIDDEN_STATES_PATH="${SPECZIP_CACHE:-$OUTPUT_DIR/hidden_states}"
+HS_ARGS=(--hidden-states-backend file --on-missing generate --on-generate delete)
+if [[ -n "${SPECZIP_CACHE:-}" ]]; then
+    HS_ARGS=(--hidden-states-backend speczip --on-missing raise)
+fi
 TOKEN_FREQ_PATH="$DATA_PATH/token_freq.pt"
 
 for setting in FSDP_SHARD ACTIVATION_CHECKPOINTING RESUME DRY_RUN CANDIDATE_HEAD CANDIDATE_RERANK CANDIDATE_HEAD_ONLY; do
@@ -120,9 +124,13 @@ if [[ "$DRY_RUN" == 0 ]]; then
     elif [[ -e "$CHECKPOINTS" || -e "$PID_FILE" ]]; then
         fail "Run directory already used: $OUTPUT_DIR; use RESUME=1 or a new OUTPUT_DIR."
     fi
-    curl --noproxy '*' --connect-timeout 2 --max-time 5 -sf "$VLLM_ENDPOINT/models" >/dev/null ||
-        fail "Target unavailable: start the paired server.sh first ($VLLM_ENDPOINT)."
-    mkdir -p "$HIDDEN_STATES_PATH"
+    if [[ -n "${SPECZIP_CACHE:-}" ]]; then
+        [[ -f "$SPECZIP_CACHE/speczip.safetensors" ]] || fail "Missing SpecZip codebook in $SPECZIP_CACHE."
+    else
+        curl --noproxy '*' --connect-timeout 2 --max-time 5 -sf "$VLLM_ENDPOINT/models" >/dev/null ||
+            fail "Target unavailable: start the paired server.sh first ($VLLM_ENDPOINT)."
+        mkdir -p "$HIDDEN_STATES_PATH"
+    fi
     HIDDEN_STATES_PATH="$(cd "$HIDDEN_STATES_PATH" && pwd -P)"
 fi
 
@@ -131,6 +139,7 @@ if [[ "$RESUME" == 1 ]]; then
         --log-freq "$LOG_FREQ" --no-save-best --checkpoint-freq 1
         --save-path "$CHECKPOINTS" --log-dir "$OUTPUT_DIR/tensorboard"
         --vllm-endpoint "$VLLM_ENDPOINT" --hidden-states-path "$HIDDEN_STATES_PATH")
+    if [[ -n "${SPECZIP_CACHE:-}" ]]; then TRAIN_ARGS+=("${HS_ARGS[@]}"); fi
 else
     TRAIN_ARGS=(
         --training-recipe upstream --loss-implementation "${LOSS_IMPLEMENTATION:-legacy}"
@@ -139,14 +148,14 @@ else
         --max-grad-norm "${MAX_GRAD_NORM:-1.0}"
         --scheduler-type "${SCHEDULER_TYPE:-cosine}" --scheduler-warmup-ratio "${WARMUP_RATIO:-0.04}"
         --verifier-name-or-path "$MODEL" --data-path "$DATA_PATH"
-        --hidden-states-backend file --hidden-states-path "$HIDDEN_STATES_PATH"
+        "${HS_ARGS[@]}" --hidden-states-path "$HIDDEN_STATES_PATH"
         --vllm-endpoint "$VLLM_ENDPOINT" --save-path "$CHECKPOINTS"
         --log-dir "$OUTPUT_DIR/tensorboard" --run-name "$RUN_NAME" --no-resume-from-checkpoint --checkpoint-freq 1
         --seed "${SEED:-42}" --epochs "$EPOCHS" --logger "${LOGGER:-tensorboard}" --log-freq "$LOG_FREQ"
         --total-seq-len "$SEQ_LENGTH" --train-data-ratio "${TRAIN_DATA_RATIO:-0.9}"
         --hidden-states-dtype bfloat16 --noise-std "${NOISE_STD:-0.05}"
         --speculator-type leagle --draft-attn-impl sdpa --ttt-step-loss-decay "${TTT_STEP_LOSS_DECAY:-1.0}"
-        --loss-fn "${LOSS_FN:-$DEFAULT_LOSS_FN}" --on-missing generate --on-generate delete
+        --loss-fn "${LOSS_FN:-$DEFAULT_LOSS_FN}"
     )
     if [[ -n "$TTT_STEPS" ]]; then TRAIN_ARGS+=(--ttt-steps "$TTT_STEPS"); fi
     if [[ -n "$DRAFT_MODEL" ]]; then

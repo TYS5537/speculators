@@ -38,7 +38,7 @@ python -m speculators.train --speculator-type dspark \
 
 ### Data Arguments
 
-- **`--hidden-states-backend`** selects the transfer implementation. Use `file` for ordinary safetensors, `fp8` for FP8 files, or the appropriate remote backend (`http` or `mooncake`) for your service. Match the producer and reader. Keep the final teacher slot separate from the auxiliary inputs when comparing [compression strategies](../user_guide/hs_compression.md).
+- **`--hidden-states-backend`** selects the transfer implementation. Use `file` for ordinary safetensors, `fp8` for FP8 files, `speczip` for [PCA–RWF caches](../user_guide/hs_compression.md), or `http` or `mooncake` for a remote service. SpecZip requires a calibrated `speczip.safetensors` in the cache directory and keeps the teacher in BF16. Set `--on-missing raise` for a complete offline cache.
 
 - **`--data-path`** (str, default: `"./data"`) Path to the processed training data directory.
 

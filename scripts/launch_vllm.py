@@ -744,6 +744,13 @@ def _build_train_cmd(args, vllm_args):
         ]
     # Layer id ``num_hidden_layers`` (the final hidden state) is valid: the
     # default above and --include-last-layer both emit it.
+    if args.hidden_states_backend == "speczip" and (
+        target_layer_ids[-1] != num_hidden_layers or len(target_layer_ids) == 1
+    ):
+        raise ValueError(
+            "SpecZip needs auxiliary layers followed by the final teacher layer. "
+            "Pass the auxiliary IDs and --include-last-layer."
+        )
     if (
         min(target_layer_ids) < 0
         or max(target_layer_ids) > num_hidden_layers

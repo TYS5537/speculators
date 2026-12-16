@@ -10,7 +10,7 @@ Use the same target checkpoint for response generation and feature extraction. R
 | Hybrid  | `--on-missing generate --on-generate cache`  | Until the cache is complete | Saves newly generated rows for subsequent epochs                 |
 | Offline | `--on-missing raise`                         | During initial extraction   | Stops on missing rows during training                            |
 
-The Qwen3-4B example scripts use online mode and check target availability at startup. Use the direct CLI below to run offline. Keep separate cache directories for different targets, datasets, layer selections and compression formats. See [hidden-state compression](../hs_compression.md).
+The Qwen3-4B example scripts use online mode by default. Set `SPECZIP_CACHE` to a [complete SpecZip cache](../hs_compression.md) for offline LEAGLE or DSpark training. The direct CLI below also supports offline training. Keep separate cache directories for different targets, datasets, layer selections and compression formats.
 
 ## Step 1. Launch the target service
 

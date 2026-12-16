@@ -13,7 +13,8 @@ test-fast:
 test-drafters:
 	PYTHONPATH=src:hs_connectors/src $(PYTHON) -m pytest --noconftest -p no:cacheprovider -o addopts='' \
 		tests/unit/models/test_leagle*.py tests/unit/models/test_dspark*.py \
-		tests/unit/hs_connectors/test_fp8*.py
+		tests/unit/hs_connectors/test_fp8*.py tests/unit/hs_connectors/test_speczip*.py \
+		tests/integration/models/test_model_forward.py::test_speczip_training_step_cpu
 
 # Lightweight gate: no training dependencies, no new or growing lint debt.
 lint:

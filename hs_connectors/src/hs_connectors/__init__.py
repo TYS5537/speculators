@@ -8,6 +8,8 @@ from hs_connectors.transfer import (
     HttpBackend,
     MooncakeBackend,
     MooncakeTransfer,
+    SpecZipBackend,
+    SpecZipTransfer,
 )
 
 __all__ = [
@@ -20,6 +22,8 @@ __all__ = [
     "HttpBackend",
     "MooncakeBackend",
     "MooncakeTransfer",
+    "SpecZipBackend",
+    "SpecZipTransfer",
 ]
 
 try:

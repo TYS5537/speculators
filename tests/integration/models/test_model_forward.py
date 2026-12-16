@@ -11,7 +11,11 @@ from typing import Any
 
 import pytest
 import torch
+from hs_connectors.speczip import SpecZipCodec
 
+from speculators.losses import resolve_loss_config
+from speculators.losses.eager import tv_loss
+from speculators.models.eagle3.data import shift_batch
 from tests.conftest import requires_cuda
 from tests.integration.conftest import (
     HIDDEN_SIZE,
@@ -126,6 +130,40 @@ def draft_vocab_model(request):
 # ---------------------------------------------------------------------------
 # Shared tests
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("spec", ALL_SPECS)
+def test_speczip_training_step_cpu(spec):
+    """Round-trip a held-out sequence before alignment, collation and loss."""
+    rng = torch.Generator().manual_seed(32)
+    data = torch.randn(
+        512, HIDDEN_MULTIPLIER + 1, HIDDEN_SIZE, dtype=torch.bfloat16, generator=rng
+    )
+    codec = SpecZipCodec.fit(lambda: [data[:400]], ratio=16)
+    sample = _make_samples([48])[0]
+    raw = {"token_ids": sample["input_ids"], "hidden_states": data[400:448]}
+    restored = codec.decode(codec.encode(raw))["hidden_states"]
+    sample["hidden_states"] = restored[:, :-1].flatten(1)
+    sample["verifier_last_hidden_states"] = restored[:, -1]
+    batch = make_batch(
+        samples=[sample],
+        max_len=48,
+        hidden_size=HIDDEN_SIZE,
+        preprocess=shift_batch if spec.name == "leagle" else None,
+        device="cpu",
+    )
+    model = spec.factory(device="cpu", draft_attn_impl="sdpa")
+    _, loss, _ = model(
+        **batch,
+        **spec.forward_kwargs,
+        loss_config=resolve_loss_config('{"ce": 0.1, "tv": 0.9}', "eager"),
+        tv_loss_fn=tv_loss,
+    )
+    assert torch.isfinite(loss)
+    loss.backward()
+    grads = [p.grad for p in model.parameters() if p.grad is not None]
+    assert any(g.abs().max() > 0 for g in grads)
+    assert all(g.isfinite().all() for g in grads)
 
 
 @requires_cuda

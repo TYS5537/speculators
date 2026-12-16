@@ -10,6 +10,7 @@ from typing import Any
 from uuid import uuid4
 
 import openai
+from safetensors import SafetensorError, safe_open
 from safetensors.torch import load_file, save_file
 from tqdm import tqdm
 
@@ -43,10 +44,34 @@ class FailureTracker:
         return self._consecutive >= self.threshold
 
 
+def _check_raw_output(directory: Path, existing: list[int] | None = None) -> None:
+    """Keep offline generation separate from calibrated SpecZip caches."""
+    packed = (directory / "speczip.safetensors").exists()
+    if not packed and existing:
+        # Detect an orphaned cache on resume, even without --validate-outputs.
+        # Only inspect the first readable header, never map every training row.
+        for index in existing:
+            try:
+                with safe_open(
+                    directory / f"hs_{index}.safetensors", framework="pt"
+                ) as header:
+                    keys = header.keys()
+                    packed = any(key.startswith("speczip_") for key in keys)
+                break
+            except (FileNotFoundError, SafetensorError):
+                continue
+    if packed:
+        raise ValueError(
+            f"Cannot generate raw hidden states into SpecZip cache {directory}. "
+            "Use a separate raw output directory and compress with scripts/speczip.py."
+        )
+
+
 def publish_hidden_states(
     source: str, target: Path, prefix: dict | None = None
 ) -> None:
     """Publish atomically, even when the source is on another filesystem."""
+    _check_raw_output(target.parent)
     temporary = target.with_name(f".{target.name}.{uuid4().hex}.tmp")
     if prefix is None:
         shutil.move(source, temporary)
@@ -235,6 +260,7 @@ async def run_generation(args, dataset, *, legacy=False, log=logger):
     )
     directory.mkdir(parents=True, exist_ok=True)
     existing = get_existing_hidden_state_indices(directory)
+    _check_raw_output(directory, existing)
     num_samples = len(dataset)
     if args.validate_outputs:
         requested = set(
