@@ -4,23 +4,11 @@ Trains speculator models using either online or offline hidden states. Supports 
 
 ## Compatibility in this fork
 
-The original `python scripts/train.py` flags retain the legacy recipe and local
-MMuse/DSV4 extensions. The typed `speculators train` / `python -m speculators.train`
-entrypoint supports `--config run.yaml` and `--training-recipe legacy|upstream`;
-it defaults to legacy for MMuse and upstream for baseline algorithms.
-Passing `--config`, `--dump-config`, or `--training-recipe` to the old script
-explicitly selects the typed parser.
+The original `python scripts/train.py` flags retain the legacy recipe and local MMuse/DSV4 extensions. The typed `speculators train` / `python -m speculators.train` entrypoint supports `--config run.yaml` and `--training-recipe legacy|upstream`; it defaults to legacy for MMuse and upstream for baseline algorithms. Passing `--config`, `--dump-config`, or `--training-recipe` to the old script explicitly selects the typed parser.
 
-These entrypoints share the training runtime, not necessarily their default
-hyperparameters. See [upstream integration notes](../developer/upstream_alignment.md)
-before switching an existing experiment to the typed entrypoint.
+These entrypoints share the training runtime, not necessarily their default hyperparameters. See [upstream integration notes](../developer/upstream_alignment.md) before switching an existing experiment to the typed entrypoint.
 
-Upstream-named examples retain upstream settings. Fork-specific experiments live
-under `examples/train/configs/local/` and use the same typed entrypoint with
-`--config`. For example, `dspark_qwen3_0_6b_sharegpt.yaml` explicitly retains the
-local 10-epoch, 7-token, 5-layer recipe instead of changing the upstream example.
-See the [local configuration guide](../../examples/train/configs/local/README.md)
-for server, data preparation and training commands.
+Upstream-named examples retain upstream settings. Fork-specific experiments live under `examples/train/configs/local/` and use the same typed entrypoint with `--config`. For example, `dspark_qwen3_0_6b_sharegpt.yaml` explicitly retains the local 10-epoch, 7-token, 5-layer recipe instead of changing the upstream example. See the [local configuration guide](../../examples/train/configs/local/README.md) for server, data preparation and training commands.
 
 ## Basic Usage
 

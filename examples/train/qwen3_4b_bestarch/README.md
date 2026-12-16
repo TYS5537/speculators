@@ -46,17 +46,17 @@ Settings are literal assignments at the top of each script; shell environment va
 
 The two-host preset is:
 
-| Setting | Main: `80.5.5.135` | Peer: `80.5.5.137` |
-| --- | --- | --- |
-| `NUM_TRAIN_NODES` | `2` | `2` |
-| `NUM_TRAIN_NPUS` | `6` | `6` |
-| `TRAIN_NPUS` | `"2,3,4,5,6,7"` | `"2,3,4,5,6,7"` |
-| `TRAIN_NODE_RANK` | `"auto"` resolves to `0` | `"auto"` resolves to `1` |
-| `TRAIN_MASTER_ADDR` | `"80.5.5.135"` | `"80.5.5.135"` |
-| `TRAIN_MASTER_PORT` | `34655` | `34655` |
-| `TRAIN_LOCAL_IP` | `"auto"` resolves to `.135` | `"auto"` resolves to `.137` |
-| `TRAIN_IFNAME` | Host interface owning `.135` | Host interface owning `.137` |
-| `TARGET_HOST` | `"127.0.0.1"` | `"127.0.0.1"` |
+| Setting             | Main: `80.5.5.135`           | Peer: `80.5.5.137`           |
+| ------------------- | ---------------------------- | ---------------------------- |
+| `NUM_TRAIN_NODES`   | `2`                          | `2`                          |
+| `NUM_TRAIN_NPUS`    | `6`                          | `6`                          |
+| `TRAIN_NPUS`        | `"2,3,4,5,6,7"`              | `"2,3,4,5,6,7"`              |
+| `TRAIN_NODE_RANK`   | `"auto"` resolves to `0`     | `"auto"` resolves to `1`     |
+| `TRAIN_MASTER_ADDR` | `"80.5.5.135"`               | `"80.5.5.135"`               |
+| `TRAIN_MASTER_PORT` | `34655`                      | `34655`                      |
+| `TRAIN_LOCAL_IP`    | `"auto"` resolves to `.135`  | `"auto"` resolves to `.137`  |
+| `TRAIN_IFNAME`      | Host interface owning `.135` | Host interface owning `.137` |
+| `TARGET_HOST`       | `"127.0.0.1"`                | `"127.0.0.1"`                |
 
 All trainers use the same ordered node list and HS endpoints:
 
@@ -117,12 +117,12 @@ Input-token capacity per update is now `12 * 3072 = 36,864`, compared with `18,4
 
 ## Optimizers and architecture
 
-| Script         | Optimizer                                            | LR / weight decay                   | Schedule                                    |
-| -------------- | ---------------------------------------------------- | ----------------------------------- | ------------------------------------------- |
-| DSpark         | AdamW for all trainable parameters, including Markov | 6e-4 / 0                            | Cosine, 4% warmup                           |
-| MMuse legacy   | Muon + AdamW; Markov uses Muon                       | Muon 6e-4 / 0.1; AdamW 6e-5 / 0.01  | Original linear schedule, default 1% warmup |
-| MMuse upstream | Muon + AdamW; Markov uses AdamW                      | Same group settings as MMuse legacy | Same as MMuse legacy                        |
-| DFlash2        | AdamW for all trainable parameters, including selector | 6e-4 / 0                          | Cosine, 4% warmup                           |
+| Script         | Optimizer                                              | LR / weight decay                   | Schedule                                    |
+| -------------- | ------------------------------------------------------ | ----------------------------------- | ------------------------------------------- |
+| DSpark         | AdamW for all trainable parameters, including Markov   | 6e-4 / 0                            | Cosine, 4% warmup                           |
+| MMuse legacy   | Muon + AdamW; Markov uses Muon                         | Muon 6e-4 / 0.1; AdamW 6e-5 / 0.01  | Original linear schedule, default 1% warmup |
+| MMuse upstream | Muon + AdamW; Markov uses AdamW                        | Same group settings as MMuse legacy | Same as MMuse legacy                        |
+| DFlash2        | AdamW for all trainable parameters, including selector | 6e-4 / 0                            | Cosine, 4% warmup                           |
 
 DSpark explicitly passes `--optimizer adamw` with no Muon flags. This follows the optimizer family in the [author's implementation](https://github.com/deepseek-ai/DeepSpec/blob/main/deepspec/utils/optim.py), with LR/decay/warmup from the [public Qwen3-4B recipe](https://github.com/deepseek-ai/DeepSpec/blob/main/config/dspark/dspark_qwen3_4b.py). It still uses the existing Speculators trainer and precision path, not DeepSpec's separate BF16/FP32-master optimizer wrapper. This is not a full reproduction of the paper's training setup.
 
@@ -140,29 +140,11 @@ These scripts reuse prepared data and existing vocabulary mappings; they do not 
 
 ## MMuse NPU memory troubleshooting
 
-Both MMuse scripts use `TASK_QUEUE_ENABLE=1`. Ascend's level-2 queue mode can
-increase peak memory through concurrent workspace use; see the
-[Ascend pipeline documentation](https://www.hiascend.com/doc_center/source/en/mindstudio/830/practicalcases/GeneralPerformanceIssue/toolsample6_054.html).
-Changing this setting affects scheduling and throughput, not the training
-objective, anchor count, optimizer settings or requested precision.
+Both MMuse scripts use `TASK_QUEUE_ENABLE=1`. Ascend's level-2 queue mode can increase peak memory through concurrent workspace use; see the [Ascend pipeline documentation](https://www.hiascend.com/doc_center/source/en/mindstudio/830/practicalcases/GeneralPerformanceIssue/toolsample6_054.html). Changing this setting affects scheduling and throughput, not the training objective, anchor count, optimizer settings or requested precision.
 
-For block size 15 with 512 anchors, add both `--fsdp-shard` and
-`--activation-checkpointing` to the training command. They reduce model-state
-and decoder-activation memory, but do not bound full-vocabulary loss or
-Correction intermediates. With the full 151936-token vocabulary, a single
-`[512 * 15, 151936]` FP32 tensor occupies about 4.35 GiB. This is a tensor-size
-estimate, not a measurement of an operator's workspace or total peak memory.
+For block size 15 with 512 anchors, add both `--fsdp-shard` and `--activation-checkpointing` to the training command. They reduce model-state and decoder-activation memory, but do not bound full-vocabulary loss or Correction intermediates. With the full 151936-token vocabulary, a single `[512 * 15, 151936]` FP32 tensor occupies about 4.35 GiB. This is a tensor-size estimate, not a measurement of an operator's workspace or total peak memory.
 
-If a run reports `NPUWorkspaceAllocator` OOM with asynchronous-stack warnings,
-first change `TASK_QUEUE_ENABLE=2` to `1` **inside the script** and restart in a
-fresh output directory. An environment prefix outside the script is overwritten
-by its literal assignments. Keep block size, anchors, losses and learning rates
-unchanged for this retry. If it still fails, set `ASCEND_LAUNCH_BLOCKING=1` inside
-the script for a short diagnostic run to locate the failing operator, then return
-it to `0` for normal training. Blocking changes execution timing and can hide a
-concurrency-related peak; completing that diagnostic run alone does not validate
-normal asynchronous training. A traceback surfacing in FSDP allocation or event
-handling does not establish that FSDP's communication buffer caused the OOM.
+If a run reports `NPUWorkspaceAllocator` OOM with asynchronous-stack warnings, first change `TASK_QUEUE_ENABLE=2` to `1` **inside the script** and restart in a fresh output directory. An environment prefix outside the script is overwritten by its literal assignments. Keep block size, anchors, losses and learning rates unchanged for this retry. If it still fails, set `ASCEND_LAUNCH_BLOCKING=1` inside the script for a short diagnostic run to locate the failing operator, then return it to `0` for normal training. Blocking changes execution timing and can hide a concurrency-related peak; completing that diagnostic run alone does not validate normal asynchronous training. A traceback surfacing in FSDP allocation or event handling does not establish that FSDP's communication buffer caused the OOM.
 
 ## Optional MMuse forward profiling
 

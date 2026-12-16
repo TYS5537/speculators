@@ -49,7 +49,11 @@ lint-strict:
 quality: lint
 	@echo "Running quality checks"
 	python -m mdformat --check $(MDFILES)
+ifdef MYPY_BASE_DIR
+	$(PYTHON) scripts/quality/check_mypy.py "$$MYPY_BASE_DIR"
+else
 	mypy --check-untyped-defs
+endif
 	python scripts/sync_provenance.py --check
 
 # style the code according to accepted standards for the repo

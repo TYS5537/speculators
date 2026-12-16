@@ -23,6 +23,9 @@ jobs:
       UV_TORCH_BACKEND: "cpu"
     steps:
       - uses: actions/checkout@v7
+        with:
+          # Pull requests check out the merge commit. Include its base parent.
+          fetch-depth: 2
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
@@ -32,4 +35,13 @@ jobs:
       - name: Install dependencies
         run: uv pip install .[dev]
       - name: Run quality checks
-        run: make quality
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            base_dir=$(mktemp -d)
+            git archive "${BASE_SHA:?}" | tar -x -C "$base_dir"
+            export MYPY_BASE_DIR="$base_dir"
+          fi
+          make quality

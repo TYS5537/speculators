@@ -53,24 +53,11 @@ All [DFlash](dflash.md) backbone parameters also apply. DFlash2 defaults to five
 
 To train your own, see `examples/train/dflash2_qwen3_8b_ultrachat_online_5k.sh`.
 
-For the local Qwen3-4B Ascend comparison, use
-`examples/train/qwen3_4b_bestarch/server.sh` and
-`examples/train/qwen3_4b_bestarch/train_dflash2.sh`. It retains DSpark's training
-budget: ten epochs, seven predicted tokens (DFlash2 block size 8), AdamW at
-6e-4, cosine scheduling with 4% warmup, sequence length 3072, 512 anchors,
-six training devices and the existing 700k prepared dataset. The unary loss
-uses DFlash-style CE, with gamma 7 position weighting and the experimental
-selector CE at weight 0.1. See that directory's README for the complete
-comparison settings. Shared pruned
-vocabulary caches are ignored for standalone DFlash2. Both the typed training
-entrypoint and the legacy script accept standalone convolution/selector flags.
+For the local Qwen3-4B Ascend comparison, use `examples/train/qwen3_4b_bestarch/server.sh` and `examples/train/qwen3_4b_bestarch/train_dflash2.sh`. It retains DSpark's training budget: ten epochs, seven predicted tokens (DFlash2 block size 8), AdamW at 6e-4, cosine scheduling with 4% warmup, sequence length 3072, 512 anchors, six training devices and the existing 700k prepared dataset. The unary loss uses DFlash-style CE, with gamma 7 position weighting and the experimental selector CE at weight 0.1. See that directory's README for the complete comparison settings. Shared pruned vocabulary caches are ignored for standalone DFlash2. Both the typed training entrypoint and the legacy script accept standalone convolution/selector flags.
 
 ## Checkpoint loading and offline evaluation
 
-Saved Speculators DFlash2 checkpoints load through `SpeculatorModel.from_pretrained`.
-Missing trained convolution or selector tensors are errors. When resuming, explicit
-convolution and selector shape options must match the checkpoint; omitted options
-inherit its saved values.
+Saved Speculators DFlash2 checkpoints load through `SpeculatorModel.from_pretrained`. Missing trained convolution or selector tensors are errors. When resuming, explicit convolution and selector shape options must match the checkpoint; omitted options inherit its saved values.
 
 External full-attention Qwen3-style DFlash2 checkpoints can be converted with:
 
@@ -79,24 +66,13 @@ speculators convert /path/to/external-dflash2 \
     --verifier /path/to/verifier --algorithm dflash2 --output-path ./converted-dflash2
 ```
 
-The converter accepts raw codebooks and Embedding-style `.weight` keys, reads
-draft options from either `dflash_config` or the top level, and preserves the
-source's target-layer selection. It rejects source sliding-window masks, causal
-full attention and non-default embedding/logit scaling, whose semantics the
-local backbone cannot currently reproduce. Convert external checkpoints before
-passing them to the training CLI.
+The converter accepts raw codebooks and Embedding-style `.weight` keys, reads draft options from either `dflash_config` or the top level, and preserves the source's target-layer selection. It rejects source sliding-window masks, causal full attention and non-default embedding/logit scaling, whose semantics the local backbone cannot currently reproduce. Convert external checkpoints before passing them to the training CLI.
 
-`scripts/evaluate/dflash2_offline_eval.py` reuses the shared offline evaluator for
-greedy or sampled verification. It evaluates the standalone selector without
-requiring DSpark's Markov or MMuse's Correction heads. Run it with `--help` for
-model, dataset and device options.
+`scripts/evaluate/dflash2_offline_eval.py` reuses the shared offline evaluator for greedy or sampled verification. It evaluates the standalone selector without requiring DSpark's Markov or MMuse's Correction heads. Run it with `--help` for model, dataset and device options.
 
 ## Serving
 
-Checkpoints use the public DFlash2 weight names with a Speculators configuration.
-This repository supports training, checkpoint loading, conversion, and offline
-evaluation. Deployment in vLLM requires a compatible DFlash2 runtime and
-configuration loader; this adaptation has not validated vLLM serving compatibility.
+Checkpoints use the public DFlash2 weight names with a Speculators configuration. This repository supports training, checkpoint loading, conversion, and offline evaluation. Deployment in vLLM requires a compatible DFlash2 runtime and configuration loader; this adaptation has not validated vLLM serving compatibility.
 
 ## Research and Implementation Reference
 

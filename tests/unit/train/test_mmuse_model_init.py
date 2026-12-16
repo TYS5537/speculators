@@ -179,6 +179,7 @@ def restore_harness(monkeypatch):
     events, failures = [], set()
     validation_snapshots, construction_snapshots = [], []
     config = SimpleNamespace(
+        speculators_model_type="mmuse",
         transformer_layer_config=SimpleNamespace(
             _attn_implementation="saved-attention"
         ),
@@ -239,6 +240,7 @@ def test_config_only_uses_saved_class_then_mappings_and_verifier_weights(
     args = _args(
         from_pretrained="config-only", speculator_type="mtp" if mtp else "mmuse"
     )
+    state.config.speculators_model_type = args.speculator_type
     state.config.speculators_config.verifier.name_or_path = (
         "saved-verifier" if mtp else ""
     )
@@ -311,6 +313,7 @@ def test_weight_restore_validates_before_selecting_loader(
     state = restore_harness
     monkeypatch.setattr(model_init, "is_config_only_dir", Mock(return_value=False))
     args = _args(from_pretrained="weights", speculator_type="mtp" if mtp else "mmuse")
+    state.config.speculators_model_type = args.speculator_type
     args_before = deepcopy(vars(args))
     restored_model = object()
 
