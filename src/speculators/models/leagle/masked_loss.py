@@ -4,6 +4,7 @@ from functools import partial
 
 import torch
 
+from speculators.models.leagle.ascend_loss import try_vector_loss
 from speculators.models.leagle.chunked_loss import (
     _project_chunk,
     _reduce_terms,
@@ -28,7 +29,7 @@ def masked_training_step(objective, hidden, step, mask, rows):
         if objective.teacher_cache is not None
         else None
     )
-    parts = [[] for _ in objective.loss_config]
+    parts: list[list[torch.Tensor]] = [[] for _ in objective.loss_config]
     ids, labels, overlaps = [], [], []
     candidate_mask = objective.step_candidate_mask
     candidate_scale = objective.decay**step / candidate_mask.sum(
@@ -37,15 +38,14 @@ def masked_training_step(objective, hidden, step, mask, rows):
     for start in range(0, indices.numel(), objective.chunk_size):
         selected = indices[start : start + objective.chunk_size]
         target_indices = all_target_indices[start : start + objective.chunk_size]
+        plan = plans[start // objective.chunk_size] if plans is not None else None
         function = partial(
             _project_chunk,
             loss_config=objective.loss_config,
             metrics=objective.collect_metrics,
             candidate=objective.candidate_loss is not None,
             teacher_cache=objective.teacher_cache,
-            teacher_plan=plans[start // objective.chunk_size]
-            if plans is not None
-            else None,
+            teacher_plan=plan,
             target_indices=target_indices,
             predict=objective.collect_metrics,
             shared_normalization=objective.shared_normalization,
@@ -57,9 +57,12 @@ def masked_training_step(objective, hidden, step, mask, rows):
             objective.teacher_weight,
             objective.down_weight,
         )
-        terms, predicted, targets, overlap, logits = run_loss_chunk(
-            function, arguments, selected, gradients, objective.checkpoint_chunks
-        )
+        result = try_vector_loss(objective, arguments[0], plan, gradients)
+        if result is None:
+            result = run_loss_chunk(
+                function, arguments, selected, gradients, objective.checkpoint_chunks
+            )
+        terms, predicted, targets, overlap, logits = result
         for destination, values in zip(parts, terms, strict=True):
             destination.append(values)
         if objective.collect_metrics:
