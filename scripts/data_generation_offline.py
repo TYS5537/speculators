@@ -89,6 +89,11 @@ def parse_args():
 
     # Hidden states generation arguments
     parser.add_argument(
+        "--speczip-codec",
+        metavar="PATH",
+        help=_offline_runner.SPECZIP_CODEC_HELP,
+    )
+    parser.add_argument(
         "--concurrency",
         type=int,
         default=32,

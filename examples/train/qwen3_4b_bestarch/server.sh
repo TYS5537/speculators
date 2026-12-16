@@ -20,8 +20,27 @@ VLLM_NPUS="0,1"
 VLLM_EXTRA_ARGS=(--data-parallel-size 2)
 SERVER_READY_TIMEOUT=600
 SERVER_PROVENANCE_DIR="./output/qwen3_4b_bestarch/server/$(date +%Y%m%d_%H%M%S)_$$"
+# Set SPECZIP_CODEC to the trainer's speczip.safetensors to pack before writing.
+# The trainer must be able to read the absolute staging path on shared storage.
+STAGING_DIR="output/qwen3_4b_bestarch/hidden_states"
+SPECZIP_CODEC="${SPECZIP_CODEC:-}"
+SPECZIP_DEVICE="${SPECZIP_DEVICE:-auto}"
+SPECZIP_QUEUE_DEPTH="${SPECZIP_QUEUE_DEPTH:-4}"
+SPECZIP_WORKERS="${SPECZIP_WORKERS:-1}"
+HS_ARGS=()
+if [[ -n "$SPECZIP_CODEC" ]]; then
+    HS_ARGS=(--include-last-layer --hidden-states-backend speczip
+        --hidden-states-path "$PWD/$STAGING_DIR" --speczip-codec "$SPECZIP_CODEC"
+        --speczip-device "$SPECZIP_DEVICE" --speczip-queue-depth "$SPECZIP_QUEUE_DEPTH"
+        --speczip-workers "$SPECZIP_WORKERS")
+    VLLM_EXTRA_ARGS+=(--dtype bfloat16)
+fi
 
 # ============ Launch ============
+if [[ -n "$SPECZIP_CODEC" && ! -f "$SPECZIP_CODEC" ]]; then
+    echo "Missing SpecZip codebook: $SPECZIP_CODEC" >&2
+    exit 2
+fi
 if [[ ! "$SERVER_READY_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
     echo "SERVER_READY_TIMEOUT must be a positive number of seconds." >&2
     exit 2
@@ -32,8 +51,11 @@ if curl --noproxy '*' --connect-timeout 2 --max-time 5 -sf "$SERVER_URL" > /dev/
     exit 2
 fi
 
+if [[ -n "$SPECZIP_CODEC" ]]; then
+    mkdir -p "$STAGING_DIR"
+fi
 env ASCEND_RT_VISIBLE_DEVICES="$VLLM_NPUS" python scripts/launch_vllm.py train "$MODEL" \
-    --target-layer-ids "${TARGET_LAYER_IDS[@]}" \
+    --target-layer-ids "${TARGET_LAYER_IDS[@]}" "${HS_ARGS[@]}" \
     --provenance-dir "$SERVER_PROVENANCE_DIR" \
     -- --port "$VLLM_PORT" "${VLLM_EXTRA_ARGS[@]}" &
 VLLM_PID=$!

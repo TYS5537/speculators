@@ -19,7 +19,7 @@ python scripts/launch_vllm.py train Qwen/Qwen3-4B \
 
 ### Speculators Arguments
 
-- **`--hidden-states-backend`** defaults to `file`. The available backends depend on the installed `hs_connectors` package and target integration. For [SpecZip](../user_guide/hs_compression.md), both `file` and `speczip` launch a regular BF16 file producer. Enable `speczip` on the [training side](train.md) to compress new responses, or transcode the raw files offline. Include the last teacher layer.
+- **`--hidden-states-backend`** defaults to `file`. The available backends depend on the installed `hs_connectors` package and target integration. Select `speczip` and supply `--speczip-codec` to [compress on the producer](#speczip-producer). With `speczip` alone the server writes ordinary BF16 responses for the [trainer](train.md) to compress.
 
 - **`--hidden-states-path`** (str, default: `/tmp/hidden_states`) The directory to initially cache hidden states to. Note: hidden states may then be moved or deleted by training/offline data generation.
 
@@ -30,6 +30,29 @@ python scripts/launch_vllm.py train Qwen/Qwen3-4B \
 - **`--include-last-layer` / `--no-include-last-layer`** (flag, default: `True`) Append the last layer (`num_hidden_layers`) to `target_layer_ids` for verifier hidden states extraction.
 
 - **`--dry-run`** (flag) Print the command that would be executed without running it.
+
+### SpecZip producer
+
+First [fit a SpecZip codebook](../user_guide/hs_compression.md) on BF16 training samples. Use the same target checkpoint and auxiliary layers in the same order. The launcher checks the number of slots and hidden width. These dimensions alone cannot identify a change in layer order.
+
+```bash
+python scripts/launch_vllm.py train Qwen/Qwen3-4B \
+  --provenance-dir ./output/qwen3-4b-speczip \
+  --target-layer-ids 1 9 17 25 33 --include-last-layer \
+  --hidden-states-backend speczip \
+  --hidden-states-path /shared/speczip-responses \
+  --speczip-codec /shared/fit16/speczip.safetensors \
+  -- --dtype bfloat16
+```
+
+Pass these options before the `--` separator. The device and writer options require `--speczip-codec`.
+
+- **`--speczip-codec PATH`** selects the fitted codebook. The producer reads BF16 auxiliary states followed by the final teacher layer and writes packed responses directly. The codebook controls the auxiliary bit allocation and the teacher format (BF16 or lossy FP8).
+- **`--speczip-device`** selects the projection device. The default `auto` uses the source CUDA or NPU device when available and falls back to CPU for other source devices. Explicit choices are `cpu`, `cuda`, `cuda:N`, `npu` and `npu:N`.
+- **`--speczip-queue-depth`** bounds the number of pending writes. The default is `4`. A full queue stalls new submissions until a writer frees a slot.
+- **`--speczip-workers`** sets the number of writer threads. The default is `1`. Both writer settings must be positive integers. Increasing concurrency can increase memory use.
+
+Use a shared filesystem that supports file locks and hard links. Keep the temporary response directory separate from the indexed training cache. Supply the same codebook to [generate-offline-data](data_generation_offline.md#speczip-responses) or place it as `speczip.safetensors` in the [SpecZip trainer's cache](train.md). The DSV4 adapter supports `file`, `http` and `mooncake` only.
 
 ### vLLM Arguments
 

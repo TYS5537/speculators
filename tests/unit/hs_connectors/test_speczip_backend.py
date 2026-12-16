@@ -194,6 +194,54 @@ def test_invalid_generated_tokens_never_enter_the_cache(tmp_path, sample, monkey
     assert not (tmp_path / "hs_0.safetensors").exists()
 
 
+@pytest.mark.parametrize("action", ["cache", "delete"])
+def test_producer_packed_hs_skip_trainer_encoding(
+    tmp_path, sample, monkeypatch, action
+):
+    dataset, handle = _online_dataset(tmp_path, sample, monkeypatch, action)
+    codec = SpecZipCodec.load(tmp_path / "speczip.safetensors")
+    packed = codec.encode(sample)
+    expected = codec.decode(packed)["hidden_states"]
+    lock = Path(str(handle) + ".lock")
+    lock.touch()
+
+    def finish_write(path, timeout):
+        assert Path(path) == lock
+        assert timeout == 300
+        save_file(packed, handle)
+        lock.unlink()
+
+    monkeypatch.setattr("hs_connectors.transfer.wait_for_lock", finish_write)
+    with patch.object(SpecZipCodec, "encode", side_effect=AssertionError):
+        row = dataset[0]
+    assert not handle.exists()
+    assert not dataset.transfer._pending
+    assert torch.equal(row["hidden_states"], expected[:, :-1].flatten(1))
+    assert torch.equal(row["verifier_last_hidden_states"], expected[:, -1])
+    cached = tmp_path / "hs_0.safetensors"
+    if action == "cache":
+        published = load_file(cached)
+        assert published.keys() == packed.keys()
+        for name, tensor in packed.items():
+            assert published[name].dtype == tensor.dtype
+            assert torch.equal(published[name], tensor)
+    else:
+        assert not cached.exists()
+
+
+def test_mismatched_producer_codebook_preserves_source(tmp_path, sample, monkeypatch):
+    dataset, handle = _online_dataset(tmp_path, sample, monkeypatch)
+    codec = SpecZipCodec.load(tmp_path / "speczip.safetensors")
+    packed = codec.encode(sample)
+    packed["speczip_id"][0] ^= 1
+    save_file(packed, handle)
+    with pytest.raises(ValueError, match="SpecZip codebook ID"):
+        dataset[0]
+    assert handle.exists()
+    assert not dataset.transfer._pending
+    assert not (tmp_path / "hs_0.safetensors").exists()
+
+
 def test_write_failure_keeps_source_and_removes_partial_cache(
     tmp_path, sample, monkeypatch
 ):

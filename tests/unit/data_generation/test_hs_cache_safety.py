@@ -1,6 +1,7 @@
 """Invalid hidden states must never become a reusable training cache."""
 
 import asyncio
+import errno
 import importlib.util
 import shutil
 from functools import partial
@@ -119,9 +120,12 @@ def speczip_cache(tmp_path, request):
     return tmp_path
 
 
-def test_speczip_validation_decodes_with_one_shared_codebook(offline, speczip_cache):
+def test_speczip_validation_reuses_codebook_without_decode(offline, speczip_cache):
     dataset = [{"input_ids": torch.tensor([1, 2])}] * 2
-    with patch.object(SpecZipCodec, "load", wraps=SpecZipCodec.load) as load:
+    with (
+        patch.object(SpecZipCodec, "load", wraps=SpecZipCodec.load) as load,
+        patch.object(SpecZipCodec, "decode", side_effect=AssertionError),
+    ):
         validate = partial(
             offline.validate_existing_hidden_states, speczip_cache, dataset
         )
@@ -168,6 +172,110 @@ def test_publication_rechecks_speczip_marker(speczip_cache):
         offline_runner.publish_hidden_states(str(source), target)
     assert source.is_file()
     assert target.read_bytes() == before
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_competing_speczip_rank_cannot_clobber_marker(
+    speczip_cache, monkeypatch, conflict
+):
+    codebook = speczip_cache / "speczip.safetensors"
+    cache = speczip_cache / "destination"
+    cache.mkdir()
+    marker = cache / codebook.name
+    winner = codebook.read_bytes()
+    if conflict:
+        other = speczip_cache / "other.safetensors"
+        SpecZipCodec.fit(lambda: [_payload()["hidden_states"]], ratio=8).save(other)
+        winner = other.read_bytes()
+
+    link = Path.hardlink_to
+
+    def race(target, source):
+        marker.write_bytes(winner)
+        link(target, source)
+
+    monkeypatch.setattr(Path, "hardlink_to", race)
+    prepare = partial(offline_runner._prepare_output, cache, [], str(codebook))
+    if conflict:
+        with pytest.raises(ValueError, match="codebook ID mismatch"):
+            prepare()
+    else:
+        assert prepare() is not None
+    assert marker.read_bytes() == winner
+    assert not list(cache.glob("*.tmp"))
+
+
+@pytest.mark.parametrize("failure", ["orphan", "raw", "different", "wrong-row"])
+def test_packed_resume_cannot_adopt_incompatible_rows(speczip_cache, failure):
+    codebook = speczip_cache / "speczip.safetensors"
+    requested = speczip_cache / "requested.safetensors"
+    shutil.copyfile(codebook, requested)
+    if failure == "orphan":
+        codebook.unlink()
+    elif failure == "raw":
+        save_file(_payload(), speczip_cache / "hs_1.safetensors")
+    else:
+        other = SpecZipCodec.fit(lambda: [_payload()["hidden_states"]], ratio=8)
+        if failure == "different":
+            other.save(requested)
+        else:
+            save_file(other.encode(_payload()), speczip_cache / "hs_1.safetensors")
+    before = {p.name: p.read_bytes() for p in speczip_cache.iterdir()}
+    args = SimpleNamespace(
+        output=speczip_cache, validate_outputs=False, speczip_codec=str(requested)
+    )
+    with pytest.raises(ValueError, match="SpecZip"):
+        asyncio.run(offline_runner.run_generation(args, [{}] * 3))
+    assert {p.name: p.read_bytes() for p in speczip_cache.iterdir()} == before
+
+
+@pytest.mark.parametrize("failure", [None, "copy", "conflict"])
+def test_packed_publication_preserves_source_on_failure(
+    speczip_cache, monkeypatch, failure
+):
+    source = speczip_cache / "response.safetensors"
+    original = (speczip_cache / "hs_0.safetensors").read_bytes()
+    source.write_bytes(original)
+    target = speczip_cache / "hs_2.safetensors"
+    codec = SpecZipCodec.load(speczip_cache / "speczip.safetensors")
+    link = Path.hardlink_to
+
+    def cross_device(path, src):
+        if src == source:
+            raise OSError(errno.EXDEV, "Different filesystem")
+        link(path, src)
+
+    monkeypatch.setattr(Path, "hardlink_to", cross_device)
+    if failure == "copy":
+
+        def interrupted(_src, dst):
+            dst.write_bytes(b"partial")
+            raise OSError("interrupted")
+
+        monkeypatch.setattr(shutil, "copyfile", interrupted)
+    if failure == "conflict":
+        target.write_bytes(b"winner")
+    publish = partial(
+        offline_runner.validate_and_publish,
+        str(source),
+        target,
+        {"input_ids": [1, 2]},
+        False,
+        codec=codec,
+    )
+    if failure:
+        with pytest.raises(OSError):
+            publish()
+        assert source.read_bytes() == original
+        if failure == "conflict":
+            assert target.read_bytes() == b"winner"
+        else:
+            assert not target.exists()
+    else:
+        publish()
+        assert not source.exists()
+        assert target.read_bytes() == original
+    assert not list(speczip_cache.glob("*.tmp"))
 
 
 def _worker(source, moves, monkeypatch, *, interrupt_copy=False):

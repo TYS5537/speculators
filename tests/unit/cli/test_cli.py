@@ -1,5 +1,9 @@
 """Smoke tests for the speculators CLI."""
 
+import sys
+from importlib import import_module
+from unittest.mock import AsyncMock, Mock
+
 import click
 from typer.testing import CliRunner
 
@@ -77,9 +81,24 @@ class TestGenerateOfflineDataCommand:
         output = unstyled_output(result)
         assert "--endpoint" in output
         assert "--preprocessed-data" in output
+        assert "--speczip-codec" in output
         assert "--concurrency" in output
         assert "--world-size" in output
         assert "--rank" in output
+
+    def test_speczip_codec_reaches_both_entrypoints(self, monkeypatch):
+        typed = import_module("speculators.cli.generate_offline_data")
+        legacy = import_module("scripts.data_generation_offline")
+        run = AsyncMock()
+        monkeypatch.setattr(typed, "load_from_disk", Mock(return_value=[]))
+        monkeypatch.setattr(typed, "setup_root_logger", Mock())
+        monkeypatch.setattr(typed._offline_runner, "run_generation", run)
+        option = ["--speczip-codec", "calibration/codebook.safetensors"]
+        result = runner.invoke(app, ["generate-offline-data", *option])
+        assert result.exit_code == 0, result.output
+        assert run.await_args.args[0].speczip_codec == option[1]
+        monkeypatch.setattr(sys, "argv", ["data_generation_offline.py", *option])
+        assert legacy.parse_args().speczip_codec == option[1]
 
     def test_fail_on_error_in_help(self):
         result = runner.invoke(app, ["generate-offline-data", "--help"])

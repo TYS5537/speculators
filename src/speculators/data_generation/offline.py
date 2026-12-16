@@ -1,8 +1,12 @@
 import logging
 from pathlib import Path
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 import torch
+
+if TYPE_CHECKING:
+    from hs_connectors.speczip import SpecZipCodec
 
 logger = logging.getLogger(__name__)
 
@@ -107,7 +111,13 @@ def align_hidden_states(data: dict, tokens: list[int], *, allow_prefix: bool = F
     }
 
 
-def validate_existing_hidden_states(output_path: Path, dataset, indices: list[int]):
+def validate_existing_hidden_states(
+    output_path: Path,
+    dataset,
+    indices: list[int],
+    *,
+    codec: "SpecZipCodec | None" = None,
+):
     """Keep valid caches; preserve invalid files under unique quarantine names.
 
     The caller supplies only this rank's requested rows, so other ranks and files
@@ -121,8 +131,7 @@ def validate_existing_hidden_states(output_path: Path, dataset, indices: list[in
 
     valid = []
     codebook = output_path / "speczip.safetensors"
-    speczip_cache = codebook.exists()
-    codec = None
+    speczip_cache = codec is not None or codebook.exists()
     for index in indices:
         path = output_path / f"hs_{index}.safetensors"
         item = dataset[index]
@@ -140,8 +149,9 @@ def validate_existing_hidden_states(output_path: Path, dataset, indices: list[in
                     from hs_connectors.speczip import SpecZipCodec  # noqa: PLC0415
 
                     codec = SpecZipCodec.load(codebook)
-                sample = codec.decode(sample)
-            align_hidden_states(sample, tokens, allow_prefix=allow_prefix)
+                codec.prepare_for_cache(sample, tokens, allow_prefix=allow_prefix)
+            else:
+                align_hidden_states(sample, tokens, allow_prefix=allow_prefix)
         except (KeyError, ValueError, RuntimeError, SafetensorError) as exc:
             if packed:
                 raise

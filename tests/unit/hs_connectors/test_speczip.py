@@ -71,6 +71,34 @@ def test_uniform_quantization_uses_bin_centers_and_saturates():
     ]
     out = codec.decode(packed)["hidden_states"]
     assert out[:, 0, 0].tolist() == [-2.25, -2.25, -0.75, 0.75, 2.25, 2.25]
+    packed["speczip_codes"][-1, -1] |= 128
+    with pytest.raises(ValueError, match="padding"):
+        codec.prepare_for_cache(packed, [100], allow_prefix=True)
+
+
+@pytest.mark.parametrize("teacher", ["bf16", "fp8"])
+def test_packed_prefix_preserves_mixed_rows_and_checks_suffix(teacher):
+    hs = _data(512)
+    hs[[1, 4], 0, 0] = 5000
+    codec = _fit(hs, ratio=8, escape_fraction=2 / 512, teacher_compression=teacher)
+    packed = codec.encode(_sample(hs[:6]))
+    assert packed["speczip_indices"].tolist() == [1, 4]
+    full = codec.decode(packed)["hidden_states"]
+    tokens = packed["token_ids"].tolist()
+    assert codec.prepare_for_cache(packed, tokens) is packed
+    for n in [1, 2, 4, 5]:
+        prefix = codec.prepare_for_cache(packed, tokens[:n], allow_prefix=True)
+        assert torch.equal(codec.decode(prefix)["hidden_states"], full[:n])
+
+    with pytest.raises(ValueError, match="token IDs"):
+        codec.prepare_for_cache(packed, tokens[:3])
+    packed["speczip_rows"][-1, 0] = torch.nan
+    with pytest.raises(ValueError, match="escape rows"):
+        codec.prepare_for_cache(packed, tokens[:3], allow_prefix=True)
+    packed["speczip_rows"][-1, 0] = 0.0
+    packed["speczip_teacher"][-1, 0] = torch.nan
+    with pytest.raises(ValueError, match="teacher"):
+        codec.prepare_for_cache(packed, tokens[:3], allow_prefix=True)
 
 
 def test_escape_mixed_and_all_rows():

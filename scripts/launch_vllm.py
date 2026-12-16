@@ -337,6 +337,15 @@ def parse_args():
     args, vllm_args = parser.parse_known_args(argv)
     if args.subcommand is None:
         args, vllm_args = parser.parse_known_args(["train"] + sys.argv[1:])
+    if any(flag.startswith("--speczip-") for flag in vllm_args):
+        parser.error("Pass SpecZip producer options to the train launcher before '--'.")
+    if getattr(args, "hidden_states_backend", None) != "speczip" and any(
+        name.startswith("speczip_") and value is not None
+        for name, value in vars(args).items()
+    ):
+        parser.error(
+            "SpecZip producer options require --hidden-states-backend speczip."
+        )
     return args, vllm_args
 
 
@@ -715,6 +724,35 @@ def _build_dsv4_train_cmd(args, vllm_args):  # noqa: C901
     return cmd, before_launch
 
 
+def _validate_speczip_producer(codec_path, target_layer_ids, config, vllm_args):
+    """Check the target layout without loading the PCA basis in the launcher."""
+    from safetensors import SafetensorError, safe_open  # noqa: PLC0415
+
+    try:
+        with safe_open(codec_path, framework="pt", device="cpu") as codec:
+            if codec.get_slice("layout").get_shape() != [2]:
+                raise ValueError(f"Invalid SpecZip layout in {codec_path}")
+            slots, width = codec.get_tensor("layout").tolist()
+    except SafetensorError as exc:
+        raise ValueError(f"Invalid SpecZip codebook at {codec_path}") from exc
+    hidden_size = getattr(config, "hidden_size", None)
+    if slots != len(target_layer_ids) or (
+        hidden_size is not None and width != hidden_size
+    ):
+        raise ValueError(
+            f"SpecZip codebook layout ({slots}, {width}) does not match the "
+            f"target ({len(target_layer_ids)} layers including teacher, "
+            f"hidden size {hidden_size})."
+        )
+    dtype_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    dtype_parser.add_argument("--dtype", default="auto")
+    dtype_args, _ = dtype_parser.parse_known_args(vllm_args)
+    if dtype_args.dtype not in {"auto", "bfloat16", "bf16"}:
+        raise ValueError(
+            "SpecZip producer expects BF16 hidden states. Use --dtype bfloat16."
+        )
+
+
 def _build_train_cmd(args, vllm_args):
     from transformers import AutoConfig  # noqa: PLC0415
 
@@ -763,6 +801,13 @@ def _build_train_cmd(args, vllm_args):
 
     backend_cls = _backend_registry[args.hidden_states_backend]
     kv_transfer_config = backend_cls.build_kv_transfer_config(args)
+    if getattr(args, "speczip_codec", None) is not None:
+        _validate_speczip_producer(
+            kv_transfer_config["kv_connector_extra_config"]["speczip_codec"],
+            target_layer_ids,
+            config,
+            vllm_args,
+        )
     return _build_extraction_cmd(
         args.model,
         target_layer_ids,

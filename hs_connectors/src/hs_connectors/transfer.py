@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import os
+import re
 import shutil
 import socket
 import time
@@ -139,10 +140,12 @@ class HiddenStatesBackend(ABC):
 # ---------------------------------------------------------------------------
 
 
-def _load_hs_file(file_path: Path) -> dict[str, torch.Tensor] | None:
+def _load_hs_file(
+    file_path: Path, *, lock_timeout: float = 10.0
+) -> dict[str, torch.Tensor] | None:
     lock_path = str(file_path) + ".lock"
     if Path(lock_path).exists():
-        wait_for_lock(lock_path)
+        wait_for_lock(lock_path, timeout=lock_timeout)
 
     if file_path.exists():
         return load_file(file_path)
@@ -298,7 +301,7 @@ class FP8Backend(FileBackend):
 
 
 class SpecZipTransfer(FileTransfer):
-    """Read packed caches and compress raw vLLM responses on the trainer.
+    """Read packed caches and accept packed or raw BF16 vLLM responses.
 
     Each worker decodes the just-encoded response for the first training pass.
     ArrowDataset validates it before calling cache() or delete() on the handle.
@@ -334,10 +337,15 @@ class SpecZipTransfer(FileTransfer):
         return None if packed is None else codec.decode(packed)
 
     def get_generated(self, handle: str) -> dict[str, torch.Tensor]:
-        raw = super().get_generated(handle)
-        if raw is None:
-            raise FileNotFoundError(f"Missing generated BF16 hidden states at {handle}")
-        packed = self._codec.encode(raw)
+        # Compression may be queued behind other writes on the producer.
+        sample = _load_hs_file(Path(handle), lock_timeout=300.0)
+        if sample is None:
+            raise FileNotFoundError(f"Missing generated hidden states at {handle}")
+        packed = (
+            sample
+            if any(name.startswith("speczip_") for name in sample)
+            else self._codec.encode(sample)
+        )
         decoded = self._codec.decode(packed)
         self._pending[handle] = packed
         return decoded
@@ -381,7 +389,72 @@ class SpecZipTransfer(FileTransfer):
 
 @HiddenStatesBackend.register("speczip")
 class SpecZipBackend(FileBackend):
-    """Shared-filesystem BF16 producer with a calibrated SpecZip training cache."""
+    """Calibrated shared-filesystem cache with optional producer-side encoding."""
+
+    @staticmethod
+    def add_launch_args(parser: argparse.ArgumentParser) -> None:
+        FileBackend.add_launch_args(parser)
+        parser.add_argument(
+            "--speczip-codec",
+            help="SpecZip codebook file for producer compression. Without it, "
+            "vLLM writes BF16 and the trainer compresses each sample.",
+        )
+        parser.add_argument(
+            "--speczip-device",
+            default=argparse.SUPPRESS,
+            help="Producer compression device: auto (default), cpu, cuda[:N], npu[:N].",
+        )
+        parser.add_argument(
+            "--speczip-queue-depth",
+            type=int,
+            default=argparse.SUPPRESS,
+            help="Maximum number of pending SpecZip writes (default: 4).",
+        )
+        parser.add_argument(
+            "--speczip-workers",
+            type=int,
+            default=argparse.SUPPRESS,
+            help="Number of SpecZip producer writer threads (default: 1).",
+        )
+
+    @staticmethod
+    def build_kv_transfer_config(args: argparse.Namespace) -> dict[str, Any]:
+        codec = getattr(args, "speczip_codec", None)
+        if codec is None:
+            if any(
+                name.startswith("speczip_") and value is not None
+                for name, value in vars(args).items()
+            ):
+                raise ValueError("SpecZip producer options require --speczip-codec.")
+            return FileBackend.build_kv_transfer_config(args)
+
+        path = Path(codec).expanduser().resolve()
+        if not path.is_file():
+            raise FileNotFoundError(f"--speczip-codec must be a file: {path}")
+        device = getattr(args, "speczip_device", "auto")
+        if not re.fullmatch(r"auto|cpu|(?:cuda|npu)(?::[0-9]+)?", device):
+            raise ValueError(
+                "Expected --speczip-device auto, cpu, cuda[:N] or npu[:N]."
+            )
+        depth = getattr(args, "speczip_queue_depth", 4)
+        workers = getattr(args, "speczip_workers", 1)
+        if depth < 1 or workers < 1:
+            raise ValueError(
+                "--speczip-queue-depth and --speczip-workers must be positive."
+            )
+        return {
+            "kv_connector": "SpecZipHiddenStatesConnector",
+            "kv_role": "kv_producer",
+            "kv_connector_module_path": "hs_connectors.speczip_hidden_states_connector",
+            "kv_connector_extra_config": {
+                "shared_storage_path": args.hidden_states_path,
+                "speczip_codec": str(path),
+                "speczip_device": device,
+                "speczip_queue_depth": depth,
+                "num_writer_threads": workers,
+                "use_synchronization_lock": True,
+            },
+        }
 
     @staticmethod
     def from_train_args(args: argparse.Namespace, data_path: str) -> SpecZipTransfer:

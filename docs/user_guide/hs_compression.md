@@ -2,7 +2,58 @@
 
 `speczip` 后端已经接入 [LEAGLE](algorithms/leagle.md) 和 [DSpark](algorithms/dspark.md)。辅助层使用 PCA–RWF，最后一层 Teacher HS 默认原样保留 BF16，也可单独使用 FP8 有损量化。两种模式均保留原始 token ID。两个模型可以共用缓存。真实训练的接受长度和吞吐仍需分别测量。
 
-## 从 BF16 缓存开始
+## 边生成边压缩，直接写离线缓存
+
+有匹配的 `speczip.safetensors` 就可以从第二步开始。首次校准只需保留一小批原始 BF16 样本。以下命令在仓库根目录执行，服务端和离线端都需要安装本仓库的 `hs_connectors`，并能访问支持文件锁和硬链接的共享目录。服务端依赖 [vLLM 的异步隐藏状态写入接口](https://github.com/vllm-project/vllm/blob/v0.27.1/vllm/distributed/kv_transfer/kv_connector/v1/example_hidden_states_connector.py)。
+
+### 第一步，校准一次
+
+用默认的 `bash examples/train/leagle_qwen3_4b_700k/server.sh` 启动 BF16 提取服务。另开终端，选取有代表性的训练样本校准。下面取前 256 条作为示例，实际使用时请确认它们不含评估数据。
+
+```bash
+speculators generate-offline-data --endpoint http://127.0.0.1:8003/v1 \
+    --preprocessed-data ../../datasets/open_perfectblend_qwen3_4b_700k \
+    --max-samples 256 --output ./cache/calibration_train --validate-outputs --fail-on-error
+
+python scripts/speczip.py --input-dir ./cache/calibration_train --output-dir ./cache/direct16 \
+    --fit-only --ratio 16 --calibration-tokens 131072
+```
+
+默认保留 BF16 Teacher。若要同时压缩 Teacher，在校准命令中加 `--teacher-compression fp8`。倍率和 Teacher 模式均由码本决定。更换目标权重、层序或模式时须使用单独的码本和缓存目录。
+
+### 第二步，重启生成服务
+
+停止原来的服务。在终端 A 启动生成端压缩。LEAGLE 和 DSpark 示例在相同权重、层序和数据行映射下可共用这一份缓存，运行一个服务即可。
+
+```bash
+SPECZIP_CODEC="$PWD/cache/direct16/speczip.safetensors" \
+SPECZIP_DEVICE=auto SPECZIP_QUEUE_DEPTH=4 SPECZIP_WORKERS=1 \
+    bash examples/train/leagle_qwen3_4b_700k/server.sh
+```
+
+[DSpark 服务脚本](../../examples/train/qwen3_4b_bestarch/server.sh)也接受这些变量，使用它时将下方端口换成 `8001`。两个脚本都会传入 `--provenance-dir`。手动启动时参见[生成端参数](../cli/launch_vllm.md#speczip-producer)。
+
+### 第三步，生成全量压缩缓存
+
+在终端 B 运行以下命令。服务端把每条样本编码为压缩文件，离线端核对码本指纹、token 和张量格式，再按数据行编号归档。完整文本样本在同一文件系统上通过硬链接发布，无需再次写入内容。跨文件系统时复制压缩文件。多模态前缀需要裁剪时只截取对应的压缩行。
+
+```bash
+speculators generate-offline-data --endpoint http://127.0.0.1:8003/v1 \
+    --preprocessed-data ../../datasets/open_perfectblend_qwen3_4b_700k \
+    --speczip-codec "$PWD/cache/direct16/speczip.safetensors" \
+    --output ./cache/direct16 --validate-outputs --fail-on-error
+```
+
+中断后重跑同一条命令即可补齐缺失行。续跑会读取已有文件的头和指纹，`--validate-outputs` 还会检查已有行的内容。在大规模共享存储上需计入这段启动时间。码本或格式不匹配时停止，避免混入其他缓存。待生成完成后停止服务，按下文的训练示例设置 `SPECZIP_CACHE=./cache/direct16`。
+
+### 并发与内存
+
+- `SPECZIP_DEVICE=auto` 在源 CUDA 或 Ascend NPU 上做投影和标量量化，其他设备回退到 CPU。位打包和 Teacher 编码在 CPU 完成。可指定 `cpu`、`cuda[:N]` 或 `npu[:N]`，独立设备会增加数据搬运。
+- 每个数据并行副本由 TP rank 0 负责写入。默认 1 个后台线程，队列上限 4 条，包含正在处理的条目。取出独立副本后，vLLM 可复用原 KV 块。队列满时生成端会等待，避免无限排队。
+- `speculators generate-offline-data` 的进度条按样本显示平均请求耗时 `vllm`、返回后等待文件锁的耗时 `wait` 和校验归档耗时 `write`。压缩可与请求重叠，`wait` 还受锁轮询间隔影响，不能直接作为编码耗时。用同一批数据的总耗时或 `rps` 判断吞吐变化。
+- 以 3,072 个 token、6 层和宽度 2,560 为例，单条 BF16 副本约 90 MiB，4 条约 360 MiB，另需码本、临时张量和压缩输出空间。显存紧张可先把 `SPECZIP_QUEUE_DEPTH` 降至 1 或 2。比较相同样本的端到端 tokens/s 和峰值显存后再调整线程数，投影与推理共享设备时可能竞争算力。
+
+## 从已有 BF16 缓存转码
 
 使用仓库根目录的训练环境，安装本地 `hs_connectors` 和 `speculators`。按[训练教程](tutorials/train.md)提取包含最后一层的原始 BF16 文件，每个 `hs_<index>.safetensors` 包含 `token_ids[T]` 和 `hidden_states[T, 辅助层数 + 1, H]`。输入是未移位的逐 token HS。输出目录必须支持硬链接，并与原始缓存分开。
 
@@ -57,9 +108,9 @@ SPECZIP_CACHE=./cache/speczip16 OUTPUT_DIR=./output/dspark_sz16 \
 
 ### 边训练边缓存
 
-已有校准码本时，也可以只做 `--fit-only`，然后在训练 CLI 中使用 `--hidden-states-backend speczip --hidden-states-path ./cache/fit16 --on-missing generate --on-generate cache`。vLLM 仍以 `file` 后端在共享目录中生成原始 BF16 临时文件。按[训练教程](tutorials/train.md)启动服务并传入 `--provenance-dir`。训练端压缩后立即解码，第一轮和后续缓存命中使用相同的训练输入。`--on-generate delete` 也会往返编解码，但不会保存压缩文件。
+已有校准码本时，在训练 CLI 中使用 `--hidden-states-backend speczip --hidden-states-path ./cache/fit16 --on-missing generate --on-generate cache`。服务端启用同一码本时，训练端直接解码压缩响应。仍使用 `file` 服务或启动 `speczip` 服务时省略 `--speczip-codec`，则 vLLM 写出 BF16 临时文件，训练端负责压缩再解码。两条路径的首次训练均使用解码结果。`--on-generate delete` 会删除生成文件。
 
-`--resume` 只适用于转码脚本生成的缓存。不要将原始离线生成命令的输出指向压缩目录。当前支持 Arrow 数据和共享文件系统，未接入 HTTP、Mooncake、DSV4 专用流程或 `--legacy-data`。
+`--resume` 只适用于转码脚本生成的缓存。向压缩目录继续离线生成时，必须传入匹配的 `--speczip-codec`。当前支持 Arrow 数据和共享文件系统，未接入 HTTP、Mooncake、DSV4 专用流程或 `--legacy-data`。
 
 ### 编码细节与边界
 
@@ -104,12 +155,12 @@ SPECZIP_CACHE=./cache/speczip16 OUTPUT_DIR=./output/dspark_sz16 \
 
 ## 3. 缓存接入
 
-压缩发生在[转码脚本](../../scripts/speczip.py)或[训练端 SpecZipTransfer](../../hs_connectors/src/hs_connectors/transfer.py#L300)中。[离线生成入口](../../src/speculators/data_generation/offline_runner.py#L70)继续输出原始文件。在线模式减少持久化缓存占用，vLLM 到训练端仍传输完整 BF16。与 HTTP 服务的传输性能分开评估。
+启用[生成端连接器](../../hs_connectors/src/hs_connectors/speczip_hidden_states_connector.py)后，只有压缩文件经过共享目录。[离线生成入口](../../src/speculators/data_generation/offline_runner.py)直接归档结果，全程无需逆 PCA。已有完整原始缓存可使用[转码脚本](../../scripts/speczip.py)。在线训练由 [SpecZipTransfer](../../hs_connectors/src/hs_connectors/transfer.py) 接收压缩文件，也兼容原始 BF16 响应。
 
 ## 4. 实验与验收
 
 1. **先验证文件缓存。** [LEAGLE](../../examples/train/leagle_qwen3_4b_700k/train.sh#L67) 和 [DSpark](../../examples/train/qwen3_4b_bestarch/train_dspark.sh#L43) 的训练脚本默认生成后删除。离线实验用独立目录，显式统一 `--hidden-states-path`。首轮 `--on-missing generate --on-generate cache`，缓存覆盖全部评测行后，复用轮改为 `--on-missing raise`。计入一次性生成成本，避免把重新提取混入读取吞吐。
-2. **先测数据正确性。** 校准集与评估集分离，记录模型与校准参数哈希。比对新生成和缓存命中两条路径、token ID、层序、Teacher 还原值、样本裁剪、文档边界和两种时间对齐。压缩缓存复用[离线校验](../../src/speculators/data_generation/offline.py)和[缓存读取](../../hs_connectors/src/hs_connectors/transfer.py#L300)。
+2. **先测数据正确性。** 校准集与评估集分离，记录模型与校准参数哈希。比对新生成和缓存命中两条路径、token ID、层序、Teacher 还原值、样本裁剪、文档边界和两种时间对齐。压缩缓存复用[离线校验](../../src/speculators/data_generation/offline.py)和[缓存读取](../../hs_connectors/src/hs_connectors/transfer.py#L303)。
 3. **再测训练质量。** 每个架构单独固定初始化、数据顺序、训练 token 预算、噪声、锚点和推理设置。用压缩缓存训练后，用完整目标 HS 推理。主指标为同架构平均接受长度相对 BF16 的比值，同时报告各步或各块位置结果和多种子的波动。不能用 DFlash 或 EAGLE-3 的数字代替。
 4. **最后测系统收益。** 记录磁盘总字节、每 token 字节、命中率、读取及解码耗时、NPU 峰值显存、训练 tokens/s 和多轮总时间。启动 vLLM 时传入 `--provenance-dir`，保留命令、补丁、模型哈希及校准配置。
 

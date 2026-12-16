@@ -70,8 +70,23 @@ VLLM_NPUS="${VLLM_NPUS:-0,1}"
 HIDDEN_STATES_PATH="$OUTPUT_DIR/hidden_states"
 SERVER_READY_TIMEOUT="${SERVER_READY_TIMEOUT:-600}"
 SERVER_PROVENANCE_DIR="$OUTPUT_DIR/server/$(date +%Y%m%d_%H%M%S)_$$"
+# Set SPECZIP_CODEC to the trainer's speczip.safetensors to pack before writing.
+SPECZIP_CODEC="${SPECZIP_CODEC:-}"
+SPECZIP_DEVICE="${SPECZIP_DEVICE:-auto}"
+SPECZIP_QUEUE_DEPTH="${SPECZIP_QUEUE_DEPTH:-4}"
+SPECZIP_WORKERS="${SPECZIP_WORKERS:-1}"
+HS_ARGS=(--hidden-states-backend file)
+if [[ -n "$SPECZIP_CODEC" ]]; then
+    HS_ARGS=(--hidden-states-backend speczip --speczip-codec "$SPECZIP_CODEC"
+        --speczip-device "$SPECZIP_DEVICE" --speczip-queue-depth "$SPECZIP_QUEUE_DEPTH"
+        --speczip-workers "$SPECZIP_WORKERS")
+fi
 
 # ============ Launch ============
+if [[ -n "$SPECZIP_CODEC" && ! -f "$SPECZIP_CODEC" ]]; then
+    echo "Missing SpecZip codebook: $SPECZIP_CODEC" >&2
+    exit 2
+fi
 if [[ ! "$NUM_LAYERS" =~ ^[1-9][0-9]*$ || ! "$NUM_LOOPS" =~ ^[1-9][0-9]*$ ]]; then
     echo "NUM_LAYERS and NUM_LOOPS must be positive integers." >&2
     exit 2
@@ -97,7 +112,7 @@ HIDDEN_STATES_PATH="$(cd "$HIDDEN_STATES_PATH" && pwd -P)"
 
 env ASCEND_RT_VISIBLE_DEVICES="$VLLM_NPUS" "$PYTHON" scripts/launch_vllm.py train "$MODEL" \
     --target-layer-ids "${TARGET_LAYER_IDS[@]}" --include-last-layer \
-    --hidden-states-backend file --hidden-states-path "$HIDDEN_STATES_PATH" \
+    "${HS_ARGS[@]}" --hidden-states-path "$HIDDEN_STATES_PATH" \
     --provenance-dir "$SERVER_PROVENANCE_DIR" \
     -- --port "$VLLM_PORT" --dtype bfloat16 "${VLLM_EXTRA_ARGS[@]}" &
 VLLM_PID=$!

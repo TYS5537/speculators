@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 import torch
+from hs_connectors.speczip import SpecZipCodec
 from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 
@@ -91,6 +92,118 @@ def _service(monkeypatch, model_ids=("target",)):
     progress = _Progress()
     monkeypatch.setattr(runner, "tqdm", Mock(return_value=progress))
     return factory, progress
+
+
+def _codec(tmp_path, teacher="bf16"):
+    hs = torch.arange(48, dtype=torch.bfloat16).reshape(4, 3, 4)
+    codec = SpecZipCodec.fit(
+        lambda: [hs], escape_fraction=0, teacher_compression=teacher
+    )
+    codec.save(tmp_path / "producer.safetensors")
+    return codec
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+@pytest.mark.parametrize("teacher", ["bf16", "fp8"])
+def test_speczip_generation_and_resume_without_pca(
+    tmp_path, monkeypatch, legacy, teacher
+):
+    factory, progress = _service(monkeypatch)
+    codec = _codec(tmp_path, teacher)
+    codebook = tmp_path / "producer.safetensors"
+    args = _args(tmp_path, validate_outputs=False, speczip_codec=str(codebook))
+    sources = [tmp_path / f"server-{idx}.safetensors" for idx in range(2)]
+    save_file(codec.encode(_payload()), sources[0], metadata={"producer": "vllm"})
+    original = sources[0].read_bytes()
+    long = codec.encode(
+        {
+            "token_ids": torch.tensor([1, 2, 3]),
+            "hidden_states": torch.arange(36, dtype=torch.bfloat16).reshape(3, 3, 4),
+        }
+    )
+    save_file(long, sources[1])
+    lock_path = str(sources[0]) + ".lock"
+    (tmp_path / "server-0.safetensors.lock").touch()
+    wait = AsyncMock()
+    monkeypatch.setattr(runner, "wait_for_lock_async", wait)
+    load = Mock(wraps=SpecZipCodec.load)
+    monkeypatch.setattr(SpecZipCodec, "load", load)
+    for method in ("decode", "encode"):
+        monkeypatch.setattr(SpecZipCodec, method, Mock(side_effect=AssertionError))
+
+    async def generate(_client, _model, item, **_kwargs):
+        return str(sources[item["idx"]])
+
+    monkeypatch.setattr(runner, "generate_hidden_states_async", generate)
+    rows = [_row(), _row(media=True)]
+    asyncio.run(runner.run_generation(args, rows, legacy=legacy))
+    if not legacy:
+        assert "wait" in progress.postfixes[-1]
+    wait.assert_awaited_once_with(lock_path, timeout=args.request_timeout)
+    load.assert_called_once()
+    assert not any(path.exists() for path in sources)
+    cache = tmp_path / "cache"
+    marker = cache / "speczip.safetensors"
+    assert marker.read_bytes() == codebook.read_bytes()
+    assert (cache / "hs_0.safetensors").read_bytes() == original
+    expected = codec.prepare_for_cache(long, [1, 2], allow_prefix=True)
+    actual = load_file(cache / "hs_1.safetensors")
+    assert actual.keys() == expected.keys()
+    assert all(torch.equal(actual[key], expected[key]) for key in expected)
+
+    args.validate_outputs = True
+    load.reset_mock()
+    args.speczip_codec = str(marker)
+    # Every requested row gets full validation, including its codebook ID.
+    monkeypatch.setattr(runner, "_check_id", Mock(side_effect=AssertionError))
+    asyncio.run(runner.run_generation(args, rows, legacy=legacy))
+    load.assert_called_once_with(marker)
+    factory.assert_called_once()
+
+
+def test_shutdown_propagates_producer_error_with_full_queue():
+    async def run():
+        queue = asyncio.Queue(maxsize=1)
+        queue.put_nowait({"idx": 0})
+        cancel = asyncio.Event()
+
+        async def reject():
+            await asyncio.sleep(0)
+            cancel.set()
+            raise ValueError("SpecZip codebook mismatch")
+
+        workers = [asyncio.create_task(reject())]
+        await asyncio.wait_for(runner.shutdown_workers(workers, queue, cancel), 2)
+
+    with pytest.raises(ValueError, match="SpecZip codebook mismatch"):
+        asyncio.run(run())
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+@pytest.mark.parametrize("failure", ["raw", "packed", "wrong-codec", "wrong-tokens"])
+def test_speczip_producer_misconfiguration_is_fatal_without_validation(
+    tmp_path, monkeypatch, legacy, failure
+):
+    _service(monkeypatch)
+    codec = _codec(tmp_path)
+    args = _args(tmp_path, validate_outputs=False)
+    if failure != "packed":
+        args.speczip_codec = str(tmp_path / "producer.safetensors")
+    sample = _payload() if failure == "raw" else codec.encode(_payload())
+    if failure == "wrong-codec":
+        sample["speczip_id"][0] ^= 1
+    if failure == "wrong-tokens":
+        sample["token_ids"][0] += 1
+    source = tmp_path / "response.safetensors"
+    save_file(sample, source)
+    original = source.read_bytes()
+    monkeypatch.setattr(
+        runner, "generate_hidden_states_async", AsyncMock(return_value=str(source))
+    )
+    with pytest.raises(ValueError, match="SpecZip"):
+        asyncio.run(runner.run_generation(args, [_row()], legacy=legacy))
+    assert source.read_bytes() == original
+    assert not list((tmp_path / "cache").glob("hs_*.safetensors"))
 
 
 @pytest.mark.parametrize("legacy", [True, False])

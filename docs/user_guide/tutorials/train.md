@@ -80,7 +80,7 @@ See [prepare-data](../../cli/prepare_data.md) for filtering and tokenization opt
 
 ## Step 3. Precompute offline features
 
-Skip this step for online or hybrid training.
+Skip this step for online or hybrid training. To produce compressed files directly, follow the [SpecZip workflow](../hs_compression.md). Set `SPECZIP_CODEC` on the example server and pass that codebook to `generate-offline-data --speczip-codec`. The commands below use ordinary files.
 
 Use `speculators generate-offline-data` to pre-generate all hidden states before training starts:
 

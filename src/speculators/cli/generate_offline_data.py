@@ -53,6 +53,7 @@ async def _generate_and_save_hidden_states(
     max_consecutive_errors: int | None,
     world_size: int,
     rank: int,
+    speczip_codec: str | None = None,
 ):
     dataset = load_from_disk(preprocessed_data)
     args = SimpleNamespace(
@@ -69,6 +70,7 @@ async def _generate_and_save_hidden_states(
         max_consecutive_errors=max_consecutive_errors,
         world_size=world_size,
         rank=rank,
+        speczip_codec=speczip_codec,
     )
     return await _offline_runner.run_generation(args, dataset, log=logger)
 
@@ -184,6 +186,13 @@ def generate_offline_data(
             ),
         ),
     ] = 0,
+    speczip_codec: Annotated[
+        str | None,
+        typer.Option(
+            "--speczip-codec",
+            help=_offline_runner.SPECZIP_CODEC_HELP,
+        ),
+    ] = None,
 ) -> None:
     """Generate hidden states offline from a vLLM server.
 
@@ -214,6 +223,7 @@ def generate_offline_data(
                 max_consecutive_errors=max_consecutive_errors,
                 world_size=world_size,
                 rank=rank,
+                speczip_codec=speczip_codec,
             )
         )
     except KeyboardInterrupt:

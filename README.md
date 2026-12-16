@@ -27,7 +27,7 @@ python -m speculators.train --help
 ```
 
 1. [Prepare data and train a draft](docs/user_guide/tutorials/train.md). Use a separate environment for the vLLM target service.
-2. [Compress a BF16 cache with SpecZip](docs/user_guide/hs_compression.md) to reuse it across LEAGLE and DSpark runs. Keep the teacher in BF16 by default or pass `--teacher-compression fp8` during conversion.
+2. [Generate a compressed SpecZip cache or convert existing BF16 files](docs/user_guide/hs_compression.md) for LEAGLE and DSpark. Set `SPECZIP_CODEC` on the target server and pass the same file to `generate-offline-data --speczip-codec`. The teacher defaults to BF16. To quantize it, add `--teacher-compression fp8` during calibration.
 3. [Evaluate acceptance length](docs/user_guide/tutorials/evaluating_performance.md). Use the offline evaluator for LEAGLE. For DSpark, see [serving with vLLM](docs/user_guide/tutorials/serve_vllm.md).
 
 For larger targets see the [DSpark DSV4 guide](docs/user_guide/tutorials/dspark_dsv4_bf16.md), [Kimi K3 example](examples/train/kimi_k3_dspark/README.md) and [multi-node training guide](docs/user_guide/tutorials/multi_node_training.md).

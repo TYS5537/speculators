@@ -73,7 +73,9 @@ def _chunks(batches: BatchSource, layout: tuple[int, int]) -> Iterator[torch.Ten
 
 
 def _sink_norm(x: torch.Tensor, coords: torch.Tensor) -> torch.Tensor:
-    return torch.linalg.vector_norm(x.index_select(1, coords).double(), dim=1)
+    # Use the same FP64 escape decision on all backends, including Ascend.
+    selected = x.index_select(1, coords).cpu()
+    return torch.linalg.vector_norm(selected.double(), dim=1)
 
 
 def _escape_rule(
@@ -172,9 +174,11 @@ class SpecZipCodec:
     ratio: float
     teacher_compression: str = "bf16"
     codec_id: torch.Tensor = field(init=False)
+    levels: torch.Tensor = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         self._validate()
+        self.levels = (1 << self.bits).float()
         digest = bytes.fromhex(tensor_sha256(self._tensors()))
         self.codec_id = torch.tensor(list(digest), dtype=torch.uint8)
 
@@ -313,10 +317,19 @@ class SpecZipCodec:
             raise ValueError(f"Invalid SpecZip codebook at {path}") from exc
         return codec
 
+    def _projection(self, device: str | torch.device | None):
+        if device is None:
+            return self.mean, self.basis, self.step, self.levels
+        return (
+            self.mean.to(device),
+            self.basis.to(device),
+            self.step.to(device),
+            self.levels.to(device),
+        )
+
     def to(self, device: str | torch.device) -> SpecZipCodec:
-        """Keep the projection on the requested device across many cache files."""
-        for name in ("basis", "mean", "step", "bits"):
-            setattr(self, name, getattr(self, name).to(device))
+        """Place FP32 projection tensors once, before sharing across writers."""
+        self.mean, self.basis, self.step, self.levels = self._projection(device)
         return self
 
     def _encode_teacher(self, teacher: torch.Tensor) -> dict[str, torch.Tensor]:
@@ -342,8 +355,6 @@ class SpecZipCodec:
         device: str | torch.device | None = None,
     ) -> dict[str, torch.Tensor]:
         """Pack only ordinary auxiliary rows. The persisted tensors live on CPU."""
-        if device is not None:
-            self.to(device)
         tokens = _tokens(sample)
         hs = sample.get("hidden_states")
         if hs is None or "hidden_states_scales" in sample:
@@ -351,28 +362,47 @@ class SpecZipCodec:
         _check_hs(hs, self.layout)
         if hs.size(0) != tokens.numel():
             raise ValueError("Hidden states and token_ids have different lengths")
-        hs = hs.cpu()
+        mean, basis, step, levels = self._projection(device)
+        # For resident batches transfer only the sink coordinates, teacher,
+        # exceptional rows and quantized codes. Ascend gather uses int32.
+        coords = self.coords.to(device=hs.device, dtype=torch.int32, non_blocking=True)
         indices, rows, codes = [], [], []
-        levels = 1 << self.bits
+        half_levels, max_code = levels * 0.5, levels - 1
+        valid = []
         for start in range(0, len(tokens), _ROWS):
             chunk = hs[start : start + _ROWS]
-            if not torch.isfinite(chunk).all():
-                raise ValueError("SpecZip cannot encode non-finite hidden states")
+            valid.append(torch.isfinite(chunk).all())
             x = chunk[:, :-1].flatten(1)
-            if self.coords.numel():
-                escape = _sink_norm(x, self.coords) > self.threshold
-                indices.append(escape.nonzero().flatten() + start)
-                rows.append(x[escape])
-                x = x[~escape]
+            if coords.numel():
+                escape = _sink_norm(x, coords) > self.threshold
+                if escape.any():
+                    escaped = escape.nonzero().flatten()
+                    indices.append(escaped + start)
+                    take = escaped.to(device=x.device, dtype=torch.int32)
+                    rows.append(x.index_select(0, take).cpu())
+                    if len(escaped) == len(x):
+                        continue
+                    keep = (~escape).nonzero().flatten()
+                    x = x.index_select(0, keep.to(device=x.device, dtype=torch.int32))
+            if not self.bits.numel():
+                codes.append(torch.empty(len(x), self.row_bytes, dtype=torch.uint8))
+                continue
+            if x.device != mean.device:
+                # Send BF16 rows, then promote to FP32 on the destination.
+                x = x.contiguous().to(mean.device, non_blocking=True)
             # 2**b equal-width bins over [-3*sigma, 3*sigma], clipped tails.
-            projected = (x.to(self.mean) - self.mean) @ self.basis
-            scaled = (projected / self.step + levels * 0.5).floor().clamp_min_(0)
-            quantized = torch.minimum(scaled, levels - 1).long()
-            codes.append(pack_codes(quantized, self.bits).cpu())
+            with torch.autocast(device_type=mean.device.type, enabled=False):
+                projected = (x.float() - mean) @ basis
+                scaled = (projected / step + half_levels).floor().clamp_min_(0)
+                quantized = torch.minimum(scaled, max_code).to(torch.uint8)
+            # Bounded D2H transfer. All bit operations and scatter stay on CPU.
+            codes.append(pack_codes(quantized.cpu(), self.bits))
+        if valid and not torch.stack(valid).all():
+            raise ValueError("SpecZip cannot encode non-finite hidden states")
         return {
             "speczip_id": self.codec_id.clone(),
             "token_ids": tokens.clone(),
-            **self._encode_teacher(hs[:, -1]),
+            **self._encode_teacher(hs[:, -1].cpu()),
             "speczip_codes": torch.cat(codes)
             if codes
             else torch.empty(0, self.row_bytes, dtype=torch.uint8),
@@ -438,6 +468,59 @@ class SpecZipCodec:
                 raise ValueError(f"Invalid {key}, expected {shape} and {dtype}")
 
     @torch.no_grad()
+    def prepare_for_cache(
+        self,
+        sample: dict[str, torch.Tensor],
+        tokens: list[int],
+        *,
+        allow_prefix: bool = False,
+    ) -> dict[str, torch.Tensor]:
+        """Validate packed vLLM output and trim a causal prefix without PCA decode.
+
+        Ordinary and escaped rows use separate streams. Check the entire response
+        before shortening it, just as for the uncompressed multimodal path.
+        """
+        ids = _tokens(sample)
+        n = len(tokens)
+        if (not allow_prefix and len(ids) != n) or ids[:n].tolist() != tokens:
+            raise ValueError("SpecZip token IDs do not match the requested tokens")
+        self._check_payload(sample, len(ids))
+        indices = sample["speczip_indices"]
+        rows = sample["speczip_rows"]
+        codes = sample["speczip_codes"]
+        teacher = sample["speczip_teacher"]
+        scales = sample.get(_TEACHER_SCALES)
+        used = int(self.bits.sum()) % 8
+        if used and (codes[:, -1] >> used).any():
+            raise ValueError("Nonzero padding in packed SpecZip codes")
+        if not torch.isfinite(rows).all():
+            raise ValueError("Non-finite SpecZip escape rows")
+        for start in range(0, len(ids), _ROWS):
+            part = slice(start, start + _ROWS)
+            block = teacher[part]
+            if scales is not None:
+                block = dequantize_fp8_tensor(
+                    block, scales[part], dtype=torch.float32
+                ).bfloat16()
+            if not torch.isfinite(block).all():
+                raise ValueError("Non-finite SpecZip teacher")
+        if n == len(ids):
+            return sample
+
+        escaped = int((indices < n).sum())
+        prefix = {
+            "token_ids": ids[:n].clone(),
+            "speczip_id": self.codec_id.clone(),
+            "speczip_indices": indices[:escaped].clone(),
+            "speczip_rows": rows[:escaped].clone(),
+            "speczip_codes": codes[: n - escaped].clone(),
+            "speczip_teacher": teacher[:n].clone(),
+        }
+        if scales is not None:
+            prefix[_TEACHER_SCALES] = scales[:n].clone()
+        return prefix
+
+    @torch.no_grad()
     def decode(self, sample: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         """Reconstruct the unshifted auxiliary and teacher tensor for either drafter."""
         tokens = _tokens(sample)
@@ -459,14 +542,19 @@ class SpecZipCodec:
         ordinary = torch.ones(len(tokens), dtype=torch.bool)
         ordinary[indices] = False
         positions = ordinary.nonzero().flatten()
-        center = ((1 << self.bits) - 1) * 0.5
+        center = (self.levels - 1) * 0.5
+        if not self.bits.numel():
+            aux[positions] = self.mean.to(out)
+            positions = positions[:0]
         for start in range(0, len(positions), _ROWS):
             selected = positions[start : start + _ROWS]
-            packed = sample["speczip_codes"][start : start + _ROWS].to(self.mean.device)
-            codes = unpack_codes(packed, self.bits)
-            coeffs = (codes.float() - center) * self.step
-            restored = torch.addmm(self.mean, coeffs, self.basis.T)
-            aux[selected] = restored.to(out)
+            packed = sample["speczip_codes"][start : start + _ROWS]
+            codes = unpack_codes(packed, self.bits).to(torch.uint8)
+            codes = codes.to(self.mean.device, non_blocking=True)
+            with torch.autocast(device_type=self.mean.device.type, enabled=False):
+                coeffs = (codes.float() - center) * self.step
+                restored = torch.addmm(self.mean, coeffs, self.basis.T)
+            aux[selected] = restored.bfloat16().cpu()
         if not all(torch.isfinite(chunk).all() for chunk in out.split(_ROWS)):
             raise ValueError("Non-finite decoded SpecZip hidden states")
         return {"token_ids": tokens, "hidden_states": out}
