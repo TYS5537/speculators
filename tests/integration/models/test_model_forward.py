@@ -5,20 +5,34 @@ for training, multi-batch, and vocab boundary scenarios, plus model-specific
 parameter variation tests.
 """
 
+import copy
+import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 import torch
 from hs_connectors.speczip import SpecZipCodec
+from safetensors import safe_open
+from safetensors.torch import save_file
+from transformers import Qwen3ForCausalLM
 
+from hs_connectors import SpecZipTransfer
+from scripts.evaluate import dspark_offline_eval
+from scripts.launch_vllm import _eval_draft_options
+from speculators import SpeculatorModel, SpeculatorModelConfig
 from speculators.losses import resolve_loss_config
 from speculators.losses.eager import tv_loss
 from speculators.models.eagle3.data import shift_batch
+from speculators.train.checkpointer import SingleGPUCheckpointer
 from tests.conftest import requires_cuda
 from tests.integration.conftest import (
     HIDDEN_SIZE,
+    TINY_QWEN3_CONFIG,
     VOCAB_SIZE,
     make_batch,
     make_dspark_model,
@@ -132,10 +146,32 @@ def draft_vocab_model(request):
 # ---------------------------------------------------------------------------
 
 
+@torch.inference_mode()
+def _greedy_draft(model, target, ids, states):
+    """Propose from ordinary target features, without a teacher or a codec."""
+    model.eval()
+    if model.config.speculators_model_type == "leagle":
+        tokens, scores = model.propose(states, ids[:, -1:], num_tokens=2)
+        assert torch.isfinite(scores).all()
+        return tokens
+    runner = dspark_offline_eval.DSparkOfflineRunner(
+        target, model, None, SimpleNamespace(temperature=0.0, spec_tokens=2)
+    )
+    proposal = runner._propose(
+        context=SimpleNamespace(target_hidden_states=states),
+        output_ids=ids,
+        position_ids=None,
+        start=states.shape[1],
+    )
+    return proposal.verify_input_ids[:, 1:]
+
+
 @pytest.mark.parametrize("spec", ALL_SPECS)
 @pytest.mark.parametrize("teacher_compression", ["bf16", "fp8"])
-def test_speczip_training_step_cpu(spec, teacher_compression):
-    """Round-trip a held-out sequence before alignment, collation and loss."""
+def test_speczip_training_step_cpu(spec, teacher_compression, tmp_path, monkeypatch):
+    """Train with packed HS, discard the cache, reload and draft from raw HS."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(dspark_offline_eval, "torch", torch)
     rng = torch.Generator().manual_seed(32)
     data = torch.randn(
         512, HIDDEN_MULTIPLIER + 1, HIDDEN_SIZE, dtype=torch.bfloat16, generator=rng
@@ -145,7 +181,12 @@ def test_speczip_training_step_cpu(spec, teacher_compression):
     )
     sample = _make_samples([48])[0]
     raw = {"token_ids": sample["input_ids"], "hidden_states": data[400:448]}
-    restored = codec.decode(codec.encode(raw))["hidden_states"]
+    with TemporaryDirectory(dir=tmp_path) as folder:
+        cache = Path(folder)
+        codec.save(cache / "speczip.safetensors")
+        save_file(codec.encode(raw), cache / "hs_0.safetensors")
+        restored = SpecZipTransfer(cache).get_cached(0)["hidden_states"]
+    del codec
     assert restored.dtype == torch.bfloat16
     assert torch.equal(restored[:, -1], raw["hidden_states"][:, -1]) == (
         teacher_compression == "bf16"
@@ -160,6 +201,11 @@ def test_speczip_training_step_cpu(spec, teacher_compression):
         device="cpu",
     )
     model = spec.factory(device="cpu", draft_attn_impl="sdpa")
+    target = Qwen3ForCausalLM(copy.deepcopy(TINY_QWEN3_CONFIG)).bfloat16().eval()
+    target.save_pretrained(tmp_path / "target")
+    model.config.speculators_config.verifier.name_or_path = "./target"
+    model._load_verifier_weights(overwrite_embed_tokens=True, overwrite_lm_head=True)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
     _, loss, _ = model(
         **batch,
         **spec.forward_kwargs,
@@ -171,6 +217,42 @@ def test_speczip_training_step_cpu(spec, teacher_compression):
     grads = [p.grad for p in model.parameters() if p.grad is not None]
     assert any(g.abs().max() > 0 for g in grads)
     assert all(g.isfinite().all() for g in grads)
+    optimizer.step()
+
+    root = tmp_path / "checkpoints"
+    SingleGPUCheckpointer(root).save_checkpoint(model, optimizer, epoch=1)
+    checkpoint = root / "1"
+    config_text = (checkpoint / "config.json").read_text(encoding="utf-8")
+    assert "speczip" not in config_text.lower()
+    assert json.loads(config_text)["speculators_model_type"] == spec.name
+    assert not (checkpoint / "speczip.safetensors").exists()
+    with safe_open(checkpoint / "model.safetensors", framework="pt") as weights:
+        keys = weights.keys()
+        assert not any("speczip" in key.lower() for key in keys)
+    if spec.name == "dspark":
+        args = SimpleNamespace(
+            spec_model=checkpoint, spec_method=None, spec_tokens=None
+        )
+        assert _eval_draft_options(args, []) == ("dspark", model.block_size)
+    config = SpeculatorModelConfig.from_pretrained(checkpoint)
+    config.transformer_layer_config._attn_implementation = "sdpa"
+    reloaded = SpeculatorModel.from_pretrained(
+        checkpoint, config=config, local_files_only=True, dtype=torch.bfloat16
+    )
+    assert type(reloaded) is type(model)
+    assert reloaded.target_layer_ids == model.target_layer_ids
+    assert reloaded.fc.in_features == HIDDEN_MULTIPLIER * HIDDEN_SIZE
+    torch.testing.assert_close(reloaded.fc.weight, model.fc.weight, rtol=0, atol=0)
+
+    ids = torch.arange(9).unsqueeze(0)
+    with torch.inference_mode():
+        outputs = target(ids[:, :-1], output_hidden_states=True, use_cache=False)
+        states = torch.cat(
+            [outputs.hidden_states[i] for i in model.target_layer_ids], -1
+        )
+    expected = _greedy_draft(model, target, ids, states)
+    assert expected.shape == (1, 2)
+    assert torch.equal(_greedy_draft(reloaded, target, ids, states), expected)
 
 
 @requires_cuda

@@ -1,5 +1,10 @@
+import json
 import os
+import sys
 
+import pytest
+
+from scripts import launch_vllm
 from scripts.launch_vllm import (
     DEFAULT_RENDERER_NUM_WORKERS,
     _preprocessing_workers,
@@ -8,6 +13,57 @@ from scripts.launch_vllm import (
     render_throughput_defaults,
 )
 from speculators.data_generation.preprocessing import default_preprocessing_workers
+
+
+@pytest.mark.parametrize(
+    ("kind", "options", "expected"),
+    [
+        ("dspark", [], ["--spec-tokens", "6", "--spec-method", "dspark"]),
+        (
+            "dspark",
+            ["--spec-tokens", "3"],
+            ["--spec-tokens", "3", "--spec-method", "dspark"],
+        ),
+        ("dspark", ["--spec-method", "custom"], ["--spec-method", "custom"]),
+        (
+            "dspark",
+            ["--", "--speculative-config", "{}"],
+            ["--speculative-config", "{}"],
+        ),
+        ("leagle", [], []),
+        ("eagle3", [], []),
+    ],
+)
+def test_eval_uses_local_dspark_metadata(
+    tmp_path, monkeypatch, kind, options, expected
+):
+    draft = tmp_path / "draft"
+    draft.mkdir()
+    config = {
+        "speculators_model_type": kind,
+        "block_size": 7,
+        "sample_from_anchor": False,
+        "speculators_config": {"proposal_methods": [{"speculative_tokens": 6}]},
+    }
+    (draft / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "launch_vllm.py",
+            "eval",
+            "target",
+            "--spec-model",
+            str(draft),
+            "--provenance-dir",
+            str(tmp_path / "run"),
+            "--dry-run",
+            *options,
+        ],
+    )
+    args, extra = launch_vllm.parse_args()
+    cmd = launch_vllm._build_eval_cmd(args, [arg for arg in extra if arg != "--"])
+    assert cmd[cmd.index("--spec-model") + 1 :] == [str(draft), *expected]
 
 
 def test_render_defaults_are_added():

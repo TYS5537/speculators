@@ -4,6 +4,8 @@ Launches a vLLM server configured for hidden states extraction, used for online 
 
 Use `train MODEL` to run the extractor. Pass `--provenance-dir` with the run directory to record the command, patch and checkpoint hash. When using `eval MODEL --spec-model DRAFTER`, keep the additional drafter hash with the evaluation results.
 
+For [local DSpark checkpoints](../user_guide/tutorials/serve_vllm.md), `eval` reads the method and proposal length from the saved draft configuration. Explicit `--spec-method` and `--spec-tokens` options take precedence. The inference server needs no SpecZip options, even after training with compressed features.
+
 ## Basic Usage
 
 ```bash

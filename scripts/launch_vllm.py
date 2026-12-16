@@ -320,13 +320,13 @@ def parse_args():
         "--spec-tokens",
         type=int,
         default=None,
-        help="Number of speculative tokens",
+        help="Proposal length (defaults to the local DSpark checkpoint setting)",
     )
     eval_parser.add_argument(
         "--spec-method",
         type=str,
         default=None,
-        help="Speculative decoding method (optional)",
+        help="Speculative decoding method (auto-detected for local DSpark drafts)",
     )
     _add_shared_args(eval_parser)
 
@@ -816,7 +816,32 @@ def _build_train_cmd(args, vllm_args):
     )
 
 
+def _eval_draft_options(args, vllm_args):
+    """Read only the serving metadata of a local Speculators DSpark draft."""
+    method, tokens = args.spec_method, args.spec_tokens
+    # Preserve custom methods and explicit vLLM settings after the separator.
+    if method not in (None, "dspark") or any(
+        flag.replace("_", "-").startswith(
+            ("--speculative-config", "-sc", "--spec-method", "--spec-tokens")
+        )
+        for flag in vllm_args
+    ):
+        return method, tokens
+    path = Path(args.spec_model) / "config.json"
+    if not path.is_file():
+        return method, tokens
+    config = json.loads(path.read_text(encoding="utf-8"))
+    if config.get("speculators_model_type") != "dspark":
+        return method, tokens
+    if tokens is None:
+        proposals = config.get("speculators_config", {}).get("proposal_methods")
+        if proposals:
+            tokens = proposals[0].get("speculative_tokens")
+    return "dspark", tokens
+
+
 def _build_eval_cmd(args, vllm_args):
+    method, tokens = _eval_draft_options(args, vllm_args)
     cmd = [
         sys.executable,
         "-m",
@@ -826,10 +851,10 @@ def _build_eval_cmd(args, vllm_args):
         "--spec-model",
         args.spec_model,
     ]
-    if args.spec_tokens is not None:
-        cmd.extend(["--spec-tokens", str(args.spec_tokens)])
-    if args.spec_method is not None:
-        cmd.extend(["--spec-method", args.spec_method])
+    if tokens is not None:
+        cmd.extend(["--spec-tokens", str(tokens)])
+    if method is not None:
+        cmd.extend(["--spec-method", method])
     cmd.extend(vllm_args)
     return cmd
 

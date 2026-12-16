@@ -108,6 +108,20 @@ SPECZIP_CACHE=./zipped_hs/qwen3_4b_700k OUTPUT_DIR=./output/dspark_sz16 \
 --hidden-states-backend speczip --hidden-states-path ./zipped_hs/qwen3_4b_700k --on-missing raise
 ```
 
+### 训练完成后移除压缩适配器
+
+`SpecZipTransfer` 只在训练数据加载阶段工作。解码后，五层 Qwen3-4B 辅助 HS 仍以 12,800 维输入原有的 FC。码本和解码器不进入模型权重。推理时使用相同目标模型实时输出的原始 HS，保持取层顺序一致。无需合并权重、转码 checkpoint 或复制 `zipped_hs/` 到推理机器。保留原始训练记录以便复现。
+
+使用上文的 DSpark 输出目录，可在支持 [DSpark 格式](https://github.com/vllm-project/vllm/blob/main/vllm/transformers_utils/configs/speculators/algos.py)的 vLLM 环境执行以下命令。启动脚本从本地 checkpoint 的 `config.json` 读取方法和提议长度。详见[推理指南](tutorials/serve_vllm.md)。
+
+```bash
+python scripts/launch_vllm.py eval ../../Qwen3-4B \
+    --spec-model ./output/dspark_sz16/checkpoints/checkpoint_best \
+    --provenance-dir ./output/dspark_sz16/serve
+```
+
+LEAGLE 也能移除压缩适配器并直接读取原始 HS。其循环推理需要独立的运行时支持，当前分支提供 [LEAGLE 离线评测](algorithms/leagle.md#offline-acceptance-length-evaluation)。不要将 LEAGLE 的方法名改为 `dspark` 或 `eagle3`。
+
 ### 边训练边缓存
 
 已有校准码本时，在训练 CLI 中使用 `--hidden-states-backend speczip --hidden-states-path ./cache/fit16 --on-missing generate --on-generate cache`。服务端启用同一码本时，训练端直接解码压缩响应。仍使用 `file` 服务或启动 `speczip` 服务时省略 `--speczip-codec`，则 vLLM 写出 BF16 临时文件，训练端负责压缩再解码。两条路径的首次训练均使用解码结果。`--on-generate delete` 会删除生成文件。
