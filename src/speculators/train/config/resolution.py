@@ -15,10 +15,6 @@ from pydantic import ValidationError
 from pydantic.fields import FieldInfo
 
 from hs_connectors import HiddenStatesBackend
-from speculators.models.mmuse.config import (
-    MMUSE_OPTION_FIELDS,
-    validate_mmuse_options,
-)
 from speculators.train.config.cli_fields import (
     _annotation_spec,  # noqa: F401
     field_argument_kwargs,
@@ -80,17 +76,10 @@ def _required_flags() -> dict[str, str]:
 REQUIRED_FLAGS: dict[str, str] = _required_flags()
 
 
-# Algorithm group -> the speculator types that consume it. A group set to a
-# non-default value under a speculator_type absent from its set is ignored, and
-# warns. DFlash2 and DSpark share the DFlash backbone group; their exclusive
-# architecture knobs remain in their own groups. eagle3 uses no group.
+# Keep the existing backbone group name for DSpark run.yaml compatibility.
 _ALGORITHM_GROUP_USERS: dict[str, frozenset[str]] = {
-    "dflash": frozenset({"dflash", "dflash2", "dspark", "mmuse"}),
-    "dflash2": frozenset({"dflash2"}),
-    "dspark": frozenset({"dspark", "mmuse"}),
-    "mmuse": frozenset({"mmuse"}),
-    "peagle": frozenset({"peagle"}),
-    "mtp": frozenset({"mtp"}),
+    "dflash": frozenset({"dspark"}),
+    "dspark": frozenset({"dspark"}),
 }
 
 
@@ -176,9 +165,7 @@ def _add_field_argument(
             kwargs["choices"] = choices
         else:
             kwargs.pop("choices", None)
-    # Keep the previously unambiguous spelling after adding --correction-logit-feedback.
-    aliases = ["--correction-l"] if name == "correction_lm_head_fusion" else []
-    parser.add_argument(_dest_to_flag(name), *aliases, dest=name, **kwargs)
+    parser.add_argument(_dest_to_flag(name), dest=name, **kwargs)
     if name == "no_resume_from_checkpoint":
         parser.add_argument(
             "--resume-from-checkpoint",
@@ -253,27 +240,12 @@ def build_parser() -> argparse.ArgumentParser:
         "exit, so a working invocation can be scaffolded into a shareable config.",
     )
     add_config_cli_arguments(parser)
-    selector = parser.add_mutually_exclusive_group()
-    selector.add_argument(
-        "--dflash2-selector-greedy",
-        dest="dflash2_selector_search_mode",
-        action="store_const",
-        const="greedy",
-        default=argparse.SUPPRESS,
-    )
-    selector.add_argument(
-        "--dflash2-selector-global",
-        dest="dflash2_selector_search_mode",
-        action="store_const",
-        const="global",
-        default=argparse.SUPPRESS,
-    )
     return parser
 
 
 def _validate_draft_init(cfg: TrainConfig, provided: set[str]) -> None:
     reason = draft_init_conflict(
-        cfg.speculator_type, cfg.draft.from_pretrained, cfg.draft.draft_config, provided
+        cfg.draft.from_pretrained, cfg.draft.draft_config, provided
     )
     if reason:
         raise ConfigError(reason)
@@ -378,29 +350,13 @@ def build_from_sources(
     _warn_mismatched_algorithm_blocks(cfg, provided)
     _validate_draft_init(cfg, provided)
     _validate_required(cfg)
-    _validate_extensions(cfg, provided)
-    return cfg
-
-
-def _validate_extensions(cfg: TrainConfig, provided: set[str]) -> None:
-    if (
-        cfg.speculator_type != "mmuse"
-        and not cfg.draft.from_pretrained
-        and provided & MMUSE_OPTION_FIELDS
-    ):
-        raise ConfigError("MMuse architecture options require --speculator-type mmuse")
-    if cfg.speculator_type == "mmuse":
-        try:
-            validate_mmuse_options(
-                cfg.flatten(), partial=bool(cfg.draft.from_pretrained)
-            )
-        except ValueError as exc:
-            raise ConfigError(str(exc)) from exc
     if cfg.data.dsv4_external_arrow and (
         cfg.data.legacy_data
+        or cfg.speculator_type != "dspark"
         or cfg.draft.target_hidden_state_format != "deepseek_v4_mean_hc_head"
     ):
-        raise ConfigError("--dsv4-external-arrow requires DSV4 Arrow training")
+        raise ConfigError("--dsv4-external-arrow requires DSV4 DSpark Arrow training")
+    return cfg
 
 
 def _validate_required(cfg: TrainConfig) -> None:

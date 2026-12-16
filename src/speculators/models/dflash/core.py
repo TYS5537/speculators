@@ -1,4 +1,3 @@
-import logging
 from collections.abc import Sequence
 from typing import ClassVar
 
@@ -14,9 +13,8 @@ from transformers.models.qwen3.modeling_qwen3 import (
 
 from speculators.model import DraftVocabMixin, SpeculatorModel
 from speculators.models.attention import create_float_mask
-from speculators.models.dflash import DFlashSpeculatorConfig
 from speculators.models.dflash.attention import create_anchor_block_mask_mod
-from speculators.models.dflash.metrics import compute_metrics
+from speculators.models.dflash.config import DFlashSpeculatorConfig
 from speculators.models.dflash.model_definitions import (
     Qwen3DFlashDecoderLayer,
 )
@@ -26,66 +24,19 @@ from speculators.models.dflash.utils import (
     get_base_indices_for_anchored_blocks,
     select_anchors,
 )
-from speculators.models.metrics import (
-    LossConfig,
-    resolve_training_loss,
-)
 from speculators.models.utils import (
-    conditional_torch_compile,
     flatten_rope_parameters,
     resolve_target_layer_ids,
     resolve_verifier_norm_class,
 )
 
-logger = logging.getLogger(__name__)
-
-# Compile so the mask builds block-sparse instead of materializing DFlash's huge
-# dense [Q, KV] grid every step. (No benefit for EAGLE3's small autoregressive mask.)
+# Build a sparse block mask without materializing the dense [Q, KV] grid.
 _compiled_create_block_mask = torch.compile(create_block_mask)
 
 
-def _reject_enhanced_baseline_features(
-    algorithm: str, options: dict | DFlashSpeculatorConfig
-) -> None:
-    """Reject MMuse-only options before a baseline factory can discard them."""
-    if algorithm not in {"dflash", "dspark"}:
-        return
-    get_option = (
-        options.get
-        if isinstance(options, dict)
-        else lambda name, default: getattr(options, name, default)
-    )
-    enhanced_features = (
-        "dflash_context_residual",
-        "dflash_block_position_embedding",
-        "dflash_gated_layer_fusion",
-        "dflash2_dynamic_conv",
-        "dflash2_candidate_selector",
-        "enable_correction_head",
-        "correction_hidden_aux_loss",
-        "correction_lm_head_fusion",
-        "correction_hidden_feedback",
-        "correction_project_corrected_hidden",
-        "correction_with_markov",
-        "correction_rollout_metrics",
-        "correction_base_diagnostics",
-    )
-    enabled_features = [name for name in enhanced_features if get_option(name, False)]
-    for name, default in (
-        ("selector_correction_feedback", "static"),
-        ("correction_output_mode", "hidden"),
-    ):
-        if get_option(name, default) != default:
-            enabled_features.append(name)
-    if enabled_features:
-        raise ValueError(
-            "DFlash and DSpark are baseline architectures; these features "
-            f"require the mmuse architecture: {', '.join(enabled_features)}"
-        )
-
-
-@SpeculatorModel.register("dflash")
 class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
+    """Internal anchored-block backbone for DSpark."""
+
     config_class: ClassVar[type[DFlashSpeculatorConfig]] = DFlashSpeculatorConfig  # type: ignore[misc]
     _needs_full_verifier_distribution: ClassVar[bool] = True
     supports_gradient_checkpointing = True
@@ -111,7 +62,6 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         self,
         config: DFlashSpeculatorConfig,
     ) -> None:
-        _reject_enhanced_baseline_features(config.speculators_model_type, config)
         # Forcibly override config settings
         if config.transformer_layer_config._attn_implementation is None:  # noqa: SLF001
             config.transformer_layer_config._attn_implementation = (  # noqa: SLF001
@@ -169,7 +119,6 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             hidden_size,
             bias=False,
         )
-        self._init_layer_fusion(config, hidden_size, num_target_layers)
 
         self.hidden_norm = Qwen3RMSNorm(
             hidden_size,
@@ -181,18 +130,7 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         )
         self.verifier_norm.weight.requires_grad = False
 
-        self._init_query_features(config, hidden_size)
-
-        # Warn if using DFlash with sample_from_anchor=True (may not be supported)
-        if type(self).__name__ == "DFlashDraftModel" and config.sample_from_anchor:
-            logger.warning(
-                "DFlash with sample_from_anchor=True may not be supported in "
-                "all inference engines (e.g., vLLM). Verify compatibility with your "
-                "deployment target."
-            )
-
         self.post_init()
-        self._reset_backbone_extensions(config)
         # Verifier-owned weights are reconstructed on load. Keep a reduced-vocab
         # lm_head serialized because current runtimes cannot derive it from the
         # full verifier head.
@@ -217,19 +155,6 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
     ) -> Qwen3DFlashDecoderLayer:
         return Qwen3DFlashDecoderLayer(config.transformer_layer_config, layer_idx)
 
-    def _init_layer_fusion(
-        self, config: DFlashSpeculatorConfig, hidden_size: int, num_target_layers: int
-    ) -> None:
-        """Extension point after the shared verifier-state projection."""
-
-    def _init_query_features(
-        self, config: DFlashSpeculatorConfig, hidden_size: int
-    ) -> None:
-        """Extension point for block-query conditioning before initialization."""
-
-    def _reset_backbone_extensions(self, config: DFlashSpeculatorConfig) -> None:
-        """Extension point for identity-initialized optional modules."""
-
     @property
     def target_layer_ids(self) -> list[int]:
         """Target layer IDs for auxiliary hidden states."""
@@ -242,55 +167,12 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             overwrite_lm_head=not self.use_draft_vocab,
         )
 
-    @classmethod
-    def from_training_args(
-        cls,
-        verifier_config: "PretrainedConfig",
-        t2d: torch.Tensor | None = None,
-        d2t: torch.Tensor | None = None,
-        **kwargs,
-    ) -> "DFlashDraftModel":
-        """Create DFlash model from training arguments.
-
-        Args:
-            verifier_config: Verifier model configuration. This should be a config
-                with num_hidden_layers set to the number of DRAFT layers (created
-                by create_transformer_layer_config in train.py).
-            t2d: Target-to-draft vocabulary mapping tensor (optional)
-            d2t: Draft-to-target vocabulary mapping tensor (optional)
-            **kwargs: Training arguments with DFlash-specific params
-                - draft_vocab_size: Size of draft vocabulary
-                - block_size: Block size for draft predictions (default: 8)
-                - verifier_name_or_path: Path to verifier model
-
-        Returns:
-            Initialized DFlashDraftModel
-
-        Note:
-            The number of draft layers is encoded in verifier_config.num_hidden_layers,
-            following the same pattern as EAGLE3.
-        """
-        config = DFlashSpeculatorConfig(
-            **cls._build_base_config_kwargs("dflash", verifier_config, **kwargs)
-        )
-
-        model = cls(config=config)
-        model.load_vocab_mappings(t2d, d2t)
-        model.load_verifier_weights()
-        return model
-
     @staticmethod
     def _build_base_config_kwargs(
-        algorithm: str,
         verifier_config: "PretrainedConfig",
         **kwargs,
     ) -> dict:
-        """Shared DFlash-family config kwargs for ``from_training_args``.
-
-        DSpark reuses this and appends its Markov/confidence/loss fields.
-        """
-        _reject_enhanced_baseline_features(algorithm, kwargs)
-
+        """Build shared decoder and target settings for DSpark."""
         from speculators.config import SpeculatorsConfig  # noqa: PLC0415
 
         target_layer_ids = resolve_target_layer_ids(
@@ -301,13 +183,9 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         )
         block_size = kwargs.get("block_size", 8)
 
-        default_sample_from_anchor = algorithm == "dspark"
-        sample_from_anchor_arg = kwargs.get("sample_from_anchor")
-        sample_from_anchor = (
-            default_sample_from_anchor
-            if sample_from_anchor_arg is None
-            else sample_from_anchor_arg
-        )
+        sample_from_anchor = kwargs.get("sample_from_anchor")
+        if sample_from_anchor is None:
+            sample_from_anchor = True
 
         # Calculate speculative tokens based on sample_from_anchor
         # False: anchor is bonus token (block_size - 1 tokens)
@@ -327,37 +205,11 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             "sliding_window_non_causal": kwargs.get("sliding_window_non_causal", False),
             "sample_from_anchor": sample_from_anchor,
             "speculators_config": SpeculatorsConfig.greedy_for_verifier(
-                algorithm=algorithm,
+                algorithm="dspark",
                 speculative_tokens=speculative_tokens,
                 verifier_name_or_path=kwargs["verifier_name_or_path"],
             ),
         }
-
-    @staticmethod
-    def get_trainer_kwargs(**kwargs) -> tuple[dict, dict]:
-        """Get training and validation kwargs for DFlash.
-
-        Args:
-            **kwargs: Training arguments
-
-        Returns:
-            Tuple of (train_call_kwargs, val_call_kwargs)
-        """
-        loss_config = resolve_training_loss(**kwargs)
-        gamma = kwargs.get("dflash_decay_gamma", 4.0)
-        max_anchors = kwargs.get("max_anchors", 3072)
-        per_position_loss_weight = kwargs.get(
-            "per_position_loss_weight", "fixed-exp-decay"
-        )
-        dpace_alpha = kwargs.get("dpace_alpha", 0.5)
-        shared = {
-            "loss_config": loss_config,
-            "gamma": gamma,
-            "max_anchors": max_anchors,
-            "per_position_loss_weight": per_position_loss_weight,
-            "dpace_alpha": dpace_alpha,
-        }
-        return dict(shared), dict(shared)
 
     @property
     def mask_token_id(self) -> int:
@@ -427,26 +279,9 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
 
         return full_attn_mask, sliding_window_attn_mask, anchor_positions, anchor_valid
 
-    def _prepare_target_hidden(
-        self, hidden_states: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """Project the concatenated verifier states into the draft hidden space."""
-        return self.fc(hidden_states), None
-
     def _fuse_target_hidden(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """Return the existing shared FC plus token-adaptive target context."""
-        shared_projection, _ = self._prepare_target_hidden(hidden_states)
-        return self.hidden_norm(shared_projection)
-
-    def _condition_noise_embedding(
-        self,
-        noise_embedding: torch.Tensor,
-        fused_context: torch.Tensor,  # noqa: ARG002
-        anchor_positions: torch.Tensor,  # noqa: ARG002
-        document_ids: torch.Tensor,  # noqa: ARG002
-    ) -> torch.Tensor:
-        """Extension point for block-query conditioning; baseline is unchanged."""
-        return noise_embedding
+        """Project concatenated verifier states into the draft hidden space."""
+        return self.hidden_norm(self.fc(hidden_states))
 
     def set_activation_checkpointing(
         self, enabled: bool, *, layer_ids: Sequence[int] | None = None
@@ -515,12 +350,6 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         # shape: [1, num_anchors*block_size, hidden_size]
 
         fc_output = self._fuse_target_hidden(hidden_states)
-        noise_embedding = self._condition_noise_embedding(
-            noise_embedding,
-            fc_output,
-            anchor_positions,
-            document_ids,
-        )
         # shape: [1, total_seq_len, hidden_size]
 
         mask_position_ids = get_base_indices_for_anchored_blocks(
@@ -624,53 +453,3 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             target_log_normalizer,
             target_argmax_ids,
         )
-
-    @conditional_torch_compile
-    def forward(
-        self,
-        hidden_states: torch.Tensor,  # shape: [1,total_seq_len,num_hidden*hidden_size]
-        input_ids: torch.Tensor,  # shape: [1, total_seq_len]
-        loss_mask: torch.Tensor,  # shape: [1, total_seq_len]
-        verifier_last_hidden_states: torch.Tensor,  # shape: [1, total_seq_len, hidden_size] # noqa: E501
-        document_ids: torch.Tensor,  # shape: [1, total_seq_len]
-        position_ids: torch.Tensor | None = None,  # shape: [1, total_seq_len]
-        loss_config: LossConfig | None = None,
-        gamma: float = 4.0,
-        max_anchors: int = 3072,
-        per_position_loss_weight: str = "fixed-exp-decay",
-        dpace_alpha: float = 0.5,
-        **kwargs,
-    ):
-        (
-            hidden,
-            logits,
-            targets,
-            aligned_loss_mask,
-            anchored_block_indices,
-            _target_log_normalizer,
-            target_argmax_ids,
-        ) = self._backbone_forward(
-            hidden_states,
-            input_ids,
-            loss_mask,
-            verifier_last_hidden_states,
-            document_ids,
-            position_ids,
-            max_anchors=max_anchors,
-            **kwargs,
-        )
-        if logits is None:
-            raise RuntimeError("DFlash forward requires projected draft logits")
-        loss, metrics = compute_metrics(
-            logits,
-            targets,
-            aligned_loss_mask,
-            self.block_size,
-            gamma=gamma,
-            loss_config=loss_config,
-            per_position_loss_weight=per_position_loss_weight,
-            dpace_alpha=dpace_alpha,
-            sample_from_anchor=self.config.sample_from_anchor,
-            target_argmax_ids=target_argmax_ids,
-        )
-        return None, loss, metrics

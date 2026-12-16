@@ -1,4 +1,4 @@
-name: MMuse CPU tests
+name: LEAGLE and DSpark CPU tests
 
 on:
   pull_request:
@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  mmuse-training-resume:
+  drafter-tests:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -34,7 +34,6 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v7
       - name: Install CPU model test dependencies
-        # A fixed baseline for numerical resume checks, not a backend version matrix.
-        run: uv pip install ./hs_connectors . -r tests/mmuse_cpu_requirements.txt
-      - name: Run all MMuse CPU and training-resume regressions
-        run: make test-mmuse
+        run: uv pip install ./hs_connectors . -r tests/drafter_cpu_requirements.txt
+      - name: Run drafter and HS codec tests
+        run: make test-drafters

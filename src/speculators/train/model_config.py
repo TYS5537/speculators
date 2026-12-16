@@ -8,8 +8,6 @@ from pathlib import Path
 
 from transformers import PretrainedConfig
 
-from speculators.models.mmuse.config import MMUSE_OPTION_FIELDS, validate_mmuse_options
-
 
 def validate_leagle_block_size(
     width: int, steps: int | None, *, saved: int | None = None, upgrade: bool = False
@@ -111,43 +109,8 @@ PRETRAINED_MODEL_CONFIG_FLAGS: dict[str, str] = {
     "block_size": "--block-size",
     "sample_from_anchor": "--sample-from-anchor",
     "sliding_window_non_causal": "--sliding-window-non-causal",
-    "dflash_context_residual": "--dflash-context-residual",
-    "dflash_block_position_embedding": "--dflash-block-position-embedding",
-    "dflash_gated_layer_fusion": "--dflash-gated-layer-fusion",
-    "dflash2_dynamic_conv": "--dflash2-dynamic-conv",
-    "dflash2_conv_kernel_size": "--dflash2-conv-kernel-size",
-    "dflash2_conv_group_size": "--dflash2-conv-group-size",
-    "dflash2_candidate_selector": "--dflash2-candidate-selector",
-    "dflash2_selector_rank": "--dflash2-selector-rank",
-    "dflash2_selector_top_k": "--dflash2-selector-top-k",
-    "dflash2_selector_search_mode": (
-        "--dflash2-selector-greedy/--dflash2-selector-global"
-    ),
-    "dflash2_selector_loss_weight": "--dflash2-selector-loss-weight",
-    "conv_kernel_size": "--conv-kernel-size",
-    "conv_group_size": "--conv-group-size",
-    "selector_rank": "--selector-rank",
-    "selector_top_k": "--selector-top-k",
     "markov_rank": "--markov-rank",
     "markov_head_type": "--markov-head-type",
-    "enable_correction_head": "--enable-correction-head",
-    "correction_output_mode": "--correction-output-mode",
-    "correction_hidden_size": "--correction-hidden-size",
-    "correction_rank": "--correction-rank",
-    "correction_lm_head_fusion": "--correction-lm-head-fusion",
-    "correction_num_layers": "--correction-num-layers",
-    "correction_num_heads": "--correction-num-heads",
-    "correction_gate_bias": "--correction-gate-bias",
-    "correction_hidden_aux_loss": "--correction-hidden-aux-loss",
-    "correction_hidden_aux_weight": "--correction-hidden-aux-weight",
-    "correction_logit_feedback": "--correction-logit-feedback",
-    "correction_hidden_feedback": "--correction-hidden-feedback",
-    "selector_correction_feedback": "--selector-correction-feedback",
-    "correction_project_corrected_hidden": ("--correction-project-corrected-hidden"),
-    "correction_with_markov": "--correction-with-markov",
-    "correction_markov_gate_bias": "--correction-markov-gate-bias",
-    "correction_rollout_metrics": "--correction-rollout-metrics",
-    "correction_base_diagnostics": "--correction-base-diagnostics",
     "enable_confidence_head": "--enable-confidence-head",
     "confidence_head_with_markov": "--confidence-head-with-markov",
     "confidence_detach_features": "--confidence-detach-features",
@@ -157,16 +120,8 @@ PRETRAINED_RUNTIME_CONFIG_FIELDS = {
     "candidate_head_top_k",
     "candidate_head_loss_weight",
     "candidate_head_chunk_size",
-    "correction_lm_head_fusion",
-    "correction_hidden_aux_weight",
-    "correction_rollout_metrics",
-    "correction_base_diagnostics",
     "confidence_detach_features",
-    "dflash2_selector_loss_weight",
-    "dflash2_selector_search_mode",
 }
-
-MMUSE_MODEL_CONFIG_FIELDS = MMUSE_OPTION_FIELDS
 
 
 def validate_pretrained_destination(source, destination):
@@ -181,29 +136,31 @@ def validate_pretrained_destination(source, destination):
 
 
 def resolve_resume_rollout(
-    checkpoint: Path, algorithm: str, requested: bool | int | None
-) -> bool | int:
-    """Reconcile rollout conditioning with the checkpoint selected for auto-resume."""
+    checkpoint: Path, algorithm: str, requested: int | None
+) -> int:
+    """Check model identity before non-strict weight loading and resolve block width."""
+    from speculators.models.dspark.config import (  # noqa: PLC0415
+        validate_dspark_architecture,
+    )
+    from speculators.models.leagle.config import (  # noqa: PLC0415
+        validate_leagle_rollout,
+    )
+
     path = checkpoint / "config.json"
     config = json.loads(path.read_text(encoding="utf-8"))
-    if algorithm == "leagle":
-        from speculators.models.leagle.config import (  # noqa: PLC0415
-            validate_leagle_rollout,
-        )
-
-        validate_leagle_rollout(
-            config.get("latent_rollout", False),
-            config.get("latent_feedback", "identity"),
-        )
-        field = "leagle_block_size"
-        saved = config.get(field, 1)
-        if type(saved) is not int or saved < 1:
-            raise ValueError(f"Invalid {field} in {path}: {saved!r}")
-    else:
-        field = "correction_logit_feedback"
-        saved = config.get(field, True)
-        if not isinstance(saved, bool):
-            raise ValueError(f"Invalid {field} in {path}: {saved!r}")
+    if config.get("speculators_model_type", algorithm) != algorithm:
+        raise ValueError(f"Cannot resume {algorithm} training from {path}")
+    if algorithm == "dspark":
+        validate_dspark_architecture(config)
+        return config.get("block_size", 7)
+    validate_leagle_rollout(
+        config.get("latent_rollout", False),
+        config.get("latent_feedback", "identity"),
+    )
+    field = "leagle_block_size"
+    saved = config.get(field, 1)
+    if type(saved) is not int or saved < 1:
+        raise ValueError(f"Invalid {field} in {path}: {saved!r}")
     if requested is not None and requested != saved:
         raise ValueError(
             f"Cannot resume {checkpoint} with {field}={requested}: "
@@ -270,14 +227,6 @@ def reconcile_pretrained_config_args(
 ) -> None:
     """Validate the complete checkpoint/CLI merge, then commit it to both objects."""
     provided = set(getattr(args, "_provided_model_config_dests", set()))
-    mmuse_overrides = provided & MMUSE_MODEL_CONFIG_FIELDS
-    if mmuse_overrides and getattr(config, "speculators_model_type", None) != "mmuse":
-        raise ValueError(
-            "Correction, backbone enhancement and Selector options require a "
-            "MMuse checkpoint; --from-pretrained cannot add them to a baseline "
-            "checkpoint. Start a fresh model with --speculator-type mmuse."
-        )
-
     inherited_args, runtime_overrides = plan_pretrained_config_overrides(
         args, config, provided
     )
@@ -285,13 +234,6 @@ def reconcile_pretrained_config_args(
     # Validate the final saved-config/CLI combination before mutating either
     # object. Parser defaults are not checkpoint values, and an invalid runtime
     # override must not leave an otherwise reusable config partially changed.
-    if getattr(config, "speculators_model_type", None) == "mmuse":
-        candidate = {
-            field: getattr(config, field)
-            for field in PRETRAINED_MODEL_CONFIG_FLAGS
-            if hasattr(config, field)
-        }
-        validate_mmuse_options({**candidate, **runtime_overrides})
     if getattr(config, "speculators_model_type", None) == "leagle":
         type(config).from_dict({**config.to_dict(), **runtime_overrides})
 
@@ -310,7 +252,6 @@ def reconcile_pretrained_config_args(
 
 
 def draft_init_conflict(
-    speculator_type: str,
     from_pretrained: str | None,
     draft_config: str | None,
     provided: set[str],
@@ -324,11 +265,6 @@ def draft_init_conflict(
             "--from-pretrained loads a complete draft model and takes precedence "
             "over all other model-definition options, so these conflict with it"
         )
-    elif speculator_type == "mtp":
-        reason = (
-            "--speculator-type mtp reuses the verifier's decoder config, so these "
-            "options do not apply"
-        )
     elif draft_config:
         reason = (
             "--draft-config defines the draft decoder, so these flags conflict with it"
@@ -336,7 +272,7 @@ def draft_init_conflict(
     else:
         return None
 
-    if draft_config and (from_pretrained or speculator_type == "mtp"):
+    if draft_config and from_pretrained:
         conflicting.append("--draft-config")
     return f"{reason} (remove them): {', '.join(conflicting)}" if conflicting else None
 
@@ -347,8 +283,6 @@ def validate_draft_init_args(
     provided: set[str],
 ) -> None:
     """Report draft initialization conflicts through the legacy CLI."""
-    reason = draft_init_conflict(
-        args.speculator_type, args.from_pretrained, args.draft_config, provided
-    )
+    reason = draft_init_conflict(args.from_pretrained, args.draft_config, provided)
     if reason:
         parser.error(reason)

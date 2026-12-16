@@ -2,10 +2,13 @@
 
 Launches a vLLM server configured for hidden states extraction, used for online training or offline hidden states generation.
 
+Use `train MODEL` to run the extractor. Pass `--provenance-dir` with the run directory to record the command, patch and checkpoint hash. When using `eval MODEL --spec-model DRAFTER`, keep the additional drafter hash with the evaluation results.
+
 ## Basic Usage
 
 ```bash
-python scripts/launch_vllm.py meta-llama/Llama-3.1-8B-Instruct 
+python scripts/launch_vllm.py train Qwen/Qwen3-4B \
+  --target-layer-ids 1 9 17 25 33 --provenance-dir ./output/server
 ```
 
 ## Arguments
@@ -15,6 +18,8 @@ python scripts/launch_vllm.py meta-llama/Llama-3.1-8B-Instruct
 - **`model`** (str, required) Model name or path to extract hidden states from.
 
 ### Speculators Arguments
+
+- **`--hidden-states-backend`** defaults to `file`. The available backends depend on the installed `hs_connectors` package and target integration. Use the same backend on the [training side](train.md).
 
 - **`--hidden-states-path`** (str, default: `/tmp/hidden_states`) The directory to initially cache hidden states to. Note: hidden states may then be moved or deleted by training/offline data generation.
 
@@ -47,15 +52,15 @@ On the standard 384-CPU H100 node, this resolves to `--api-server-count 18 --ren
 
 For non-headless launches, the script also defaults `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, and `MKL_NUM_THREADS` to `1`, and `RAYON_NUM_THREADS` to `2`. These defaults prevent each API-server process from creating a host-sized native thread pool; values already present in the environment are preserved.
 
-The [training tutorial](../user_guide/tutorials/train.md) pins vLLM 0.27.1 for this path. These flags scale only the HTTP front end (chat-template application and tokenization); the engine and hidden-states connector are unaffected.
+See the [training tutorial](../user_guide/tutorials/train.md) for a matching extractor and trainer. These flags scale only the HTTP front end (chat-template application and tokenization); the engine and hidden-states connector are unaffected.
 
 ## Full Example
 
 ```bash
-python scripts/launch_vllm.py \
-  meta-llama/Llama-3.1-70B-Instruct \
+python scripts/launch_vllm.py train meta-llama/Llama-3.1-70B-Instruct \
+  --provenance-dir ./output/server \
   --hidden-states-path /data/hidden_states \
-  --target-layer-ids 5 20 40 80 \
+  --target-layer-ids 5 20 40 \
   -- --data-parallel-size 2 --tensor-parallel-size 4 \
   --port 8000
 ```

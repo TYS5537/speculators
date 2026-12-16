@@ -88,7 +88,7 @@ def test_cli_yaml_policy_and_optimization_resolution(initialization, masters, tm
 @pytest.mark.parametrize(
     "extra",
     [
-        ["--speculator-type", "eagle3"],
+        ["--speculator-type", "dspark"],
         ["--from-pretrained", ""],
         ["--no-candidate-rerank"],
         ["--candidate-head-init", "other"],

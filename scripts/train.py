@@ -28,7 +28,6 @@ from speculators.train.draft_config import (
 )
 from speculators.train.model_config import (
     DECODER_SHAPING_FLAGS,  # noqa: F401 -- Backward-compatible script export.
-    MMUSE_MODEL_CONFIG_FIELDS,  # noqa: F401 -- Backward-compatible script export.
     PRETRAINED_MODEL_CONFIG_FLAGS,  # noqa: F401 -- Backward-compatible script export.
     PRETRAINED_RUNTIME_CONFIG_FIELDS,  # noqa: F401 -- Backward-compatible script export.
     reconcile_pretrained_config_args,

@@ -58,19 +58,6 @@ def _shell_environment(overrides=None):
     return environment
 
 
-def mmuse_options(args):
-    prefixes = (
-        "--correction-",
-        "--enable-correction-head",
-        "--selector-correction-",
-        "--dflash-context-",
-        "--dflash-block-",
-        "--dflash-gated-",
-        "--dflash2-",
-    )
-    return [arg for arg in args if arg.replace("--no-", "--", 1).startswith(prefixes)]
-
-
 @unittest.skipUnless(BASH, "Bash is required for shell wiring tests")
 class QwenTrainingScriptTests(unittest.TestCase):
     def run_script(self, model_type=None, replacements=()):
@@ -140,44 +127,10 @@ class QwenTrainingScriptTests(unittest.TestCase):
                 self.assert_option(args, "--lr", "6e-4")
                 self.assertIn("--enable-confidence-head", args)
                 self.assertIn("--confidence-head-with-markov", args)
-                self.assertEqual(mmuse_options(args), [])
                 self.assertNotIn("", args)
 
-    def test_mmuse_keeps_default_enhancement_configuration(self):
-        result, args = self.run_script("mmuse")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assert_option(args, "--speculator-type", "mmuse")
-        for option, value in (
-            ("--correction-output-mode", "hidden"),
-            ("--correction-hidden-size", "512"),
-            ("--correction-rank", "256"),
-            ("--correction-hidden-aux-weight", "0.1"),
-            ("--correction-markov-gate-bias", "-2.0"),
-            ("--selector-correction-feedback", "static"),
-            ("--dflash2-conv-kernel-size", "2"),
-            ("--dflash2-selector-rank", "256"),
-            ("--dflash2-selector-top-k", "16"),
-            ("--dflash2-selector-loss-weight", "1.0"),
-        ):
-            self.assert_option(args, option, value)
-        self.assertEqual(len(mmuse_options(args)), 27)
-        self.assertIn("--no-correction-hidden-feedback", args)
-        self.assertIn("--no-dflash-gated-layer-fusion", args)
-        self.assertIn("--no-dflash2-candidate-selector", args)
-        self.assertIn("--dflash2-selector-greedy", args)
-        self.assertNotIn("--dflash2-selector-global", args)
-        self.assertNotIn("--enable-correction-head", args)
-        self.assertNotIn("", args)
-
-    def test_legacy_muse_alias_keeps_identical_enhancement_arguments(self):
-        result, canonical = self.run_script("mmuse")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        result, legacy = self.run_script("muse")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(legacy, canonical)
-
     def test_shared_ascend_environment_is_exported_to_launch_command(self):
-        for model_type in ("dspark", "mmuse"):
+        for model_type in (None, "dspark"):
             with self.subTest(model_type=model_type):
                 result, _ = self.run_script(model_type)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -249,70 +202,13 @@ class QwenTrainingScriptTests(unittest.TestCase):
                 self.assertEqual(control.returncode, 0, control.stderr)
                 self.assertEqual(marker.read_text(), "startup\n")
                 marker.unlink()
-                result, args = self.run_script("mmuse")
+                result, args = self.run_script("dspark")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn("torchrun", args)
                 self.assertFalse(marker.exists())
                 result = self.run_helper_source()
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertFalse(marker.exists())
-
-    def test_mmuse_preserves_enabled_correction_and_selector_settings(self):
-        result, args = self.run_script(
-            "mmuse",
-            (
-                (
-                    "CORRECTION_HEAD_ARGS=()",
-                    "CORRECTION_HEAD_ARGS=(--enable-correction-head)",
-                ),
-                ('CORRECTION_OUTPUT_MODE="hidden"', 'CORRECTION_OUTPUT_MODE="logits"'),
-                ("--no-dflash2-candidate-selector)", "--dflash2-candidate-selector)"),
-                (
-                    "DFLASH2_SELECTOR_SEARCH_MODE=greedy",
-                    "DFLASH2_SELECTOR_SEARCH_MODE=global",
-                ),
-            ),
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assert_option(args, "--correction-output-mode", "logits")
-        self.assertIn("--enable-correction-head", args)
-        self.assertIn("--dflash2-candidate-selector", args)
-        self.assertIn("--dflash2-selector-global", args)
-        self.assertNotIn("--no-dflash2-candidate-selector", args)
-        self.assertNotIn("--dflash2-selector-greedy", args)
-
-    def test_selector_validation_only_applies_to_mmuse(self):
-        for replacements in (
-            (
-                (
-                    "DFLASH2_SELECTOR_SEARCH_MODE=greedy",
-                    "DFLASH2_SELECTOR_SEARCH_MODE=invalid",
-                ),
-            ),
-            (
-                (
-                    "SELECTOR_CORRECTION_FEEDBACK=static",
-                    "SELECTOR_CORRECTION_FEEDBACK=invalid",
-                ),
-            ),
-            (
-                (
-                    "DFLASH2_SELECTOR_SEARCH_MODE=greedy",
-                    "DFLASH2_SELECTOR_SEARCH_MODE=global",
-                ),
-                (
-                    "SELECTOR_CORRECTION_FEEDBACK=static",
-                    "SELECTOR_CORRECTION_FEEDBACK=corrected",
-                ),
-            ),
-        ):
-            with self.subTest(replacements=replacements):
-                result, args = self.run_script("dspark", replacements)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(mmuse_options(args), [])
-                result, args = self.run_script("mmuse", replacements)
-                self.assertEqual(result.returncode, 2, result.stderr)
-                self.assertEqual(args, [])
 
 
 if __name__ == "__main__":

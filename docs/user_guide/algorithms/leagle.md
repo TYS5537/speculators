@@ -1,6 +1,6 @@
 # LEAGLE
 
-LEAGLE is an autoregressive drafter for experiments in decoder depth and weight sharing. It combines target-feature fusion and per-layer KV injection from DFlash and DSpark with EAGLE-style recurrence over tokens and hidden states. It is registered as `leagle`. The `eagle3`, `dflash`, and `dspark` algorithms are available as baselines.
+LEAGLE is an autoregressive drafter for experiments in decoder depth and weight sharing. It fuses target features, projects keys and values for each layer, and feeds its predictions into successive draft steps. Select it with `--speculator-type leagle`.
 
 ## Repository layout
 
@@ -8,9 +8,8 @@ All paths are relative to the repository root.
 
 - `src/speculators/models/leagle/` contains the model configuration, shared loops, attention, and autoregressive draft generation.
 - `examples/train/leagle_qwen3_4b_700k/` contains `server.sh` for target hidden states, `train.sh` for the draft, and `train_candidate_head.sh` for second-stage head training. Each training script defines and launches its own recipe.
-- `examples/train/eagle3_qwen3_4b_700k/` contains the corresponding `server.sh` and `train.sh` scripts for standard EAGLE-3.
 - `tests/unit/models/test_leagle.py` covers CPU numerics and the training interface using the repository's test and lint configuration.
-- `output/` holds logs, checkpoints, and reproducibility artifacts. Git ignores the output directories for both experiments.
+- `output/` holds logs, checkpoints, and reproducibility artifacts.
 
 ## Architecture
 
@@ -22,18 +21,18 @@ In the default mode, the drafter takes three steps for each proposed token.
 2. With the default `loop_mode=full`, run the same stack of `num_layers` layers `num_loops` times. Other modes repeat only attention or the FFN within each physical layer. Each repeat updates the hidden state at the same position and reuses that sublayer's weights and normalization parameters.
 3. After the last loop, predict one token with the frozen target LM head. Pass the token and hidden state to the next autoregressive step.
 
-The token/state fusion layer sits outside the shared decoder stack. This KV-conditioned EAGLE variant has its own checkpoint format and cannot load original EAGLE-3 checkpoints. The current decoder supports Qwen3 and uses the same hidden size for draft and target.
+The token/state fusion layer sits outside the shared decoder stack. Use a LEAGLE checkpoint for warm starts. The current decoder supports Qwen3 and uses the same hidden size for draft and target.
 
 Token-by-token autoregressive checkpoints support continued training and evaluation. To reproduce or resume a checkpoint trained with the retired `latent_rollout=true` mode, use commit `067f011`.
 
 ## Depth, loops, and prediction steps
 
-| Parameter | Meaning | Example default |
-| -------------- | ------------------------------- | -------- |
-| `--num-layers` | Physical decoder layers with independent parameters | 1 |
-| `--num-loops` | Stack or selected-sublayer repeats per token | 1 |
-| `--ttt-steps` | Total number of supervised token positions per training trajectory | 7 |
-| `--leagle-block-size` | Tokens predicted together in one decoder call | 1 |
+| Parameter             | Meaning                                                            | Example default |
+| --------------------- | ------------------------------------------------------------------ | --------------- |
+| `--num-layers`        | Physical decoder layers with independent parameters                | 1               |
+| `--num-loops`         | Stack or selected-sublayer repeats per token                       | 1               |
+| `--ttt-steps`         | Total number of supervised token positions per training trajectory | 7               |
+| `--leagle-block-size` | Tokens predicted together in one decoder call                      | 1               |
 
 With full-stack looping, the effective decoder depth is `num_layers × num_loops`, excluding the fusion layer and output head. Each additional loop increases compute and reuses the same decoder parameters. For sublayer looping, count attention and FFN calls separately.
 
@@ -74,31 +73,21 @@ done
 
 The maximum inference width is the trained width. A smaller width changes the feedback schedule and may change acceptance. Width 1 uses the fine-tuned backbone, which may differ from the original AR weights. Compare the original checkpoint separately. These options apply to the repository's LEAGLE trainer and offline evaluator.
 
-For an initial comparison, use `(layers, loops)` = `(1,1)`, `(2,1)`, `(4,1)`, `(1,2)`, `(1,4)`, and `(2,2)`. The configurations `(4,1)`, `(1,4)`, and `(2,2)` have the same effective depth and vary the degree of weight sharing. Train a separate `(5,1)` model for comparison with five-layer DFlash. Training FLOPs and measured latency can differ even at equal effective depth.
+For an initial comparison, use `(layers, loops)` = `(1,1)`, `(2,1)`, `(4,1)`, `(1,2)`, `(1,4)`, and `(2,2)`. The configurations `(4,1)`, `(1,4)`, and `(2,2)` have the same effective depth and vary the degree of weight sharing. Train a separate `(5,1)` model for comparison with five-layer DSpark. Training FLOPs and measured latency can differ even at equal effective depth.
 
 ### Sublayer looping
 
-Set `LOOP_MODE=full|attn|ffn` (CLI `--loop-mode`) to choose the loop. For D physical layers and R repeats, write the attention and FFN updates as
-`A_i(h)=h+Attention_i(Norm_i(h))` and `F_i(h)=h+FFN_i(Norm_i(h))`.
+Set `LOOP_MODE=full|attn|ffn` (CLI `--loop-mode`) to choose the loop. For D physical layers and R repeats, write the attention and FFN updates as `A_i(h)=h+Attention_i(Norm_i(h))` and `F_i(h)=h+FFN_i(Norm_i(h))`.
 
-| Mode | Execution order | Attention calls / draft KV histories | FFN calls |
-| --- | --- | --- | --- |
-| `full` (default) | Repeat the entire stack `[A₁ F₁ A₂ F₂ … Aᴅ Fᴅ]` R times | D×R | D×R |
-| `attn` | `A₁^R F₁ A₂^R F₂ … Aᴅ^R Fᴅ` | D×R | D |
-| `ffn` | `A₁ F₁^R A₂ F₂^R … Aᴅ Fᴅ^R` | D | D×R |
+| Mode             | Execution order                                         | Attention calls / draft KV histories | FFN calls |
+| ---------------- | ------------------------------------------------------- | ------------------------------------ | --------- |
+| `full` (default) | Repeat the entire stack `[A₁ F₁ A₂ F₂ … Aᴅ Fᴅ]` R times | D×R                                  | D×R       |
+| `attn`           | `A₁^R F₁ A₂^R F₂ … Aᴅ^R Fᴅ`                             | D×R                                  | D         |
+| `ffn`            | `A₁ F₁^R A₂ F₂^R … Aᴅ Fᴅ^R`                             | D                                    | D×R       |
 
-Each call reapplies normalization, the sublayer, and the residual update to the latest hidden state. FFN repeats do not append KV.
-Attention repeats keep separate draft KV histories for each `(physical layer, attention repeat)`.
-Target features stay fixed, so repeats of a physical layer can reuse its target KV when the existing reuse option is enabled.
-The three modes are equivalent at R=1. Training and inference use the same execution order and support SDPA,
-activation checkpointing, chunked loss, candidate heads, static KV caches, and KV reuse across speculative rounds.
-Sublayer repeats run inside one physical layer call, preserving FSDP's layer wrapping boundaries.
+Each call reapplies normalization, the sublayer, and the residual update to the latest hidden state. FFN repeats do not append KV. Attention repeats keep separate draft KV histories for each `(physical layer, attention repeat)`. Target features stay fixed, so repeats of a physical layer can reuse its target KV when the existing reuse option is enabled. The three modes are equivalent at R=1. Training and inference use the same execution order and support SDPA, activation checkpointing, chunked loss, candidate heads, static KV caches, and KV reuse across speculative rounds. Sublayer repeats run inside one physical layer call, preserving FSDP's layer wrapping boundaries.
 
-The model saves `loop_mode` in `config.json`, and the training YAML records it in the `draft` group.
-Older checkpoints that omit the field default to `full`. The CLI rejects changes to the mode when loading a checkpoint.
-Resumed training and second-stage candidate-head training inherit the saved architecture. Offline evaluation reads the mode from the checkpoint
-and records `loop_mode`, `attention_depth`, and `ffn_depth`. The existing `effective_depth=D×R` field
-reports the greater of the attention and FFN depths. For sublayer loops, the table above gives the exact number of calls to each.
+The model saves `loop_mode` in `config.json`, and the training YAML records it in the `draft` group. Older checkpoints that omit the field default to `full`. The CLI rejects changes to the mode when loading a checkpoint. Resumed training and second-stage candidate-head training inherit the saved architecture. Offline evaluation reads the mode from the checkpoint and records `loop_mode`, `attention_depth`, and `ffn_depth`. The existing `effective_depth=D×R` field reports the greater of the attention and FFN depths. For sublayer loops, the table above gives the exact number of calls to each.
 
 ```bash
 # Run in separate terminals. Set LOOP_MODE=attn in both to test attention loops.
@@ -106,12 +95,11 @@ NUM_LAYERS=1 NUM_LOOPS=3 LOOP_MODE=ffn bash examples/train/leagle_qwen3_4b_700k/
 NUM_LAYERS=1 NUM_LOOPS=3 LOOP_MODE=ffn bash examples/train/leagle_qwen3_4b_700k/train.sh
 ```
 
-`full` keeps the original default output directory. The `attn/ffn` modes add `_attn/_ffn`, respectively, after `_rR` in the directory name
-so that different architectures write to separate runs. An explicit `OUTPUT_DIR` takes precedence and must match between server and trainer.
+`full` keeps the original default output directory. The `attn/ffn` modes add `_attn/_ffn`, respectively, after `_rR` in the directory name so that different architectures write to separate runs. An explicit `OUTPUT_DIR` takes precedence and must match between server and trainer.
 
 ## Training
 
-Run the scripts from the repository root. Both examples use the prepared 700k-example Qwen3-4B dataset, 5 epochs, seed 42, a packed sequence length of 3072, a training fraction of 0.9, and TTT=7. EAGLE3 uses target feature layers `[2,18,33]`. LEAGLE uses `[1,9,17,25,33]`. Both default to the full Qwen3-4B vocabulary (`DRAFT_VOCAB_SIZE=151936`), NPUs 0–1 for the target service, NPUs 2–7 for training, and port 8003. Set the model and data paths to match the training host.
+Run the scripts from the repository root. The Qwen3-4B example uses the prepared 700k-row dataset, five epochs, seed 42, packed length 3072, training fraction 0.9 and seven rollout steps. It defaults to the full vocabulary (`DRAFT_VOCAB_SIZE=151936`), NPUs 0–1 for the target service, NPUs 2–7 for training and port 8003. Set model and data paths for your host.
 
 Switching vocabulary size reuses the preprocessed data. At startup, the data directory must contain `token_freq.pt` or the size-matched maps `t2d-151936.npy` and `d2t-151936.npy`. A 32K map cannot supply a full-vocabulary run. New runs use a separate `fullvocab` output directory. To repeat the 32K comparison, set `DRAFT_VOCAB_SIZE=32000` and choose a separate `OUTPUT_DIR`.
 
@@ -121,30 +109,15 @@ The Qwen3-4B LEAGLE launcher defaults to `MAX_ANCHORS=512` on new runs. For each
 
 Set `MAX_ANCHORS=0` to use every eligible position for training and validation. When invoked directly, the LEAGLE training CLI defaults `--max-anchors` to `0`. The YAML field is `train.data.max_anchors`. The launcher inherits the saved setting on resume unless `MAX_ANCHORS` is explicitly set.
 
-### Comparing standard EAGLE-3 and LEAGLE
+### Qwen3-4B training recipe
 
-Each experiment has its own `server.sh` and `train.sh`. Start the target service in one terminal and wait for it to report ready before starting training in another. The service runs in the foreground. The training script starts the trainer in the background with `nohup` and prints its PID and log path. The target service stays up when training exits. Stop it with Ctrl+C in the service terminal.
+Start the target service in one terminal and wait for it to report ready. Start training in another terminal. The trainer runs in the background with `nohup` and prints its PID and log path. The service stays in the foreground until stopped with Ctrl+C.
 
-Both runs use 700k examples and 5 epochs with the following recipes.
-
-| Parameter | Standard EAGLE-3 | LEAGLE |
-| ----------------- | ------------- | ------------------------ |
-| Optimizer | AdamW | AdamW |
-| Peak LR | `6e-4` | `6e-4` |
-| Adam betas        | `(0.9, 0.95)` | `(0.9, 0.999)`           |
-| Weight decay      | `0`           | `0`                      |
-| Max gradient norm | `0.5` | `1.0` |
-| Training anchors per pack | All eligible positions | Random sample of up to 512 |
-| Loss              | KL            | `0.1 CE + 0.9 TV`        |
-| Loss implementation | `eager` | `legacy`, as in DSpark |
-| LR scheduler      | linear        | cosine                   |
-| Warmup fraction | `0.015` | `0.04` |
-
-Standard EAGLE-3 uses the authors' AdamW betas, weight decay, and gradient clipping. This experiment uses a peak LR of `6e-4` for both models. The authors use `5e-5`. We apply their `12000 / 800000 = 1.5%` warmup fraction to the actual number of training steps over 5 epochs and use the repository's linear scheduler. These choices differ from a full reproduction of the authors' DeepSpeed run. [EAGLE3 configuration](https://github.com/SafeAILab/EAGLE/blob/main/eagle/traineagle3/ds_config.json)
+The preset uses AdamW with peak LR `6e-4`, betas `(0.9, 0.999)`, zero weight decay and max gradient norm `1.0`. Its cosine schedule has a 4% warmup. The loss combines `0.1 CE + 0.9 TV`.
 
 LEAGLE takes its optimizer, loss, and schedule from the DSpark recipe. It retains its own depth, loop count, full vocabulary, target feature layers, and 5 epochs. It omits DSpark's Markov head, confidence head, and their auxiliary losses. `training-recipe=upstream` keeps vocabulary-size-specific caches and hidden-state recovery. The explicit `legacy` loss uses DSpark's CE and TV implementations. Both models use SDPA regardless of the loss implementation. [`train_dspark.sh`](../../../examples/train/qwen3_4b_bestarch/train_dspark.sh)
 
-Both Qwen3-4B launchers default to DDP for new multi-device runs, with `FSDP_SHARD=0` and `ACTIVATION_CHECKPOINTING=0`. Set the corresponding environment variable to enable sharding or activation recomputation on a new run. Resumed runs read these two settings from the original `run.yaml`. With recomputation, EAGLE3 uses a separate cache to prevent duplicate TTT KV entries during backward. LEAGLE recomputes all shared loops within each physical layer. FSDP also shards by physical layer. Memory use and speed still require validation on the target NPU cluster.
+The LEAGLE Qwen3-4B launcher defaults to DDP for new multi-device runs, with `FSDP_SHARD=0` and `ACTIVATION_CHECKPOINTING=0`. Set the corresponding environment variable to enable sharding or activation recomputation on a new run. Resumed runs read these two settings from the original `run.yaml`. LEAGLE recomputes all shared loops within each physical layer. FSDP also shards by physical layer. Memory use and speed still require validation on the target NPU cluster.
 
 For new runs, environment variables can override `LR`, `WEIGHT_DECAY`, `ADAM_BETA1`, `ADAM_BETA2`, `MAX_GRAD_NORM`, `LOSS_FN`, `LOSS_IMPLEMENTATION`, `EPOCHS`, `SEQ_LENGTH`, `SEED`, `TTT_STEPS`, `TTT_STEP_LOSS_DECAY`, and scheduler settings. `LOSS_FN` accepts weighted JSON, for example `'{"ce":0.1,"tv":0.9}'`. Give each changed recipe a new `OUTPUT_DIR` and use that directory for the service as well.
 
@@ -164,17 +137,7 @@ bash examples/train/leagle_qwen3_4b_700k/train.sh
 
 By default the trainer saves every epoch (`checkpoints/0` through `checkpoints/4` for five epochs) and maintains `checkpoint_best` by validation loss. The epoch with the lowest loss may differ from the one with the longest acceptance length. Evaluate each epoch on an independent validation set to compare them. Explicitly enabling `--save-best` cleans up old numbered checkpoints and keeps `run.yaml`, `train_command.txt`, patches, and recovery data.
 
-Both models default to one physical decoder layer and explicitly use full attention. LEAGLE defaults to `num_loops=1`. Standard EAGLE-3 keeps the example's Llama decoder and input normalization. LEAGLE uses a Qwen3 decoder, input fusion, and per-layer KV injection. This experiment varies architecture and training recipe together. To isolate the effect of architecture or looping on acceptance length, match the target feature layers, loss, betas, gradient clipping, and scheduler as well as the peak LR.
-
-```bash
-# Standard EAGLE-3, terminal 1: start the target feature service.
-bash examples/train/eagle3_qwen3_4b_700k/server.sh
-
-# Standard EAGLE-3, terminal 2: start training once the service is ready.
-bash examples/train/eagle3_qwen3_4b_700k/train.sh
-```
-
-Both experiments use the same devices and port by default. Once standard EAGLE-3 training finishes, stop its target service manually before starting LEAGLE.
+The default uses a single Qwen3 draft layer, one loop and full attention. To isolate the effects of looping, keep the target layers, optimizer, loss and schedule fixed.
 
 ```bash
 # LEAGLE, terminal 1: start the target feature service.
@@ -184,9 +147,9 @@ bash examples/train/leagle_qwen3_4b_700k/server.sh
 bash examples/train/leagle_qwen3_4b_700k/train.sh
 ```
 
-The default output directories are `output/eagle3_qwen3_4b_700k_5ep_d1_fullvocab/` and `output/leagle_qwen3_4b_700k_5ep_d1_r1_fullvocab_5hs/`, respectively. Each target service uses its experiment's directory. Set the checkpoint path in each evaluation script manually. The defaults point to the corresponding directories above. Training logs go to `logs/` and checkpoints to `checkpoints/`. The service passes `--provenance-dir` to vLLM and stores its reproducibility artifacts in `server/<timestamp>_<PID>/` under the run directory. Training writes `train_command.txt` and `speculators.patch` to `checkpoints/`. Include the artifacts from both locations when publishing results. Existing runs keep their original vocabulary and feature layers. To resume one, explicitly set the same original `OUTPUT_DIR` for the service and trainer, and match the service's auxiliary layer list to the original `run.yaml`. The trainer reads the recipe from that file.
+The default output directory is `output/leagle_qwen3_4b_700k_5ep_d1_r1_fullvocab_5hs/`. Training logs go to `logs/` and checkpoints to `checkpoints/`. The service passes `--provenance-dir` to vLLM and stores its reproducibility artifacts in `server/<timestamp>_<PID>/` under the run directory. Training writes `train_command.txt` and `speculators.patch` to `checkpoints/`. Include the artifacts from both locations when publishing results. Existing runs keep their original vocabulary and feature layers. To resume one, explicitly set the same original `OUTPUT_DIR` for the service and trainer, and match the service's auxiliary layer list to the original `run.yaml`. The trainer reads the recipe from that file.
 
-Set the model path, data path, output directory, and NPU allocation in each launcher's configuration section or through the corresponding environment variables. Match `MODEL`, `OUTPUT_DIR`, `VLLM_PORT`, `NUM_LAYERS`, and, for LEAGLE, `NUM_LOOPS` between the service and training scripts. The auxiliary target layers must also match: `[2,18,33]` for EAGLE3 and `[1,9,17,25,33]` for LEAGLE. The service adds the final layer as teacher slot 36 to compute the loss. Only the auxiliary layers supply draft input features. Assign disjoint devices to `VLLM_NPUS` and `TRAIN_NPUS`. For another experiment, give both scripts the same new `OUTPUT_DIR`.
+Set `MODEL`, `OUTPUT_DIR`, `VLLM_PORT`, `NUM_LAYERS` and `NUM_LOOPS` consistently for both scripts. The auxiliary target layers `[1,9,17,25,33]` supply the draft features. The service appends slot 36 for teacher supervision. Assign disjoint devices to `VLLM_NPUS` and `TRAIN_NPUS`. For another experiment, give both scripts the same fresh `OUTPUT_DIR`.
 
 To test another depth and loop count, set both variables in each terminal.
 
@@ -199,14 +162,11 @@ The unified entry point accepts `--speculator-type leagle --num-layers D --num-l
 
 Training reuses token IDs and loss masks from the preprocessed data without regenerating responses. The training launchers report proxy metrics for acceptance length. See the evaluation sections below for measurements from generated sequences.
 
-Training uses EAGLE's `shift_batch` alignment and ground-truth-token TTT. Token inputs come from the dataset, while the draft predicts its own hidden state at each step. Each trajectory can attend to target KV only within its starting prefix throughout the rollout. The loss excludes predictions across packed document boundaries or padding.
+Training uses `shift_batch` alignment and ground-truth-token TTT. Token inputs come from the dataset, while the draft predicts its own hidden state at each step. Each trajectory can attend to target KV only within its starting prefix throughout the rollout. The loss excludes predictions across packed document boundaries or padding.
 
 ### Finetune a saved LEAGLE draft at a longer rollout length
 
-To extend a seven-token draft to 15 tokens, set `DRAFT_MODEL` to a trained LEAGLE
-checkpoint and `TTT_STEPS=15`. Use the same verifier and output directory in
-both terminals. The target server reads the feature layers from the source draft.
-Run each command from the repository root.
+To extend a seven-token draft to 15 tokens, set `DRAFT_MODEL` to a trained LEAGLE checkpoint and `TTT_STEPS=15`. Use the same verifier and output directory in both terminals. The target server reads the feature layers from the source draft. Run each command from the repository root.
 
 ```bash
 # Terminal 1
@@ -220,16 +180,9 @@ OUTPUT_DIR=./output/leagle_qwen3_4b_finetune_ttt15 \
 bash examples/train/leagle_qwen3_4b_700k/train.sh
 ```
 
-The new run loads the draft weights in FP32 for optimization and uses BF16
-autocast for the forward pass. It inherits the source decoder, loops, output
-head and vocabulary mapping. AdamW, the scheduler and the epoch/step counters
-start fresh. `TTT_STEPS` sets both the training horizon and the greedy proposal
-length saved in the new checkpoint. Omitting it inherits the source proposal length.
+The new run loads the draft weights in FP32 for optimization and uses BF16 autocast for the forward pass. It inherits the source decoder, loops, output head and vocabulary mapping. AdamW, the scheduler and the epoch/step counters start fresh. `TTT_STEPS` sets both the training horizon and the greedy proposal length saved in the new checkpoint. Omitting it inherits the source proposal length.
 
-After the finetune has saved a training checkpoint, its output directory is
-sufficient to locate the draft for both launchers. Keep the verifier and
-training data available. From the repository root, run the following commands
-in separate terminals.
+After the finetune has saved a training checkpoint, its output directory is sufficient to locate the draft for both launchers. Keep the verifier and training data available. From the repository root, run the following commands in separate terminals.
 
 ```bash
 # Terminal 1
@@ -241,30 +194,15 @@ RESUME=1 OUTPUT_DIR=./output/leagle_qwen3_4b_finetune_ttt15 \
 bash examples/train/leagle_qwen3_4b_700k/train.sh
 ```
 
-The server reads the feature layers from the selected training checkpoint.
-The trainer restores its weights, optimizer, scheduler and training position.
-`checkpoints/run.yaml` keeps the original `from_pretrained` path for provenance
-and supplies the training horizon even for older exports.
+The server reads the feature layers from the selected training checkpoint. The trainer restores its weights, optimizer, scheduler and training position. `checkpoints/run.yaml` keeps the original `from_pretrained` path for provenance and supplies the training horizon even for older exports.
 
 ### Intermediate-loop hidden-state alignment
 
-Enable auxiliary supervision with `LEAGLE_LOOP_HS_LOSS=1` or `--leagle-loop-hs-loss`. It is off by default.
-In `full` mode the loss branches from the output of each of the first R−1 passes through all D decoder layers. Each branch computes the MSE
-between `model.norm(draft_hidden)` and `verifier_norm(teacher_last_hidden)`, using FP32 for the comparison and reduction.
-The teacher branch is detached. The next loop receives the original hidden state and KV, and intermediate supervision requires no vocabulary projection.
-The usual CE, TV, or KL main loss is computed after the final layer.
+Enable auxiliary supervision with `LEAGLE_LOOP_HS_LOSS=1` or `--leagle-loop-hs-loss`. It is off by default. In `full` mode the loss branches from the output of each of the first R−1 passes through all D decoder layers. Each branch computes the MSE between `model.norm(draft_hidden)` and `verifier_norm(teacher_last_hidden)`, using FP32 for the comparison and reduction. The teacher branch is detached. The next loop receives the original hidden state and KV, and intermediate supervision requires no vocabulary projection. The usual CE, TV, or KL main loss is computed after the final layer.
 
-In `attn/ffn` modes, supervision uses the residual outputs of the first R−1 repeats of the selected sublayer in each physical layer,
-averaged over D×(R−1) supervision points. In `attn` mode these points precede the FFN. In `ffn` mode they follow the FFN residual update.
-Both modes use the same final-layer teacher target. They constrain the representation to different degrees, so measure their effect on acceptance length experimentally.
-All three `LOOP_MODE` settings leave hidden-state supervision off unless explicitly enabled.
+In `attn/ffn` modes, supervision uses the residual outputs of the first R−1 repeats of the selected sublayer in each physical layer, averaged over D×(R−1) supervision points. In `attn` mode these points precede the FFN. In `ffn` mode they follow the FFN residual update. Both modes use the same final-layer teacher target. They constrain the representation to different degrees, so measure their effect on acceptance length experimentally. All three `LOOP_MODE` settings leave hidden-state supervision off unless explicitly enabled.
 
-The auxiliary term averages over hidden dimensions and valid positions, then over intermediate supervision points. The total is a weighted sum across TTT steps using
-`TTT_STEP_LOSS_DECAY`. At TTT step s, draft position i aligns with teacher position i+s,
-following the same target mask, document boundaries, and end-of-sequence rules as the token loss.
-The total loss is `main_loss + LEAGLE_LOOP_HS_LOSS_WEIGHT × loop_hs_loss`. The default weight of `0.1`
-is an experimental starting point. A zero weight or `NUM_LOOPS=1` skips the auxiliary branch.
-Activation checkpointing also recomputes this MSE branch to avoid retaining the FP32 difference tensor for every loop.
+The auxiliary term averages over hidden dimensions and valid positions, then over intermediate supervision points. The total is a weighted sum across TTT steps using `TTT_STEP_LOSS_DECAY`. At TTT step s, draft position i aligns with teacher position i+s, following the same target mask, document boundaries, and end-of-sequence rules as the token loss. The total loss is `main_loss + LEAGLE_LOOP_HS_LOSS_WEIGHT × loop_hs_loss`. The default weight of `0.1` is an experimental starting point. A zero weight or `NUM_LOOPS=1` skips the auxiliary branch. Activation checkpointing also recomputes this MSE branch to avoid retaining the FP32 difference tensor for every loop.
 
 ```bash
 # Set the same NUM_LAYERS, NUM_LOOPS, and OUTPUT_DIR on the server.
@@ -273,27 +211,21 @@ LEAGLE_LOOP_HS_LOSS=1 LEAGLE_LOOP_HS_LOSS_WEIGHT=0.1 \
 bash examples/train/leagle_qwen3_4b_700k/train.sh
 ```
 
-Both settings belong to the training YAML's `loss` group and appear in `run.yaml` and the recorded launch command.
-The model `config.json` and weights omit them. They are independent of the SAFE and NUMERICAL optimization groups. The 4B launcher passes both settings on new runs and on resume,
-defaulting to disabled with a weight of `0.1`. To resume an experiment that used this loss, supply `LEAGLE_LOOP_HS_LOSS=1` and the original weight again.
-This supervision trains the draft backbone and is incompatible with `--candidate-head-only`.
+Both settings belong to the training YAML's `loss` group and appear in `run.yaml` and the recorded launch command. The model `config.json` and weights omit them. They are independent of the SAFE and NUMERICAL optimization groups. The 4B launcher passes both settings on new runs and on resume, defaulting to disabled with a weight of `0.1`. To resume an experiment that used this loss, supply `LEAGLE_LOOP_HS_LOSS=1` and the original weight again. This supervision trains the draft backbone and is incompatible with `--candidate-head-only`.
 
-Validation uses the same auxiliary objective. `loss` includes the weighted auxiliary term, `draft_loss` reports the main loss,
-and `loop_hs_loss` reports the auxiliary loss before weighting. The logger aggregates the intermediate points into a single metric.
-With supervision enabled, `checkpoint_best` still uses total validation loss. Measure acceptance length separately.
-Enabling the auxiliary term changes the definition of total loss, so the two totals alone cannot establish which model performs better.
+Validation uses the same auxiliary objective. `loss` includes the weighted auxiliary term, `draft_loss` reports the main loss, and `loop_hs_loss` reports the auxiliary loss before weighting. The logger aggregates the intermediate points into a single metric. With supervision enabled, `checkpoint_best` still uses total validation loss. Measure acceptance length separately. Enabling the auxiliary term changes the definition of total loss, so the two totals alone cannot establish which model performs better.
 
 ### Training and validation metrics
 
-By default, EAGLE3 and LEAGLE report the same compact metrics as DSpark. These replace the per-position `loss_i`, `ce_loss_i`, `tv_loss_i`, and duplicate `full_acc_i` / `cond_acc_i` logs. Training uses the same objectives, step weights, and gradients.
+By default, LEAGLE reports the same compact metrics as DSpark. These replace the per-position `loss_i`, `ce_loss_i`, `tv_loss_i`, and duplicate `full_acc_i` / `cond_acc_i` logs. Training uses the same objectives, step weights, and gradients.
 
-| Metric | Definition |
-| ----------------------------------- | ------------------------------------------------------------------------- |
-| `loss` | Training objective summed over TTT steps using the configured loss weights. |
-| `full_acc` | Argmax match rate across all valid prediction positions, weighted by their counts. |
-| `position_0_acc` … `position_6_acc` | Independent argmax match rate at each prediction step. Position 0 predicts the first draft token. |
-| `eal` | Mean over trajectories of one plus the number of consecutive argmax matches from the start. |
-| `accept_len` | Mean over trajectories of `1 + Σᵢ ∏ⱼ≤ᵢ αⱼ`, where `α` is the probability overlap between the draft and teacher distributions. |
+| Metric                              | Definition                                                                                                                    |
+| ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `loss`                              | Training objective summed over TTT steps using the configured loss weights.                                                   |
+| `full_acc`                          | Argmax match rate across all valid prediction positions, weighted by their counts.                                            |
+| `position_0_acc` … `position_6_acc` | Independent argmax match rate at each prediction step. Position 0 predicts the first draft token.                             |
+| `eal`                               | Mean over trajectories of one plus the number of consecutive argmax matches from the start.                                   |
+| `accept_len`                        | Mean over trajectories of `1 + Σᵢ ∏ⱼ≤ᵢ αⱼ`, where `α` is the probability overlap between the draft and teacher distributions. |
 
 Each trajectory starts at a supervised position. A gap in the mask, a document boundary, or the end of the sequence terminates its accepted prefix. At TTT=7 both length metrics have an upper bound of 8. A trajectory with fewer than seven remaining positions can match at every step and still score below 8. The trainer sums numerators and denominators across ranks before taking the mean. An empty mask contributes no length samples. Probability overlap is computed in token chunks using FP32 probabilities, without retaining a full-sequence probability tensor or its gradient graph.
 
@@ -303,7 +235,7 @@ Set `PROFILE_FREQ=10` to sample the trainer's per-stage timings on new or resume
 
 When LEAGLE recognizes the TV loss implementation, it obtains `1 - TV` directly from its per-position results for acceptance metrics, avoiding a second full-vocabulary softmax. Other objectives and custom losses use the original probability-overlap computation. Only a detached per-position vector is retained, preserving the loss, mask, weights, and backward graph. Training also reuses draft and target argmax values across metrics. Before each forward pass, the trainer releases gradients from the previous step to reduce overlap between activations and gradient storage while preserving the optimizer update order.
 
-For logging and validation, the trainer groups scalar metrics by device and dtype and copies each group to the CPU in one transfer. This avoids repeated per-metric `.item()` calls and preserves integer counts and floating-point precision. Validation still accumulates batches on the CPU in their original order. Each step reads the local supervision flag and the number of active ranks together after the cross-rank reduction, preserving gradient scaling and the rules for skipping empty supervision. Steps that skip logging also skip creation of error-count tensors needed only for logs. These shared trainer optimizations also apply to EAGLE and other models.
+For logging and validation, the trainer groups scalar metrics by device and dtype and copies each group to the CPU in one transfer. This avoids repeated per-metric `.item()` calls and preserves integer counts and floating-point precision. Validation still accumulates batches on the CPU in their original order. Each step reads the local supervision flag and the number of active ranks together after the cross-rank reduction, preserving gradient scaling and the rules for skipping empty supervision. Steps that skip logging also skip creation of error-count tensors needed only for logs.
 
 Training metrics use `train/…` and validation metrics use `val/…_epoch`. Both length metrics are teacher-forced proxies. Offline generation reports the measured `acceptance_length`. The current full-vocabulary launchers use the full teacher distribution for these statistics. Earlier reduced-vocabulary runs use the pruned and renormalized teacher distribution, so their acceptance-length values are on a different basis. `checkpoint_best` continues to use validation loss.
 
@@ -311,9 +243,9 @@ Training metrics use `train/…` and validation metrics use `val/…_epoch`. Bot
 
 The Qwen3-4B `train.sh` enables both optimization groups by default. On fresh and resumed runs, the script passes both group settings, both cache budgets and both chunk sizes. Unset or empty environment variables select the script defaults.
 
-| Environment variable | CLI | Options controlled |
-| --- | --- | --- |
-| `LEAGLE_SAFE_OPTIMIZATIONS` | `--leagle-safe-optimizations` / `--no-leagle-safe-optimizations` | Teacher cache, caching supervised positions, reuse of teacher cache hit/miss indices, reuse of frozen output weights cast by autocast within a batch, selective checkpointing, mask caching, FSDP forward parameter retention, sharing identical frozen output heads, and DDP gradient bucket views |
+| Environment variable             | CLI                                                                        | Options controlled                                                                                                                                                                                                                                                                                                                            |
+| -------------------------------- | -------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `LEAGLE_SAFE_OPTIMIZATIONS`      | `--leagle-safe-optimizations` / `--no-leagle-safe-optimizations`           | Teacher cache, caching supervised positions, reuse of teacher cache hit/miss indices, reuse of frozen output weights cast by autocast within a batch, selective checkpointing, mask caching, FSDP forward parameter retention, sharing identical frozen output heads, and DDP gradient bucket views                                           |
 | `LEAGLE_NUMERICAL_OPTIMIZATIONS` | `--leagle-numerical-optimizations` / `--no-leagle-numerical-optimizations` | Training KV reuse, sparse attention, chunked loss, output projection at supervised positions, candidate chunk alignment, candidate gradient accumulation with addmm, shared loss normalization, streaming main-loss gradients, batched DDP gradient copies, and the choice between streaming and recomputation in the candidate backward pass |
 
 In CPU comparisons, `SAFE` options introduced no additional gradient differences relative to the same computation with their prerequisites active. NPU kernels can still differ elementwise. Shared normalization and streaming main-loss gradients belong to the numerical group because their FP32 implementations change the order of operations. Both fall back to the reference computation in BF16.
@@ -340,21 +272,21 @@ bash examples/train/leagle_qwen3_4b_700k/train.sh
 
 Layer count, loop count and TTT length can be configured independently of these switches. The reference and optimized training paths use the same TTT recurrence, supervision and metrics. Disabling the switches selects the reference computation. The individual defaults below apply to direct training CLI use with the groups unset. The 4B script resolves individual options from the group settings and runtime conditions described above. Inference optimizations default to off for each evaluation.
 
-| Stage | Script environment variable (set to `1` to enable) | CLI option | Behavior |
-| ---- | ------------------------------ | -------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| Training | `LEAGLE_REUSE_TRAINING_KV` | `--leagle-reuse-training-kv` | Project target KV once per physical layer inside the decoder forward pass and reuse it across TTT steps and shared loops, retaining gradients. |
-| Training | `LEAGLE_CHUNKED_LOSS` | `--leagle-chunked-loss` | Project into the full vocabulary and compute the main loss in chunks. Backward recomputes each chunk's intermediates, avoiding storage of logits and probabilities for the full sequence. |
-| Training | `LEAGLE_SPARSE_ATTENTION` | `--leagle-sparse-attention` | For each query chunk, SDPA reads the target prefix and that chunk's trajectory, skipping KV from unrelated trajectories. Packed-document, padding and window boundaries still apply. |
-| Training | `LEAGLE_CANDIDATE_GRAD_ADDMM` | `--leagle-candidate-grad-addmm` | Accumulate candidate-head gradients directly with FP32 `addmm_`, avoiding a temporary `[V,R]` gradient matrix for each chunk. Requires a candidate head. |
-| Training | `LEAGLE_TEACHER_CACHE` | `--leagle-teacher-cache` | Cache teacher probabilities and labels within the memory budget for the current forward pass. Reuse them across TTT steps and during backward recomputation. |
-| Training | `LEAGLE_CACHE_FROZEN_HEAD_WEIGHTS` | `--leagle-cache-frozen-head-weights` | Reuse BF16/FP16 casts of frozen FP32 output weights within the current forward and backward passes of chunked loss. Parameters and checkpoint contents stay the same. |
-| Training | `LEAGLE_CACHE_TEACHER_INDICES` | `--leagle-cache-teacher-indices` | Build teacher cache hit/miss indices once per TTT step and reuse them during backward recomputation for each chunk. Requires a teacher cache. |
-| Training | `LEAGLE_DDP_GRADIENT_AS_BUCKET_VIEW` | `--leagle-ddp-gradient-as-bucket-view` | Store gradients as views into DDP communication buckets to reduce extra gradient storage. DDP only. |
-| Training | `LEAGLE_DDP_BATCHED_GRAD_COPY` | `--leagle-ddp-batched-grad-copy` | Batch gradient copies into communication buckets and the associated divisions to reduce per-parameter dispatch. Requires a PyTorch version whose DDP supports this option. |
-| Training | `LEAGLE_MASKED_HEAD` | `--leagle-masked-head` | Project only supervised positions through the main output head. The candidate head also applies its own validity mask. Both retain the original normalization. |
-| Evaluation | `LEAGLE_SPARSE_CANDIDATES` | `--leagle-sparse-candidates` | Retain candidate IDs and scores and sample from the candidate set. Acceptance probabilities and residual correction use the actual proposal distribution q. Rejection can still yield a target token outside the candidate set. |
-| Evaluation | `LEAGLE_STATIC_KV` | `--leagle-static-kv` | Preallocate verified-prefix KV for the request and rollout KV for each round and logical depth. Full attention can omit the all-true mask when the entire context is visible. |
-| Evaluation | `LEAGLE_REUSE_ROLLOUT_BUFFERS` | `--leagle-reuse-rollout-buffers` | Reuse rollout storage at each logical depth across rounds of a request and append only newly verified prefix KV. Requires static KV and the default prefix-reuse setting. |
+| Stage      | Script environment variable (set to `1` to enable) | CLI option                             | Behavior                                                                                                                                                                                                                        |
+| ---------- | -------------------------------------------------- | -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Training   | `LEAGLE_REUSE_TRAINING_KV`                         | `--leagle-reuse-training-kv`           | Project target KV once per physical layer inside the decoder forward pass and reuse it across TTT steps and shared loops, retaining gradients.                                                                                  |
+| Training   | `LEAGLE_CHUNKED_LOSS`                              | `--leagle-chunked-loss`                | Project into the full vocabulary and compute the main loss in chunks. Backward recomputes each chunk's intermediates, avoiding storage of logits and probabilities for the full sequence.                                       |
+| Training   | `LEAGLE_SPARSE_ATTENTION`                          | `--leagle-sparse-attention`            | For each query chunk, SDPA reads the target prefix and that chunk's trajectory, skipping KV from unrelated trajectories. Packed-document, padding and window boundaries still apply.                                            |
+| Training   | `LEAGLE_CANDIDATE_GRAD_ADDMM`                      | `--leagle-candidate-grad-addmm`        | Accumulate candidate-head gradients directly with FP32 `addmm_`, avoiding a temporary `[V,R]` gradient matrix for each chunk. Requires a candidate head.                                                                        |
+| Training   | `LEAGLE_TEACHER_CACHE`                             | `--leagle-teacher-cache`               | Cache teacher probabilities and labels within the memory budget for the current forward pass. Reuse them across TTT steps and during backward recomputation.                                                                    |
+| Training   | `LEAGLE_CACHE_FROZEN_HEAD_WEIGHTS`                 | `--leagle-cache-frozen-head-weights`   | Reuse BF16/FP16 casts of frozen FP32 output weights within the current forward and backward passes of chunked loss. Parameters and checkpoint contents stay the same.                                                           |
+| Training   | `LEAGLE_CACHE_TEACHER_INDICES`                     | `--leagle-cache-teacher-indices`       | Build teacher cache hit/miss indices once per TTT step and reuse them during backward recomputation for each chunk. Requires a teacher cache.                                                                                   |
+| Training   | `LEAGLE_DDP_GRADIENT_AS_BUCKET_VIEW`               | `--leagle-ddp-gradient-as-bucket-view` | Store gradients as views into DDP communication buckets to reduce extra gradient storage. DDP only.                                                                                                                             |
+| Training   | `LEAGLE_DDP_BATCHED_GRAD_COPY`                     | `--leagle-ddp-batched-grad-copy`       | Batch gradient copies into communication buckets and the associated divisions to reduce per-parameter dispatch. Requires a PyTorch version whose DDP supports this option.                                                      |
+| Training   | `LEAGLE_MASKED_HEAD`                               | `--leagle-masked-head`                 | Project only supervised positions through the main output head. The candidate head also applies its own validity mask. Both retain the original normalization.                                                                  |
+| Evaluation | `LEAGLE_SPARSE_CANDIDATES`                         | `--leagle-sparse-candidates`           | Retain candidate IDs and scores and sample from the candidate set. Acceptance probabilities and residual correction use the actual proposal distribution q. Rejection can still yield a target token outside the candidate set. |
+| Evaluation | `LEAGLE_STATIC_KV`                                 | `--leagle-static-kv`                   | Preallocate verified-prefix KV for the request and rollout KV for each round and logical depth. Full attention can omit the all-true mask when the entire context is visible.                                                   |
+| Evaluation | `LEAGLE_REUSE_ROLLOUT_BUFFERS`                     | `--leagle-reuse-rollout-buffers`       | Reuse rollout storage at each logical depth across rounds of a request and append only newly verified prefix KV. Requires static KV and the default prefix-reuse setting.                                                       |
 
 Each boolean CLI option also supports the corresponding `--no-leagle-…` form. Training records its switches in `run.yaml` and applies them at model invocation or trainer initialization. They add no weights to checkpoints. Evaluation records its switches in `eval_config.json` under `experimental_optimizations` and passes them to every evaluation worker.
 
@@ -389,14 +321,14 @@ Rollout buffer reuse requires `LEAGLE_STATIC_KV=1` and is incompatible with `--n
 
 The 4B script's group switches enable the following training optimizations when their prerequisites are met. Training continues to use `--on-generate delete` and removes hidden-state files after use, so there is no on-disk data cache across epochs.
 
-| Stage | Script environment variable (set to `1` to enable) | CLI option | Behavior |
-| ---------- | --------------------------------------- | ----------------------------------------- | ---------------------------------------------------------------------------- |
-| Training | `LEAGLE_FSDP_KEEP_FORWARD_PARAMS` | `--leagle-fsdp-keep-forward-params` | Retain gathered decoder parameters after forward to reduce repeated all-gathers across TTT steps and loops. |
-| Training | `LEAGLE_TEACHER_CACHE_SUPERVISED` | `--leagle-teacher-cache-supervised` | Prioritize supervised positions when filling the teacher cache so a fixed sequence prefix does not consume the entire budget. Requires teacher caching. |
-| Training | `LEAGLE_SHARED_LOSS_NORMALIZATION` | `--leagle-shared-loss-normalization` | Share the FP32 normalization result between the main CE/TV/KL losses and the teacher distribution for candidate KL. |
-| Training and evaluation | `LEAGLE_SHARE_OUTPUT_HEAD` | `--leagle-share-output-head` | Share one parameter between identical frozen draft and teacher output matrices. |
-| Evaluation | `LEAGLE_STATIC_TARGET_KV` | `--leagle-static-target-kv` | Preallocate target KV and track its visible length separately. On rejection, shorten the visible prefix and overwrite the stale suffix on the next write. |
-| Evaluation | `LEAGLE_SELECTIVE_TARGET_HIDDEN_STATES` | `--leagle-selective-target-hidden-states` | Retain target hidden states only for the layers the draft uses, avoiding storage of all layer outputs. |
+| Stage                   | Script environment variable (set to `1` to enable) | CLI option                                | Behavior                                                                                                                                                  |
+| ----------------------- | -------------------------------------------------- | ----------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Training                | `LEAGLE_FSDP_KEEP_FORWARD_PARAMS`                  | `--leagle-fsdp-keep-forward-params`       | Retain gathered decoder parameters after forward to reduce repeated all-gathers across TTT steps and loops.                                               |
+| Training                | `LEAGLE_TEACHER_CACHE_SUPERVISED`                  | `--leagle-teacher-cache-supervised`       | Prioritize supervised positions when filling the teacher cache so a fixed sequence prefix does not consume the entire budget. Requires teacher caching.   |
+| Training                | `LEAGLE_SHARED_LOSS_NORMALIZATION`                 | `--leagle-shared-loss-normalization`      | Share the FP32 normalization result between the main CE/TV/KL losses and the teacher distribution for candidate KL.                                       |
+| Training and evaluation | `LEAGLE_SHARE_OUTPUT_HEAD`                         | `--leagle-share-output-head`              | Share one parameter between identical frozen draft and teacher output matrices.                                                                           |
+| Evaluation              | `LEAGLE_STATIC_TARGET_KV`                          | `--leagle-static-target-kv`               | Preallocate target KV and track its visible length separately. On rejection, shorten the visible prefix and overwrite the stale suffix on the next write. |
+| Evaluation              | `LEAGLE_SELECTIVE_TARGET_HIDDEN_STATES`            | `--leagle-selective-target-hidden-states` | Retain target hidden states only for the layers the draft uses, avoiding storage of all layer outputs.                                                    |
 
 FSDP parameter retention requires `FSDP_SHARD=1` and trades device memory for less communication. It changes the decoder's resharding policy after forward. FSDP still manages backward, which may still need all-gathers. Layer and loop counts, loss and gradient synchronization follow the original configuration. Leave this option off when device memory is limited.
 
@@ -442,13 +374,13 @@ Each switch supports a corresponding `--no-…` flag and is recorded in `run.yam
 
 The two chunk checkpoint settings apply independently of the optimization groups. On resume, the training script inherits the saved settings unless explicitly overridden. Disabling recomputation retains activations across the rollout and can increase peak memory substantially at 15 steps with a full vocabulary. Change one setting at a time and compare peak memory and steady-state tokens per second on the same training packs.
 
-| Script environment variable | CLI option | Behavior |
-| ------------------------------- | --------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| `LEAGLE_ALIGN_CANDIDATE_CHUNKS` | `--leagle-align-candidate-chunks` | Enable chunked loss and set the effective main chunk size to `max(LEAGLE_LOSS_CHUNK_SIZE, CANDIDATE_HEAD_CHUNK_SIZE)`. Requires a candidate head. |
-| `LEAGLE_SELECTIVE_CHECKPOINT` | `--leagle-selective-checkpoint` | Recompute only the MLP in selected decoder layers. Sparse attention follows its own chunk policy. Requires sparse attention and activation checkpointing. |
-| `LEAGLE_CHECKPOINT_ATTN_CHUNKS` | `--leagle-checkpoint-attn-chunks` | Defaults to 1. Set to 0 to retain sparse attention chunk activations for backward. A full-layer checkpoint can still recompute that layer. |
+| Script environment variable     | CLI option                        | Behavior                                                                                                                                                                                                                           |
+| ------------------------------- | --------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `LEAGLE_ALIGN_CANDIDATE_CHUNKS` | `--leagle-align-candidate-chunks` | Enable chunked loss and set the effective main chunk size to `max(LEAGLE_LOSS_CHUNK_SIZE, CANDIDATE_HEAD_CHUNK_SIZE)`. Requires a candidate head.                                                                                  |
+| `LEAGLE_SELECTIVE_CHECKPOINT`   | `--leagle-selective-checkpoint`   | Recompute only the MLP in selected decoder layers. Sparse attention follows its own chunk policy. Requires sparse attention and activation checkpointing.                                                                          |
+| `LEAGLE_CHECKPOINT_ATTN_CHUNKS` | `--leagle-checkpoint-attn-chunks` | Defaults to 1. Set to 0 to retain sparse attention chunk activations for backward. A full-layer checkpoint can still recompute that layer.                                                                                         |
 | `LEAGLE_CHECKPOINT_LOSS_CHUNKS` | `--leagle-checkpoint-loss-chunks` | Defaults to 1. Set to 0 to retain the main vocabulary projection and loss activations for backward. Applies to the standard chunked and masked loss paths. FP32 streaming and candidate-only KL manage their gradients separately. |
-| `LEAGLE_CACHE_ATTENTION_MASKS` | `--leagle-cache-attention-masks` | Reuse visibility masks for the same TTT step, window and query chunk during the current forward and backward passes. Requires sparse attention. |
+| `LEAGLE_CACHE_ATTENTION_MASKS`  | `--leagle-cache-attention-masks`  | Reuse visibility masks for the same TTT step, window and query chunk during the current forward and backward passes. Requires sparse attention.                                                                                    |
 
 Candidate KL runs inside each main-loss chunk, so a main chunk of 128 limits a candidate chunk configured as 512 to 128 positions. The training entry point reports this configuration. Chunk alignment enlarges the main chunk without buffering vocabulary distributions for the full sequence. It needs additional temporary memory for projection and softmax, and the change in chunk sizes can affect gradient rounding. The loss, masks, denominator, TTT decay and candidate KL weight all retain their original values.
 
@@ -472,16 +404,16 @@ LEAGLE_ATTENTION_MASK_CACHE_MB=64 \
 bash examples/train/leagle_qwen3_4b_700k/train.sh
 ```
 
-Offline evaluation keeps sampling diagnostic vectors on the device by default and transfers them back together at the end of the request. It builds the EOS set once per request. Native LEAGLE greedy proposals skip storing and concatenating a full round of draft logits. Sampled verification retains the scores it needs. Direct `propose()` calls return scores by default, and greedy mode supports explicit `return_logits=False`. These changes preserve the custom proposer interface, EAGLE model behavior, acceptance rules, EOS truncation and the order of sampling RNG calls.
+Offline evaluation keeps sampling diagnostic vectors on the device by default and transfers them back together at the end of the request. It builds the EOS set once per request. Native LEAGLE greedy proposals skip storing and concatenating a full round of draft logits. Sampled verification retains the scores it needs. Direct `propose()` calls return scores by default, and greedy mode supports explicit `return_logits=False`. These changes preserve the custom proposer interface, acceptance rules, EOS truncation and the order of sampling RNG calls.
 
 ### Streaming main-loss gradients and persistent evaluation workers
 
 The numerical group controls streaming main-loss gradients during training. Persistent workers default to off during evaluation.
 
-| Script environment variable | CLI option | Behavior |
-| --------------------------- | --------------------------- | ---------------------------------------------------------------------------------------------------- |
+| Script environment variable | CLI option                  | Behavior                                                                                                                                             |
+| --------------------------- | --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `LEAGLE_STREAM_MAIN_LOSS=1` | `--leagle-stream-main-loss` | Enable a chunked main loss and precompute hidden-state gradients in FP32. BF16 and low-precision autocast use the reference chunked checkpoint path. |
-| `PERSISTENT_WORKERS=1` | `--persistent-workers` | In multi-NPU offline evaluation, load the target and draft once per device and process all selected datasets in sequence. |
+| `PERSISTENT_WORKERS=1`      | `--persistent-workers`      | In multi-NPU offline evaluation, load the target and draft once per device and process all selected datasets in sequence.                            |
 
 Streaming main-loss gradients support eager CE, TV, forward KL and their combinations with a frozen output matrix. Gradients are computed with the reference loss operations, including the original mask, full-sequence denominator, TTT decay and TV gradient rule at equal probabilities. FP32 gradient precomputation works with candidate heads, teacher caching, mask selection, activation checkpointing and FSDP. Trainable main output matrices, fused losses and higher-order gradients are unsupported. Standard backward computes decoder and candidate-head parameter gradients and applies outer loss scaling.
 
@@ -504,17 +436,17 @@ The checks ran on Windows CPU with Python 3.12.10, PyTorch 2.12.1 and Transforme
 
 Relative gradient error is `||g_optimized - g_reference||₂ / ||g_reference||₂`. The audit reports backbone and candidate-head gradients separately so the larger backbone gradients cannot mask candidate-head differences.
 
-| Optimization | BF16 / mixed-precision result | Interpretation |
-| ------------------------------------------ | ------------------------------------------------------- | ------------------------------------------------------------ |
-| Streaming main-loss gradients | Fallback matched the reference elementwise at the same chunk size. | Precomputation applies only in FP32. |
-| Shared loss normalization | Overall gradient differences reached about 0.77% before the fix. The corrected path matched exactly. | Normalization is shared only in FP32. |
-| Teacher caching and caching supervised positions | Loss and gradients matched the same chunked path exactly. | Passed. The cache expires at the batch boundary. |
-| Mask caching, selective checkpointing and output-matrix sharing | Loss and gradients matched each option's prerequisite path exactly. | Passed. Sparse attention, a prerequisite for selective checkpointing, has its own numerical differences. |
-| Training target KV reuse | Backbone relative gradient difference up to about 0.13%. | This experimental option defaults to off and changes the order of gradient accumulation. |
-| Sparse training attention | Backbone relative gradient difference up to about 0.43%. | Visibility matched. SDPA shapes and reduction order changed, producing bitwise differences. |
-| Chunking, candidate chunk alignment and masked output head | Backbone gradients matched in this case. Candidate gradient difference reached about 0.26%. | Candidate matrix multiplication shapes and accumulation order changed. |
-| Candidate gradient `addmm_` | Backbone gradients matched. Candidate gradient difference reached about 0.33%. | FP32 accumulation replaces per-chunk BF16 rounding. The option remains experimental. |
-| All training optimizations combined | After the fix, overall gradient differences reached about 0.42% in BF16 and 0.44% in mixed precision. | **Enabling every option produced measurably different gradients from the reference.** |
+| Optimization                                                    | BF16 / mixed-precision result                                                                         | Interpretation                                                                                           |
+| --------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| Streaming main-loss gradients                                   | Fallback matched the reference elementwise at the same chunk size.                                    | Precomputation applies only in FP32.                                                                     |
+| Shared loss normalization                                       | Overall gradient differences reached about 0.77% before the fix. The corrected path matched exactly.  | Normalization is shared only in FP32.                                                                    |
+| Teacher caching and caching supervised positions                | Loss and gradients matched the same chunked path exactly.                                             | Passed. The cache expires at the batch boundary.                                                         |
+| Mask caching, selective checkpointing and output-matrix sharing | Loss and gradients matched each option's prerequisite path exactly.                                   | Passed. Sparse attention, a prerequisite for selective checkpointing, has its own numerical differences. |
+| Training target KV reuse                                        | Backbone relative gradient difference up to about 0.13%.                                              | This experimental option defaults to off and changes the order of gradient accumulation.                 |
+| Sparse training attention                                       | Backbone relative gradient difference up to about 0.43%.                                              | Visibility matched. SDPA shapes and reduction order changed, producing bitwise differences.              |
+| Chunking, candidate chunk alignment and masked output head      | Backbone gradients matched in this case. Candidate gradient difference reached about 0.26%.           | Candidate matrix multiplication shapes and accumulation order changed.                                   |
+| Candidate gradient `addmm_`                                     | Backbone gradients matched. Candidate gradient difference reached about 0.33%.                        | FP32 accumulation replaces per-chunk BF16 rounding. The option remains experimental.                     |
+| All training optimizations combined                             | After the fix, overall gradient differences reached about 0.42% in BF16 and 0.44% in mixed precision. | **Enabling every option produced measurably different gradients from the reference.**                    |
 
 Across individual and combined tests in FP32, maximum overall relative gradient error was about `2.66e-7`. Both low-precision fallback paths had to match elementwise at noninteger loss scales. The tests allowed no percentage tolerance for these comparisons.
 
@@ -541,11 +473,11 @@ bash examples/train/leagle_qwen3_4b_700k/train.sh
 
 The CPU numerical comparison covered 72 configurations, including `(hidden size, vocabulary size, rank, length)` settings of `(16,24,4,9)` and `(64,257,16,73)`, two random seeds, TTT=7, chunk sizes 2/32/128, outer loss scales of `0.37` and `4/3`, and FP32, BF16, and mixed precision. It also covered steps with no supervision. The reference computed unchunked KL with native autograd, independently of the production gradient formulas.
 
-| Candidate parameter gradient error | Streaming path | Backward recomputation |
-| ------------------------- | ---------------- | ------------------ |
-| BF16 | Up to about 0.53% | Elementwise match in these tests |
-| FP32 parameters + BF16 autocast | Up to about 0.56% | Elementwise match in these tests |
-| FP32 | Up to about `4.18e-7` | Up to about `1.01e-6` |
+| Candidate parameter gradient error | Streaming path        | Backward recomputation           |
+| ---------------------------------- | --------------------- | -------------------------------- |
+| BF16                               | Up to about 0.53%     | Elementwise match in these tests |
+| FP32 parameters + BF16 autocast    | Up to about 0.56%     | Elementwise match in these tests |
+| FP32                               | Up to about `4.18e-7` | Up to about `1.01e-6`            |
 
 Unit tests also cover negative and zero outer loss scales, partially frozen parameters, unsupervised batches, gradient isolation between the candidate head and backbone, combinations of optimizations, and sequences shorter than the TTT horizon. They verify that saved tensors exclude vocabulary activations. A two-process CPU FSDP test compared against independent native candidate KL in FP32 and BF16, with parameter retention both enabled and disabled. It covered the return of supervision after some or all ranks received none, and consecutive AdamW updates. BF16 gradients and updated weights matched elementwise. FP32 results passed strict floating-point tolerances.
 
@@ -566,35 +498,31 @@ tokens, logits = model.propose(
 
 `tokens` contains target-vocabulary IDs. `logits` uses the draft vocabulary. The caller runs target verification and then calls `propose()` again with the updated verified prefix. The direct call above recomputes the prefix each round. The offline evaluator below reuses the verified prefix cache by default.
 
-LEAGLE requires a different serving adapter from the existing vLLM EAGLE and DSpark speculators. The vLLM scripts here extract target features for training. A high-performance LEAGLE serving adapter is still pending. For single-chain acceptance length under greedy decoding or sampling, use the offline evaluator below. Validation loss, accuracy, and the training-time length estimate use teacher-forced TTT. Measuring actual acceptance length requires verifying draft proposals with the target.
+LEAGLE requires a different serving adapter from the vLLM DSpark integration. The vLLM scripts here extract target features for training. A high-performance LEAGLE serving adapter is still pending. For single-chain acceptance length under greedy decoding or sampling, use the offline evaluator below. Validation loss, accuracy, and the training-time length estimate use teacher-forced TTT. Measuring actual acceptance length requires verifying draft proposals with the target.
 
 ## Offline acceptance-length evaluation
 
 The evaluator is implemented in `src/speculators_eval/leagle.py` and `leagle_decoding.py`. The command entry point is `scripts/evaluate/leagle_offline_eval.py`, with a launcher at `examples/evaluate/leagle_qwen3_4b_700k.sh`. Transformers loads the full-attention Qwen3 target and LEAGLE checkpoint on the same device. Evaluation runs without a vLLM server and defaults to SDPA and BF16 for both models. The checkpoint supplies the physical layer count and loop count.
 
-Standard EAGLE3 uses `examples/evaluate/eagle3_qwen3_4b_700k.sh`, which launches `scripts/evaluate/eagle3_offline_eval.py` and shares LEAGLE's verification loop. EAGLE3 retains the one-token offset between features and token inputs used in training and feeds its own predictions into subsequent steps. Both evaluators share DSpark's JSONL handling, sample selection, prompt templates, and weighted statistics. Once the template is applied, tokenization adds no further special tokens.
+The evaluator uses DSpark’s JSONL handling, sample selection, prompt templates and weighted statistics. Once the template is applied, tokenization adds no further special tokens. The evaluator caches the verified prefix by default.
 
-Both offline evaluators cache the verified prefix in the draft model by default. Existing checkpoints work without retraining or conversion.
+LEAGLE caches each physical layer's K/V projections of the actual target context. Tokens and shared loops reuse these projections within a round. The next round fuses and projects only newly verified context. Each `(loop, layer)` has a separate draft-trajectory KV cache, cleared every round to keep predicted states out of the target context.
 
-- EAGLE3 builds the full prefix KV cache in the first round. In later rounds it passes only the new target features and the corresponding shifted token inputs through the decoder. It discards all KV entries derived from predicted states in the previous round, even for accepted tokens, and rebuilds the newly verified prefix from actual target features.
-- LEAGLE caches each physical layer's K/V projections of the actual target context. Tokens and shared loops reuse these projections within a round. The next round fuses and projects only newly verified context. Each `(loop, layer)` has a separate draft-trajectory KV cache, cleared every round to keep predicted states out of the target context.
+Each generation request owns its cache. Caching preserves the training forward pass and loss, full-attention visibility, fixed draft budget, and sampling verification algorithm. Append `--no-draft-kv-reuse` to the LEAGLE evaluation script to run the original reference path, for example `bash examples/evaluate/leagle_qwen3_4b_700k.sh --no-draft-kv-reuse`. Each NPU worker receives the flag. `eval_config.json` records `draft_kv_reuse_between_rounds` and `draft_cache_policy`. Disable caching for RoPE configurations that change the rotation frequencies of existing positions as the sequence grows. Qwen3's fixed-frequency RoPE supports reuse. Changes in batch shape can affect floating-point rounding. Compare NPU throughput with the same data and settings.
 
-Each generation request owns its cache. Caching preserves the training forward pass and loss, full-attention visibility, fixed draft budget, and sampling verification algorithm. Append `--no-draft-kv-reuse` to either evaluation script to run the original reference path, for example `bash examples/evaluate/leagle_qwen3_4b_700k.sh --no-draft-kv-reuse`. Each NPU worker receives the flag. `eval_config.json` records `draft_kv_reuse_between_rounds` and `draft_cache_policy`. Disable caching for RoPE configurations that change the rotation frequencies of existing positions as the sequence grows. Qwen3's fixed-frequency RoPE supports reuse. Changes in batch shape can affect floating-point rounding. Compare NPU throughput with the same data and settings.
+To evaluate a DSpark checkpoint with the same dataset, use its own launcher.
 
 ```bash
-DATASETS_ROOT=/path/to/eval_jsonl SPEC_TOKENS=7 TEMPERATURE=0 MAX_NEW_TOKENS=512 \
-bash examples/evaluate/eagle3_qwen3_4b_700k.sh
-
 VERIFIER_MODEL=/path/to/Qwen3-4B DRAFT_MODEL=/path/to/dspark/checkpoints/4 \
 DATASETS_ROOT=/path/to/eval_jsonl SPEC_TOKENS=7 TEMPERATURE=0 \
 bash examples/evaluate/dspark_offline_jsonl.sh
 ```
 
-DSpark's `--spec-tokens` caps the number of proposals per round while preserving the trained block structure. The value must fit the checkpoint's available slots. When comparing the three algorithms, match the data, temperature, seed, thinking setting, generation length, and both attention backends. All three support `CHECK_GREEDY=1` only with a Hugging Face target and temperature 0.
+DSpark's `--spec-tokens` caps the number of proposals per round while preserving the trained block structure. The value must fit the checkpoint's available slots. When comparing the two algorithms, match the data, temperature, seed, thinking setting, generation length, and both attention backends. Both support `CHECK_GREEDY=1` only with a Hugging Face target and temperature 0.
 
 Run the scripts from the repository root. Set `DATASETS_ROOT` to the prompt JSONL file or directory used by DSpark evaluation. The Arrow files prepared for training are a separate dataset format. The evaluator supports DSpark formats including `messages`, `conversations`, `turns`, and `prompt`, and uses the same sample selection, seed 980406, and thinking disabled by default.
 
-Both the EAGLE3 and LEAGLE scripts default to `TEMPERATURE=1`, `MAX_NEW_TOKENS=2048`, and `ASCEND_DEVICES=0,1,2,3,4,5,6,7`. They read `../../DeepSpec/eval_datasets` and select `gsm8k,math500,aime25,humaneval,mbpp,livecodebench,mt-bench,alpaca,arena-hard-v2`. Match these settings when comparing results. The default run uses all eight devices, so stop training and the target service before starting it.
+The LEAGLE script defaults to `TEMPERATURE=1`, `MAX_NEW_TOKENS=2048`, and `ASCEND_DEVICES=0,1,2,3,4,5,6,7`. It reads `../../DeepSpec/eval_datasets` and selects `gsm8k,math500,aime25,humaneval,mbpp,livecodebench,mt-bench,alpaca,arena-hard-v2`. Match these settings when comparing results. The default run uses all eight devices, so stop training and the target service before starting it.
 
 ```bash
 # Audit a small sample. Each output must match target-only greedy decoding exactly.
@@ -610,8 +538,6 @@ bash examples/evaluate/leagle_qwen3_4b_700k.sh
 TEMPERATURE=1 DATASETS_ROOT=/path/to/eval_jsonl \
 bash examples/evaluate/leagle_qwen3_4b_700k.sh
 
-TEMPERATURE=1 DATASETS_ROOT=/path/to/eval_jsonl \
-bash examples/evaluate/eagle3_qwen3_4b_700k.sh
 
 # Load checkpoint_best from the 2-layer, 3-loop experiment.
 DRAFT_MODEL=./output/leagle_qwen3_4b_700k_5ep_d2_r3_fullvocab_5hs/checkpoints/checkpoint_best \
@@ -623,13 +549,13 @@ ASCEND_DEVICES=0,1,2,3 DATASETS_ROOT=/path/to/eval_jsonl \
 bash examples/evaluate/leagle_qwen3_4b_700k.sh
 ```
 
-Set `RUN_DIR` manually in both evaluation scripts. Changing `NUM_LAYERS` / `NUM_LOOPS` does not select a different evaluation path. To select a specific epoch, set `DRAFT_MODEL=/path/to/checkpoints/4`. Options include `MODEL`, `OUTPUT_DIR`, `DATASETS`, `MAX_SAMPLES`, `MAX_NEW_TOKENS`, `SPEC_TOKENS`, `TEMPERATURE`, `ENABLE_THINKING`, and `RAW_PROMPT_MODE`. For a CPU smoke test, use `DEVICE=cpu DTYPE=float32`. For CUDA, use `DEVICE=cuda:0`. In both cases, append `--ascend-devices ""` to override the eight-device default. Multi-device `ASCEND_DEVICES` requires `DEVICE=npu:0`. Each device evaluates its own subset of samples with a complete model replica.
+Set `RUN_DIR` manually in the LEAGLE evaluation script. Changing `NUM_LAYERS` / `NUM_LOOPS` does not select a different evaluation path. To select a specific epoch, set `DRAFT_MODEL=/path/to/checkpoints/4`. Options include `MODEL`, `OUTPUT_DIR`, `DATASETS`, `MAX_SAMPLES`, `MAX_NEW_TOKENS`, `SPEC_TOKENS`, `TEMPERATURE`, `ENABLE_THINKING`, and `RAW_PROMPT_MODE`. For a CPU smoke test, use `DEVICE=cpu DTYPE=float32`. For CUDA, use `DEVICE=cuda:0`. In both cases, append `--ascend-devices ""` to override the eight-device default. Multi-device `ASCEND_DEVICES` requires `DEVICE=npu:0`. Each device evaluates its own subset of samples with a complete model replica.
 
 Evaluation uses a single chain. At `temperature=0`, the draft and target take argmax and accept the longest consecutive matching prefix. At finite `temperature>0`, including the script default of 1, both use FP32 softmax at the same temperature. The default full output head uses the entire distribution without top-k or top-p truncation. The optional candidate head can restrict the draft support as described below. The draft autoregressively samples up to K candidates. The target verifies them in one pass. Each successive token is accepted with probability `min(1, p(token)/q(token))`, where p is the target distribution and q is the draft distribution. On the first rejection, the evaluator samples a replacement from the normalized `max(p-q, 0)`. If all tokens are accepted, it samples a bonus token from the target. With a reduced draft vocabulary, draft probabilities are mapped back to the full target vocabulary, with q equal to zero outside the draft support. Replacement sampling can select those tokens. In both modes, the target keeps only verified KV entries and features. The draft reuses only the prefix built from actual target features and discards the previous round's predicted states. Evaluation uses no tree search.
 
 `CHECK_GREEDY=1` requires zero temperature. Sampling evaluation checks the target distribution. Individual outputs can differ from target-only decoding. Even with the same seed, different models or sample sharding can consume random numbers in a different order and produce different text. Once EOS is accepted, sampling stops.
 
-Set result directories explicitly in each script or through `OUTPUT_DIR`. The defaults are `eval_eagle_temp1/` for EAGLE3 and `eval_leagle_5hs_temp1/` for LEAGLE. Changing temperature, layer count, loop count, or checkpoint keeps the configured output directory. Both scripts write the following files and metrics.
+Set the result directory through `OUTPUT_DIR`. The LEAGLE default is `eval_leagle_5hs_temp1/`. Changing temperature, layer count, loop count or checkpoint keeps the configured output directory. The script writes the following files and metrics.
 
 - `summary.csv` / `summary.json` contain per-dataset statistics with the same fields as DSpark offline evaluation.
 - `acceptance_length = 1 + accepted_draft_tokens / proposals`. Its maximum is 8 for K=7. `accepted_draft_length` counts only accepted draft tokens.
@@ -643,18 +569,14 @@ This evaluator compares acceptance lengths. Logged throughput includes reference
 
 ### Training-free SVD candidate head for LEAGLE inference
 
-When loading an existing LEAGLE checkpoint for evaluation, you can build a low-rank retrieval head from the original
-`lm_head.weight`, even if the checkpoint has no trained candidate head. The original output head then rescores the candidate rows.
-This inference-only option is off by default and leaves training, loss, optimizer, and trained weights unchanged. The evaluation command supplies
-both size parameters at runtime. It writes neither parameter to `config.json` and adds no SVD weights to the checkpoint.
+When loading an existing LEAGLE checkpoint for evaluation, you can build a low-rank retrieval head from the original `lm_head.weight`, even if the checkpoint has no trained candidate head. The original output head then rescores the candidate rows. This inference-only option is off by default and leaves training, loss, optimizer, and trained weights unchanged. The evaluation command supplies both size parameters at runtime. It writes neither parameter to `config.json` and adds no SVD weights to the checkpoint.
 
-| Script environment variable | Evaluation argument | Effect |
-| --- | --- | --- |
-| `CANDIDATE_SVD_RANK=256` | `--candidate-svd-rank 256` | Retained SVD rank. A positive integer enables the runtime head. Leave empty to disable it. |
-| `CANDIDATE_TOP_K=128` | `--candidate-top-k 128` | Number of candidate token rows to rescore with the original W. The SVD default is 128. |
+| Script environment variable | Evaluation argument        | Effect                                                                                     |
+| --------------------------- | -------------------------- | ------------------------------------------------------------------------------------------ |
+| `CANDIDATE_SVD_RANK=256`    | `--candidate-svd-rank 256` | Retained SVD rank. A positive integer enables the runtime head. Leave empty to disable it. |
+| `CANDIDATE_TOP_K=128`       | `--candidate-top-k 128`    | Number of candidate token rows to rescore with the original W. The SVD default is 128.     |
 
-The rank is bounded by `min(hidden_size, draft_vocab_size)` and the candidate count by `draft_vocab_size`.
-Neither depends on the `SPEC_TOKENS=7` proposal length. Specify the checkpoint and output paths explicitly.
+The rank is bounded by `min(hidden_size, draft_vocab_size)` and the candidate count by `draft_vocab_size`. Neither depends on the `SPEC_TOKENS=7` proposal length. Specify the checkpoint and output paths explicitly.
 
 ```bash
 DRAFT_MODEL=/path/to/existing/leagle/checkpoint \
@@ -664,21 +586,11 @@ OUTPUT_DIR=eval_leagle_svd_r256_k128 \
 bash examples/evaluate/leagle_qwen3_4b_700k.sh
 ```
 
-The implementation processes vocabulary rows in chunks, accumulating `WᵀW` on the CPU in FP64. Its top R right singular directions Q
-define the factors `A=WQ` and `B=Qᵀ`. This avoids constructing the full left singular matrix or a complete FP64 copy of the vocabulary weights.
-It requires neither random initialization nor an NPU FP64 decomposition operator. SVD adds one-time startup computation and CPU workspace.
-The log reports initialization time in seconds. Each worker computes the decomposition once when loading the model. With `PERSISTENT_WORKERS=1`,
-it reuses the result across datasets. Restarting the worker recomputes it. The default configuration uses no disk cache.
+The implementation processes vocabulary rows in chunks, accumulating `WᵀW` on the CPU in FP64. Its top R right singular directions Q define the factors `A=WQ` and `B=Qᵀ`. This avoids constructing the full left singular matrix or a complete FP64 copy of the vocabulary weights. It requires neither random initialization nor an NPU FP64 decomposition operator. SVD adds one-time startup computation and CPU workspace. The log reports initialization time in seconds. Each worker computes the decomposition once when loading the model. With `PERSISTENT_WORKERS=1`, it reuses the result across datasets. Restarting the worker recomputes it. The default configuration uses no disk cache.
 
-The original W remains available for exact rescoring. The two additional matrices are runtime buffers and follow the model's device and dtype.
-For V=151936, H=2560, and R=256, the BF16 factors occupy about 75.4 MiB. Model saves omit both buffers from the weight files
-and preserve the model configuration. The evaluation provenance, including `eval_command.txt` / `eval_config.json`, records the command,
-actual rank, number of candidates rescored, and decomposition method.
+The original W remains available for exact rescoring. The two additional matrices are runtime buffers and follow the model's device and dtype. For V=151936, H=2560, and R=256, the BF16 factors occupy about 75.4 MiB. Model saves omit both buffers from the weight files and preserve the model configuration. The evaluation provenance, including `eval_command.txt` / `eval_config.json`, records the command, actual rank, number of candidates rescored, and decomposition method.
 
-An explicit SVD rank selects the newly decomposed runtime head even if the checkpoint already has a trained candidate head.
-Omit the rank to use the usual checkpoint behavior. The evaluator rejects `CANDIDATE_HEAD=0` when SVD is enabled.
-Candidates are rescored by default. Set `CANDIDATE_RERANK=0` to evaluate the low-rank output alone. In that mode, omit the reranking candidate count and disable sparse candidate sampling.
-Compare against the full head with the same model, data, and temperature to measure how SVD affects candidate recall and acceptance length.
+An explicit SVD rank selects the newly decomposed runtime head even if the checkpoint already has a trained candidate head. Omit the rank to use the usual checkpoint behavior. The evaluator rejects `CANDIDATE_HEAD=0` when SVD is enabled. Candidates are rescored by default. Set `CANDIDATE_RERANK=0` to evaluate the low-rank output alone. In that mode, omit the reranking candidate count and disable sparse candidate sampling. Compare against the full head with the same model, data, and temperature to measure how SVD affects candidate recall and acceptance length.
 
 ### Second-stage candidate head training on an existing draft
 
@@ -737,30 +649,30 @@ With the Python launcher's `--resume`, only launch paths, devices and the endpoi
 
 Training defaults to `CANDIDATE_HEAD=0`, which uses the full output head. Setting it to 1 creates two low-rank matrices, trains them from scratch and saves them directly in the checkpoint. No conversion or separate SVD is needed. `CANDIDATE_RERANK` selects how to train them.
 
-| `CANDIDATE_HEAD` | `CANDIDATE_RERANK` | Output for the main loss | Auxiliary candidate KL | Default inference |
-| --- | --- | --- | --- | --- |
-| `0` | Any | Original full head `h × Wᵀ` | None | Full head |
-| `1` | `0` | Low-rank head `h × Bᵀ × Aᵀ` | None | Low-rank logits over the full draft vocabulary |
-| `1` | `1` (training default) | Original full head `h × Wᵀ` | Updates only the low-rank head | Retrieve candidates, then rescore them exactly |
+| `CANDIDATE_HEAD` | `CANDIDATE_RERANK`     | Output for the main loss    | Auxiliary candidate KL         | Default inference                              |
+| ---------------- | ---------------------- | --------------------------- | ------------------------------ | ---------------------------------------------- |
+| `0`              | Any                    | Original full head `h × Wᵀ` | None                           | Full head                                      |
+| `1`              | `0`                    | Low-rank head `h × Bᵀ × Aᵀ` | None                           | Low-rank logits over the full draft vocabulary |
+| `1`              | `1` (training default) | Original full head `h × Wᵀ` | Updates only the low-rank head | Retrieve candidates, then rescore them exactly |
 
 Both evaluation switches default to `auto` and follow the checkpoint's training settings when no SVD rank is specified. For older checkpoints without `candidate_rerank`, the default is `true`. The number of physical layers and loops does not affect how often the output head runs per draft token. With exact rescoring enabled, the head performs these operations:
 
-| Operation | Matrix and output shape for one token |
-| --- | --- |
-| Project to rank R | `h[1,H] × Bᵀ[H,R] → [1,R]` |
-| Score the draft vocabulary | `[1,R] × Aᵀ[R,V] → [1,V]` |
-| Retrieve candidates | Select the top M scores to get candidate IDs `[1,M]` |
-| Rescore | Gather `W_C[M,H]` from `W[V,H]` and compute `h × W_Cᵀ → [1,M]` |
-| Propose | Use the rescored logits and assign `-inf` to draft logits outside the candidate set |
+| Operation                  | Matrix and output shape for one token                                               |
+| -------------------------- | ----------------------------------------------------------------------------------- |
+| Project to rank R          | `h[1,H] × Bᵀ[H,R] → [1,R]`                                                          |
+| Score the draft vocabulary | `[1,R] × Aᵀ[R,V] → [1,V]`                                                           |
+| Retrieve candidates        | Select the top M scores to get candidate IDs `[1,M]`                                |
+| Rescore                    | Gather `W_C[M,H]` from `W[V,H]` and compute `h × W_Cᵀ → [1,M]`                      |
+| Propose                    | Use the rescored logits and assign `-inf` to draft logits outside the candidate set |
 
 Use the same trained candidate-head checkpoint to compare inference modes:
 
-| `CANDIDATE_HEAD` | `CANDIDATE_RERANK` | Inference output |
-| --- | --- | --- |
-| `0` | `0` or `auto` | Original full head `h × Wᵀ` |
-| `1` | `0` | `h × Bᵀ × Aᵀ` over the full draft vocabulary, skipping top-k selection and candidate W row reads |
-| `1` | `1` | Low-rank top-k retrieval followed by exact rescoring with the original W rows |
-| `auto` | `auto` | Follow the checkpoint's training settings |
+| `CANDIDATE_HEAD` | `CANDIDATE_RERANK` | Inference output                                                                                 |
+| ---------------- | ------------------ | ------------------------------------------------------------------------------------------------ |
+| `0`              | `0` or `auto`      | Original full head `h × Wᵀ`                                                                      |
+| `1`              | `0`                | `h × Bᵀ × Aᵀ` over the full draft vocabulary, skipping top-k selection and candidate W row reads |
+| `1`              | `1`                | Low-rank top-k retrieval followed by exact rescoring with the original W rows                    |
+| `auto`           | `auto`             | Follow the checkpoint's training settings                                                        |
 
 Evaluation rejects `CANDIDATE_HEAD=0 CANDIDATE_RERANK=1`. With rescoring off, it also rejects `CANDIDATE_TOP_K` and `LEAGLE_SPARSE_CANDIDATES` so the low-rank distribution is never implicitly truncated. The training setting `candidate_rerank` determines the main output and gradient path and is saved in the model's `config.json`. Evaluation overrides are recorded in `eval_config.json` and the evaluation command. The model configuration also omits execution settings such as SAFE and NUMERICAL.
 
@@ -772,15 +684,15 @@ With `CANDIDATE_HEAD=1 CANDIDATE_RERANK=1`, the backbone uses the full head for 
 
 Both training modes skip exact rescoring of the candidate W rows. The auxiliary mode adds a low-rank projection over the full draft vocabulary, FP32 softmax/KL, parameter gradients and chunk scheduling. Small chunks reduce matrix multiplication utilization. The `256 → 151936` projection contains about 38.896 million parameters, compared with about 655,000 in the `2560 → 256` projection. Using the low-rank head for the main output removes auxiliary KL and replaces the full draft projection with two low-rank projections. It still incurs the full-vocabulary loss, trainable low-rank weight gradients and target output cost. Training speed and acceptance length require measurement.
 
-| Environment variable | Default | Training argument |
-| --- | --- | --- |
-| `CANDIDATE_HEAD` | `0` | `--candidate-head` / `--no-candidate-head` |
-| `CANDIDATE_RERANK` | `1` | `--candidate-rerank` / `--no-candidate-rerank` |
-| `CANDIDATE_HEAD_RANK` | `256` | `--candidate-head-rank` |
-| `CANDIDATE_TOP_K` | `128` | `--candidate-head-top-k` |
-| `CANDIDATE_HEAD_LOSS_WEIGHT` | `1.0` | `--candidate-head-loss-weight` |
-| `CANDIDATE_HEAD_CHUNK_SIZE` | `32` | `--candidate-head-chunk-size` |
-| `CANDIDATE_HEAD_TRAIN_STRIDE` | Unset (1 for a new run, inherited on resume) | `--candidate-head-train-stride` |
+| Environment variable          | Default                                      | Training argument                              |
+| ----------------------------- | -------------------------------------------- | ---------------------------------------------- |
+| `CANDIDATE_HEAD`              | `0`                                          | `--candidate-head` / `--no-candidate-head`     |
+| `CANDIDATE_RERANK`            | `1`                                          | `--candidate-rerank` / `--no-candidate-rerank` |
+| `CANDIDATE_HEAD_RANK`         | `256`                                        | `--candidate-head-rank`                        |
+| `CANDIDATE_TOP_K`             | `128`                                        | `--candidate-head-top-k`                       |
+| `CANDIDATE_HEAD_LOSS_WEIGHT`  | `1.0`                                        | `--candidate-head-loss-weight`                 |
+| `CANDIDATE_HEAD_CHUNK_SIZE`   | `32`                                         | `--candidate-head-chunk-size`                  |
+| `CANDIDATE_HEAD_TRAIN_STRIDE` | Unset (1 for a new run, inherited on resume) | `--candidate-head-train-stride`                |
 
 In YAML these fields belong to the `draft` group. Low-rank main-output training uses native autograd and supports chunked main loss, projection at valid positions and teacher caching. `LEAGLE_LOSS_CHUNK_SIZE` controls its chunk size and defaults to 2048 in the 4B script. `CANDIDATE_HEAD_LOSS_WEIGHT` and `CANDIDATE_HEAD_CHUNK_SIZE` apply only to auxiliary KL. For the low-rank main output, `CANDIDATE_TOP_K` applies only to optional inference rescoring. In this mode the two optimization groups automatically disable auxiliary candidate-gradient optimizations, candidate chunk alignment and `stream_main_loss`, which requires a frozen output matrix. Explicitly forcing those options raises an error.
 
@@ -792,7 +704,7 @@ To retain low-rank retrieval, top-k selection and exact W-row rescoring with few
 
 Changing stride changes the amount of candidate supervision and can affect recall and acceptance length. SAFE and NUMERICAL leave the stride at its configured value. Training logs report `candidate_kl` and `candidate_recall` for the sampled positions, while backbone metrics cover all valid positions in the current draft trajectories. Validation uses stride 1. When `MAX_ANCHORS` is set, validation loss and `checkpoint_best` use a fixed sample of trajectories. Stride is recorded in the `draft` group of `run.yaml` and in the training command. It is omitted from `config.json` and has no effect on inference settings. On resume, set stride to `1` to restore full supervision or leave it empty to inherit the saved setting. Low-rank main-output training has no auxiliary KL and rejects strides greater than 1.
 
-On long sequences, stride 8 reduces the number of tokens processed for candidate projection, KL and their gradients to about one eighth. The backbone, target output, main loss, fixed parameter-gradient buffers and communication still contribute to step time. End-to-end speed depends on chunk size and device utilization. An eightfold step speedup or a step time comparable to MMuse has not been established. Chunk size controls execution and can be tuned independently of the supervision stride.
+On long sequences, stride 8 reduces the number of tokens processed for candidate projection, KL and their gradients to about one eighth. The backbone, target output, main loss, fixed parameter-gradient buffers and communication still contribute to step time. End-to-end speed depends on chunk size and device utilization. Measure end-to-end step time on the target device. Chunk size controls execution and can be tuned independently of the supervision stride.
 
 Start the existing service and training scripts in separate terminals with the same `OUTPUT_DIR` so they share a hidden-state directory.
 
@@ -830,7 +742,7 @@ DRAFT_MODEL=/path/to/checkpoints/4 CANDIDATE_RERANK=1 CANDIDATE_TOP_K=256 \
 OUTPUT_DIR=eval_leagle_candidate256 bash examples/evaluate/leagle_qwen3_4b_700k.sh
 ```
 
-When calling the evaluator directly, the checkpoint determines whether the head is enabled by default. Use `--no-candidate-head` or `--candidate-head` to override it, `--no-candidate-rerank` for direct low-rank logits, `--candidate-rerank` for exact candidate rescoring, or `--candidate-top-k M` to select the number of candidates to rescore. Each NPU worker receives these arguments. `eval_config.json` records the effective switches, rank, candidate count and probability support. Forcing a head on a model without one raises an error. Loading also rejects missing, incorrectly shaped or non-finite low-rank weights. The candidate head is supported only for LEAGLE in this evaluator and cannot be enabled for EAGLE3.
+When calling the evaluator directly, the checkpoint determines whether the head is enabled by default. Use `--no-candidate-head` or `--candidate-head` to override it, `--no-candidate-rerank` for direct low-rank logits, `--candidate-rerank` for exact candidate rescoring, or `--candidate-top-k M` to select the number of candidates to rescore. Each NPU worker receives these arguments. `eval_config.json` records the effective switches, rank, candidate count and probability support. Forcing a head on a model without one raises an error. Loading also rejects missing, incorrectly shaped or non-finite low-rank weights. The candidate head is supported only for LEAGLE in this evaluator.
 
 At `temperature>0` with exact rescoring, q is the temperature-scaled distribution renormalized over the rescored candidate logits. Outside the candidates, q=0. In direct low-rank mode q uses low-rank logits over the full draft vocabulary. Verification uses the actual q for acceptance and residual correction, so the target can still generate tokens outside the draft support. At `temperature=0`, greedy target verification corrects candidate errors. Candidate misses and low-rank score errors can reduce acceptance length. Even with a fixed seed, sampled text may differ from the dense draft. Evaluation overrides affect proposals and leave the checkpoint's training configuration intact.
 

@@ -53,6 +53,6 @@ python -m speculators.train \
     --dump-config
 ```
 
-Keep server model/layers and prepared-data paths consistent with training when overriding them. Hardware-specific Ascend and MMuse/DSV4 launchers are unchanged by this example/config separation.
+Keep server model/layers and prepared-data paths consistent with training when overriding them.
 
-The local [Qwen3-4B Ascend comparison](../../qwen3_4b_bestarch/README.md) provides three standalone training scripts (DSpark with AdamW, bestarch MMuse with legacy grouping, and the same MMuse with upstream Markov grouping) and one reusable target-server script. Edit settings directly at the top of each script. It does not replace the upstream-named examples.
+For Ascend NPU training, see the [Qwen3-4B DSpark example](../../qwen3_4b_bestarch/README.md).

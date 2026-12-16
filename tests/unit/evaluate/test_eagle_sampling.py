@@ -9,11 +9,10 @@ import torch
 
 from speculators.models.leagle import core as leagle_core
 from speculators.proposals.sampling import logits_to_probs, sample_from_logits
-from speculators_eval import eagle3_decoding, leagle, leagle_decoding, parallel
+from speculators_eval import leagle, leagle_decoding, parallel
 from speculators_eval.leagle_decoding import generate_speculative
 from speculators_eval.reporting import EvalStats
 
-from .test_eagle3_offline_eval import make_eagle
 from .test_leagle_offline_eval import (
     ControlledDraft,
     CountingTarget,
@@ -28,9 +27,7 @@ def deterministic_cpu():
     torch.set_num_threads(1)
 
 
-def models(algorithm, reduced):
-    if algorithm == "eagle3":
-        return make_eagle(layers=1, reduced=reduced)
+def models(reduced):
     return make_real_models(layers=1, loops=2, reduced=reduced)
 
 
@@ -45,13 +42,11 @@ def test_sampling_probabilities_use_fp32_and_greedy_does_not_draw_rng(temperatur
     assert torch.equal(state, torch.get_rng_state())
 
 
-@pytest.mark.parametrize("algorithm", ["eagle3", "leagle"])
 @pytest.mark.parametrize("reduced", [False, True])
 def test_proposals_feed_sampled_target_ids_back_and_return_conditional_logits(
-    algorithm, reduced, monkeypatch
+    reduced, monkeypatch
 ):
-    _, draft = models(algorithm, reduced)
-    module = eagle3_decoding if algorithm == "eagle3" else leagle_core
+    _, draft = models(reduced)
     chosen, distributions, inputs = [], [], []
 
     def choose_non_greedy(logits, temperature):
@@ -61,30 +56,20 @@ def test_proposals_feed_sampled_target_ids_back_and_return_conditional_logits(
         distributions.append(logits)
         return ids
 
-    monkeypatch.setattr(module, "sample_from_logits", choose_non_greedy)
+    monkeypatch.setattr(leagle_core, "sample_from_logits", choose_non_greedy)
     handle = draft.embed_tokens.register_forward_pre_hook(
         lambda _module, args: inputs.append(args[0].clone())
     )
     hidden = torch.randn(1, 3, 32)
     positions = torch.arange(3).unsqueeze(0)
     try:
-        if algorithm == "eagle3":
-            ids, logits = eagle3_decoding.propose_eagle3(
-                draft,
-                hidden_states=hidden,
-                input_ids=torch.tensor([[5, 9, 2, 4]]),
-                position_ids=positions,
-                num_tokens=3,
-                temperature=0.7,
-            )
-        else:
-            ids, logits = draft.propose(
-                hidden,
-                torch.tensor([[4]]),
-                position_ids=positions,
-                num_tokens=3,
-                temperature=0.7,
-            )
+        ids, logits = draft.propose(
+            hidden,
+            torch.tensor([[4]]),
+            position_ids=positions,
+            num_tokens=3,
+            temperature=0.7,
+        )
     finally:
         handle.remove()
     expected = torch.cat(chosen, dim=1)
@@ -211,15 +196,11 @@ def test_sampled_rounds_rollback_eos_short_tails_and_statistics(
     assert 1 <= stats.acceptance_length <= 8
 
 
-@pytest.mark.parametrize("algorithm", ["eagle3", "leagle"])
 @pytest.mark.parametrize("reduced", [False, True])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_real_sampled_decoding_is_seed_reproducible(algorithm, reduced, dtype):
-    target, draft = models(algorithm, reduced)
+def test_real_sampled_decoding_is_seed_reproducible(reduced, dtype):
+    target, draft = models(reduced)
     target, draft = target.to(dtype), draft.to(dtype)
-    kwargs = (
-        {"propose": eagle3_decoding.propose_eagle3} if algorithm == "eagle3" else {}
-    )
     outputs = []
     for _ in range(2):
         torch.manual_seed(53)
@@ -230,7 +211,6 @@ def test_real_sampled_decoding_is_seed_reproducible(algorithm, reduced, dtype):
                 torch.tensor([[5, 9, 2]]),
                 temperature=1.0,
                 max_new_tokens=19,
-                **kwargs,
             )
         )
     torch.testing.assert_close(outputs[0].output_ids, outputs[1].output_ids)
@@ -242,19 +222,12 @@ def test_real_sampled_decoding_is_seed_reproducible(algorithm, reduced, dtype):
     assert all(0 <= p <= 1 for p in stats.position_accept_prob_means)
 
 
-@pytest.mark.parametrize("algorithm", ["eagle3", "leagle"])
 @pytest.mark.parametrize("reuse", [False, True])
-def test_temperature_one_checkpoint_pipeline_workers_and_provenance(
-    tmp_path, algorithm, reuse
-):
+def test_temperature_one_checkpoint_pipeline_workers_and_provenance(tmp_path, reuse):
     args = save_fixture(tmp_path)
     args.no_draft_kv_reuse = not reuse
-    if algorithm == "eagle3":
-        target, draft = make_eagle(layers=1)
-        target.save_pretrained(args.verifier_model)
-        draft.save_pretrained(args.draft_model)
     args.temperature, args.check_greedy = 1.0, False
-    entrypoint = Path(f"scripts/evaluate/{algorithm}_offline_eval.py")
+    entrypoint = Path("scripts/evaluate/leagle_offline_eval.py")
     leagle.run(args, entrypoint=entrypoint)
     metadata = json.loads((args.output_dir / "eval_config.json").read_text())
     assert metadata["arguments"]["temperature"] == 1.0

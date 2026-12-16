@@ -1,7 +1,7 @@
-"""DFlash attention backend parity tests.
+"""DSpark attention backend parity tests.
 
 Verifies that all attention backends (eager, SDPA, flex_attention) produce
-equivalent outputs for the DFlash draft model, and that anchor-block masks
+equivalent outputs for the DSpark draft model, and that anchor-block masks
 are consistent between speculators and vLLM-style masking.
 
 See: https://github.com/vllm-project/speculators/issues/686
@@ -15,7 +15,7 @@ from tests.integration.conftest import (
     HIDDEN_SIZE,
     VOCAB_SIZE,
     make_batch,
-    make_dflash_model,
+    make_dspark_model,
     make_sample,
 )
 
@@ -62,12 +62,12 @@ def _build_anchor_block_mask(
 
 
 @requires_cuda
-class TestDFlashAttentionParity:
-    """Verify attention backend parity for DFlash."""
+class TestDSparkAttentionParity:
+    """Verify attention backend parity for DSpark."""
 
     def _run_backend(self, backend, batch, state):
         torch.manual_seed(42)
-        m = make_dflash_model(block_size=4, draft_attn_impl=backend)
+        m = make_dspark_model(block_size=4, draft_attn_impl=backend)
         m.load_state_dict(state)
         with torch.no_grad():
             _, loss, _ = m(**batch, max_anchors=4)
@@ -78,7 +78,7 @@ class TestDFlashAttentionParity:
 
     def _make_shared_inputs(self):
         torch.manual_seed(42)
-        ref = make_dflash_model(block_size=4, draft_attn_impl="eager")
+        ref = make_dspark_model(block_size=4, draft_attn_impl="eager")
         samples = [
             make_sample(
                 seq_len=64,

@@ -1711,29 +1711,14 @@ def test_compact_output_cannot_be_used_with_nonzero_temperature(block_fixture):
 
 
 @pytest.mark.parametrize("anchor", [False, True])
-@pytest.mark.parametrize("correction_mode", [None, "logits", "hidden"])
-@pytest.mark.parametrize("logit_feedback", [None, False, True])
-def test_runner_keeps_real_logits_when_correction_consumes_them(
-    block_fixture, anchor, correction_mode, logit_feedback
-):
+def test_runner_uses_greedy_mode_for_both_anchor_settings(block_fixture, anchor):
     target, draft = block_fixture.target, block_fixture.draft
     draft.config.sample_from_anchor = anchor
-    if logit_feedback is not None:
-        draft.config.correction_logit_feedback = logit_feedback
     draft.block_size = 3
     draft.use_draft_vocab = False
-    draft.correction_head = (
-        SimpleNamespace(output_mode=correction_mode) if correction_mode else None
-    )
     evaluator = _load_evaluator()
-    runner = evaluator.DSparkOfflineRunner(
-        target, draft, None, SimpleNamespace(temperature=0.0)
-    )
-    needs_logits = (
-        correction_mode == "logits" and not anchor and logit_feedback is not False
-    )
-    assert runner.uses_initial_correction_logits is needs_logits
-    assert target.block_output_mode == ("logprobs" if needs_logits else "greedy")
+    evaluator.DSparkOfflineRunner(target, draft, None, SimpleNamespace(temperature=0.0))
+    assert target.block_output_mode == "greedy"
 
 
 @pytest.mark.parametrize("max_new_tokens", [1, 2, 5, 9])

@@ -1,14 +1,10 @@
-"""Request-local EAGLE prefix caches; synthetic draft states never survive a round."""
-
-from functools import partial
+"""Request-local LEAGLE prefix caches; synthetic draft states never survive a round."""
 
 import torch
-from transformers import DynamicCache
 
 from speculators.models.leagle import LEagleDraftModel
 from speculators.models.leagle.cache import ReusableDraftKV, StaticKVBuffer
 from speculators.models.utils import validate_kv_reuse_rope
-from speculators_eval.eagle3_decoding import propose_eagle3
 
 
 def _validate_rope(draft):
@@ -100,9 +96,6 @@ class LEagleCachedProposer:
 
 def cached_proposal(draft, propose, *, capacity=None):
     """Create one cache per generation; custom proposal callbacks are unchanged."""
-    if propose is propose_eagle3:
-        _validate_rope(draft)
-        return partial(propose_eagle3, prefix_cache=DynamicCache())
     if propose is None and isinstance(draft, LEagleDraftModel):
         return LEagleCachedProposer(draft, capacity=capacity)
     return propose

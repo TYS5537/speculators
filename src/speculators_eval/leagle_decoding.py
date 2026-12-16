@@ -459,11 +459,6 @@ class LEagleOfflineRunner:
         self.tokenizer = tokenizer
         self.args = args
         self.device = next(target_model.parameters()).device
-        self.propose = None
-        if draft_model.config.speculators_model_type == "eagle3":
-            from speculators_eval.eagle3_decoding import propose_eagle3  # noqa: PLC0415
-
-            self.propose = propose_eagle3
 
     def generate_one(self, prompt, stop_token_ids):
         input_ids = self.tokenizer(
@@ -481,7 +476,7 @@ class LEagleOfflineRunner:
             spec_tokens=self.args.spec_tokens,
             max_new_tokens=self.args.max_new_tokens,
             stop_token_ids=stop_token_ids,
-            propose=self.propose,
+            propose=None,
             temperature=self.args.temperature,
             draft_kv_reuse=not getattr(self.args, "no_draft_kv_reuse", False),
         )

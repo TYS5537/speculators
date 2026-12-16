@@ -230,9 +230,8 @@ def load_draft_transformer_layer_config(
 
     ``draft_config`` may be a HF hub id, a local directory containing a
     ``config.json``, or a path to a config JSON file. It is expected to hold a
-    plain decoder config (``LlamaConfig`` for eagle3/peagle, ``Qwen3Config`` for
-    dflash). If a full speculator config is given instead, its nested
-    ``transformer_layer_config`` is extracted as a convenience.
+    plain decoder config (e.g. ``Qwen3Config``). If a full speculator config is given,
+    its nested ``transformer_layer_config`` is extracted as a convenience.
 
     The decoder is reconciled against the verifier: ``hidden_size`` must match
     (draft/verifier hidden-size mismatch is not yet supported) and ``vocab_size``
@@ -248,8 +247,8 @@ def load_draft_transformer_layer_config(
     model_type = config_dict.get("model_type")
     if not model_type:
         raise ValueError(
-            "--draft-config must define a 'model_type' (e.g. 'llama' for "
-            "eagle3/peagle, 'qwen3' for dflash); none was found in the config "
+            "--draft-config must define a 'model_type' (e.g. 'qwen3'); "
+            "none was found in the config "
             f"loaded from '{draft_config}'."
         )
     config_class: type[PretrainedConfig] = type(AutoConfig.for_model(model_type))

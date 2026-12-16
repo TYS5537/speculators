@@ -23,7 +23,7 @@ LEAGLE_OPTIMIZATIONS = {
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Offline DSpark/MMuse/DFlash2 evaluation on JSONL data.",
+        description="Offline DSpark evaluation on JSONL data.",
     )
     parser.add_argument("--verifier-model", required=True)
     parser.add_argument("--draft-model", required=True)
@@ -63,8 +63,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--dsv4-block-output",
         choices=["auto", "full"],
         default="auto",
-        help="Auto uses compact greedy IDs for temperature=0 only when Correction "
-        "does not need target logits. Full retains the version-1 probability path.",
+        help="Auto uses compact greedy IDs for temperature=0."
+        " Full retains the version-1 probability path.",
     )
     parser.add_argument(
         "--dsv4-profile",

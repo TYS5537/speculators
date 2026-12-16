@@ -1146,11 +1146,11 @@ class RecipeTests(unittest.TestCase):
         invocation = invocation.split("\n\n# The smoke wrapper", 1)[0].removesuffix(")")
         args = shlex.split(invocation.replace("\\\n", " "), comments=True)
         for name, value in {
+            "--speculator-type": "dspark",
+            "--markov-rank": "256",
             "--scheduler-type": "linear",
             "--optimizer": "muon",
             "--lr": "4.5e-5",
-            "--correction-gate-bias": "0",
-            "--correction-markov-gate-bias": "-2.0",
             "--epochs": "10",
             "--block-size": "7",
             "--total-seq-len": "3072",
@@ -1178,14 +1178,6 @@ class RecipeTests(unittest.TestCase):
             "--" + field.replace("_", "-")
             for field in ast.literal_eval(field_declaration.func.value).split()
         }
-        mmuse_source = ROOT / "src/speculators/train/mmuse_args.py"
-        declared.update(
-            node.value
-            for node in ast.walk(ast.parse(mmuse_source.read_text(encoding="utf-8")))
-            if isinstance(node, ast.Constant)
-            and isinstance(node.value, str)
-            and node.value.startswith("--")
-        )
         # The HS file backend adds this flag outside the training script.
         declared.add("--hidden-states-path")
         for arg in args:

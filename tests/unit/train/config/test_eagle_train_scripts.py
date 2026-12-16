@@ -1,4 +1,4 @@
-"""Exercise the actual two launch scripts through their model-free dry run."""
+"""Exercise the LEAGLE training script with a model-free dry run."""
 
 import json
 import os
@@ -249,13 +249,6 @@ def test_candidate_head_train_switch_reaches_model_config_and_resume(tmp_path, r
     assert resumed.draft.candidate_head_loss_weight == 0.5
 
 
-def test_eagle_script_ignores_leagle_candidate_environment():
-    config = TrainConfig.resolve(
-        launch_args("eagle3", MODEL="model", CANDIDATE_HEAD="1")
-    )
-    assert not config.draft.candidate_head
-
-
 def test_candidate_training_stride_new_run_resume_and_explicit_override(tmp_path):
     config = TrainConfig.resolve(
         launch_args(
@@ -321,19 +314,6 @@ def test_leagle_master_script_switches_and_resume(tmp_path):
     assert not off.trainer.leagle_teacher_cache
     assert off.trainer.leagle_candidate_backward_recompute
     assert off.trainer.leagle_share_output_head
-
-
-def test_eagle_script_ignores_leagle_optimization_masters():
-    config = TrainConfig.resolve(
-        launch_args(
-            "eagle3",
-            MODEL="model",
-            LEAGLE_SAFE_OPTIMIZATIONS="1",
-            LEAGLE_NUMERICAL_OPTIMIZATIONS="1",
-        )
-    )
-    assert config.trainer.leagle_safe_optimizations is None
-    assert config.trainer.leagle_numerical_optimizations is None
 
 
 def test_ddp_script_options_and_resume(tmp_path):
@@ -420,9 +400,8 @@ def test_leagle_script_reapplies_optimization_defaults_on_resume(tmp_path):
             assert getattr(trainer, name.lower()) == int(value)
 
 
-@pytest.mark.parametrize("algorithm", ["eagle3", "leagle"])
-def test_default_recipes_resolve_without_changing_training_budget(algorithm):
-    flags = launch_args(algorithm, MODEL="model")
+def test_default_recipes_resolve_without_changing_training_budget():
+    flags = launch_args("leagle", MODEL="model")
     args = TrainConfig.resolve(flags).flatten()
     assert args["optimizer"] == "adamw"
     assert args["lr"] == 6e-4
@@ -431,55 +410,44 @@ def test_default_recipes_resolve_without_changing_training_budget(algorithm):
     assert args["adam_beta1"] == 0.9
     assert args["epochs"] == 5
     assert args["ttt_steps"] == 7
-    assert args["log_freq"] == (10 if algorithm == "leagle" else 1)
+    assert args["log_freq"] == 10
     assert args["num_layers"] == args["num_loops"] == 1
     assert args["draft_vocab_size"] == 151936
-    assert args["target_layer_ids"] == (
-        [2, 18, 33] if algorithm == "eagle3" else [1, 9, 17, 25, 33]
-    )
+    assert args["target_layer_ids"] == [1, 9, 17, 25, 33]
     assert args["full_attention_indices"] == [0]
     assert args["training_recipe"] == "upstream"  # Retain size-keyed vocab caches.
     assert not args["fsdp_shard"]
     assert not args["activation_checkpointing"]
-    if algorithm == "eagle3":
-        assert args["adam_beta2"] == 0.95
-        assert args["max_grad_norm"] == 0.5
-        assert args["loss_fn"] == "kl_div"
-        assert args["loss_implementation"] == "eager"
-        assert args["scheduler_type"] == "linear"
-        assert args["scheduler_warmup_ratio"] == 0.015
-    else:
-        dspark = TrainConfig.resolve(training_arguments("train_dspark.sh")).flatten()
-        for key in (
-            "optimizer",
-            "lr",
-            "weight_decay",
-            "adam_beta1",
-            "adam_beta2",
-            "max_grad_norm",
-            "loss_fn",
-            "loss_implementation",
-            "scheduler_type",
-            "scheduler_warmup_ratio",
-            "scheduler_total_steps",
-            "scheduler_warmup_steps",
-            "scheduler_num_cosine_cycles",
-            "noise_std",
-            "train_data_ratio",
-            "total_seq_len",
-            "max_anchors",
-        ):
-            assert args[key] == dspark[key], key
-        # Explicit legacy CE/TV must reach the model despite upstream data handling.
-        leagle_train, _ = LEagleDraftModel.get_trainer_kwargs(**args)
-        dspark_train, _ = DSparkDraftModel.get_trainer_kwargs(**dspark)
-        assert leagle_train["loss_config"] == dspark_train["loss_config"]
+    dspark = TrainConfig.resolve(training_arguments("train_dspark.sh")).flatten()
+    for key in (
+        "optimizer",
+        "lr",
+        "weight_decay",
+        "adam_beta1",
+        "adam_beta2",
+        "max_grad_norm",
+        "loss_fn",
+        "loss_implementation",
+        "scheduler_type",
+        "scheduler_warmup_ratio",
+        "scheduler_total_steps",
+        "scheduler_warmup_steps",
+        "scheduler_num_cosine_cycles",
+        "noise_std",
+        "train_data_ratio",
+        "total_seq_len",
+        "max_anchors",
+    ):
+        assert args[key] == dspark[key], key
+    # Explicit legacy CE/TV must reach the model despite upstream data handling.
+    leagle_train, _ = LEagleDraftModel.get_trainer_kwargs(**args)
+    dspark_train, _ = DSparkDraftModel.get_trainer_kwargs(**dspark)
+    assert leagle_train["loss_config"] == dspark_train["loss_config"]
 
 
-@pytest.mark.parametrize("algorithm", ["eagle3", "leagle"])
-def test_script_memory_retention_and_loss_overrides(algorithm):
+def test_script_memory_retention_and_loss_overrides():
     flags = launch_args(
-        algorithm,
+        "leagle",
         MODEL="model",
         NUM_LAYERS="2",
         NUM_LOOPS="3",
@@ -505,15 +473,14 @@ def test_script_memory_retention_and_loss_overrides(algorithm):
     assert args["draft_vocab_size"] == 32000
     assert args["loss_fn"] == "tv"
     assert args["num_layers"] == 2
-    assert args["num_loops"] == (3 if algorithm == "leagle" else 1)
+    assert args["num_loops"] == 3
     assert args["draft_attn_impl"] == "sdpa"
 
 
-@pytest.mark.parametrize("algorithm", ["eagle3", "leagle"])
-def test_resume_uses_saved_recipe_and_can_disable_best_only(algorithm, tmp_path):
+def test_resume_uses_saved_recipe_and_can_disable_best_only(tmp_path):
     original = TrainConfig.resolve(
         launch_args(
-            algorithm,
+            "leagle",
             MODEL="model",
             NUM_LAYERS="2",
             NUM_LOOPS="3",
@@ -527,7 +494,7 @@ def test_resume_uses_saved_recipe_and_can_disable_best_only(algorithm, tmp_path)
     path = tmp_path / "checkpoints"
     path.mkdir()
     (path / "run.yaml").write_text(original.dump_yaml())
-    flags = launch_args(algorithm, RESUME="1", OUTPUT_DIR=tmp_path.as_posix())
+    flags = launch_args("leagle", RESUME="1", OUTPUT_DIR=tmp_path.as_posix())
     args = TrainConfig.resolve(flags).flatten()
     assert not args["no_resume_from_checkpoint"]
     assert not args["save_best"]
@@ -537,24 +504,21 @@ def test_resume_uses_saved_recipe_and_can_disable_best_only(algorithm, tmp_path)
     assert args["max_grad_norm"] == 0.3
     assert args["draft_vocab_size"] == 32000  # Resuming does not resize the head.
     assert args["num_layers"] == 2
-    assert args["num_loops"] == (3 if algorithm == "leagle" else 1)
+    assert args["num_loops"] == 3
 
 
-@pytest.mark.parametrize("algorithm", ["eagle3", "leagle"])
-def test_resume_old_muon_yaml_keeps_historical_optimizer_and_clipping(
-    algorithm, tmp_path
-):
+def test_resume_old_muon_yaml_keeps_historical_optimizer_and_clipping(tmp_path):
     path = tmp_path / "checkpoints"
     path.mkdir()
     (path / "run.yaml").write_text(
-        f"train:\n  speculator_type: {algorithm}\n  training_recipe: upstream\n"
+        "train:\n  speculator_type: leagle\n  training_recipe: upstream\n"
         "  verifier:\n    verifier_name_or_path: model\n"
         "  draft:\n    draft_attn_impl: sdpa\n"
         "  optimizer:\n    optimizer: muon\n    lr: 0.0001\n    muon_lr: 0.0001\n"
         "  loss:\n    loss_fn: kl_div\n    loss_implementation: eager\n"
     )
     args = TrainConfig.resolve(
-        launch_args(algorithm, RESUME="1", OUTPUT_DIR=tmp_path.as_posix())
+        launch_args("leagle", RESUME="1", OUTPUT_DIR=tmp_path.as_posix())
     ).flatten()
     assert args["optimizer"] == "muon"
     assert args["lr"] == args["muon_lr"] == 1e-4
@@ -647,10 +611,9 @@ def test_leagle_profile_frequency_can_be_overridden_on_new_and_resumed_runs(tmp_
         assert resumed.flatten()["profile_freq"] == expected
 
 
-@pytest.mark.parametrize("algorithm", ["eagle3", "leagle"])
-def test_script_uses_checkout_with_selected_python(algorithm):
+def test_script_uses_checkout_with_selected_python():
     command = launch_command(
-        algorithm, PYTHON="/selected env/bin/python", PYTHONPATH="/old-installed-code"
+        "leagle", PYTHON="/selected env/bin/python", PYTHONPATH="/old-installed-code"
     )
     python_index = command.index("/selected env/bin/python")
     assert command[python_index + 1 : python_index + 3] == [
@@ -674,11 +637,8 @@ def test_script_uses_checkout_with_selected_python(algorithm):
     assert path.endswith(":/old-installed-code")
 
 
-@pytest.mark.parametrize("algorithm", ["eagle3", "leagle"])
-def test_actual_module_entrypoint_accepts_script_flags(
-    algorithm, monkeypatch, capsys, tmp_path
-):
-    flags = launch_args(algorithm, MODEL="model")
+def test_actual_module_entrypoint_accepts_script_flags(monkeypatch, capsys, tmp_path):
+    flags = launch_args("leagle", MODEL="model")
     monkeypatch.setattr("sys.argv", ["speculators.train", *flags, "--dump-config"])
     with pytest.raises(SystemExit) as result:
         runpy.run_module("speculators.train", run_name="__main__")
@@ -689,5 +649,5 @@ def test_actual_module_entrypoint_accepts_script_flags(
     config = TrainConfig.resolve(["--config", str(path)]).flatten()
     assert config["draft_vocab_size"] == 151936
     assert config["adam_beta1"] == 0.9
-    assert config["adam_beta2"] == (0.95 if algorithm == "eagle3" else 0.999)
-    assert config["max_grad_norm"] == (0.5 if algorithm == "eagle3" else 1.0)
+    assert config["adam_beta2"] == 0.999
+    assert config["max_grad_norm"] == 1.0

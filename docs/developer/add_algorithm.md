@@ -20,11 +20,11 @@ Adding a new algorithm requires:
 
 ### 1. Create Algorithm Module
 
-Create a self-contained directory for your algorithm under `src/speculators/models`. See `src/speculators/models/eagle3` as an example. This keeps algorithm logic isolated and maintainable. Each algorithm owns its configuration, model definition, and any custom components. Example file structure:
+Create a self-contained directory for your algorithm under `src/speculators/models`. See `src/speculators/models/dspark` as an example. This keeps algorithm logic isolated and maintainable. Each algorithm owns its configuration, model definition, and any custom components. Example file structure:
 
 ```
 src/speculators/models
-|-> eagle3
+|-> dspark
 |-> ...
 |-> new_algorithm
     |-> __init__.py
@@ -48,7 +48,7 @@ class MyAlgoSpeculatorConfig(SpeculatorModelConfig):
     num_layers: int = 1
 ```
 
-**Reference:** See `src/speculators/models/eagle3/config.py` for a complete example.
+**Reference:** See `src/speculators/models/dspark/config.py` for a complete example.
 
 **Key points:**
 
@@ -63,7 +63,7 @@ Define your algorithm's architecture and training interface. The model class con
 
 In `core.py`, create a model class with the `@register` decorator and required training factory methods.
 
-**Reference:** See `src/speculators/models/eagle3/core.py` for a complete example.
+**Reference:** See `src/speculators/models/dspark/core.py` for a complete example.
 
 **Required for the training infrastructure:**
 
@@ -84,26 +84,26 @@ Make your classes importable from the package. Python's import system requires e
 In `__init__.py`, export your config and model classes.
 
 ```python
-from speculators.models.eagle3.config import Eagle3SpeculatorConfig
-from speculators.models.eagle3.core import Eagle3DraftModel
+from speculators.models.dspark.config import DSparkSpeculatorConfig
+from speculators.models.dspark.core import DSparkDraftModel
 
 __all__ = [
-    "Eagle3DraftModel",
-    "Eagle3SpeculatorConfig",
+    "DSparkDraftModel",
+    "DSparkSpeculatorConfig",
 ]
 ```
 
-**Reference:** See `src/speculators/models/eagle3/__init__.py`
+**Reference:** See `src/speculators/models/dspark/__init__.py`
 
 ### 5. Add CLI Arguments (Optional)
 
-Add algorithm-specific command-line arguments to the training script. If your algorithm has unique hyperparameters (like Eagle3's `--ttt-steps` or a custom `--block-size`), users need a way to configure them from the command line. These arguments are passed to your `from_training_args()` method. Only add arguments if your algorithm needs parameters beyond the common ones (verifier path, number of layers, etc.).
+Add algorithm-specific command-line arguments to the training script. If your algorithm has unique hyperparameters (like LEAGLE's `--ttt-steps` or a custom `--block-size`), users need a way to configure them from the command line. These arguments are passed to your `from_training_args()` method. Only add arguments if your algorithm needs parameters beyond the common ones (verifier path, number of layers, etc.).
 
 **Reference:** See `src/speculators/train/cli.py`
 
 ### 6. Train Your Model
 
-The training script should automatically works with your new algorithm:
+After registering the new type and its configuration, exercise the training command with a small dataset.
 
 ```bash
 torchrun --nnodes=1 --nproc_per_node=8 -m speculators.train \
@@ -142,4 +142,4 @@ Shared transformer layer components that can be reused across algorithms. Many s
 **Reference:**
 
 - Component definitions: `src/speculators/models/base_components.py`
-- Usage example: `src/speculators/models/eagle3/model_definitions.py`
+- Usage example: `src/speculators/models/dspark/model_definitions.py`

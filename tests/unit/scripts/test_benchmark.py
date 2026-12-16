@@ -394,7 +394,7 @@ def _make_result(
     peak_alloc=2048.0,
     git_sha="aaa",
     gpu_name="H100",
-    speculator_type="eagle3",
+    speculator_type="leagle",
 ):
     """Create a minimal benchmark result dict for testing."""
     timing = {}
@@ -475,8 +475,8 @@ class TestCompareBenchmarks:
         assert "A100" in output
 
     def test_comparability_warning_config(self, tmp_path, capsys):
-        baseline = _make_result(speculator_type="eagle3")
-        candidate = _make_result(speculator_type="dflash")
+        baseline = _make_result(speculator_type="leagle")
+        candidate = _make_result(speculator_type="dspark")
 
         baseline_path = tmp_path / "b.json"
         candidate_path = tmp_path / "c.json"

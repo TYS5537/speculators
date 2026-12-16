@@ -38,7 +38,7 @@ def test_trainer_validates_shared_head_after_loading(resume):
 )
 def test_runtime_optimizations_reject_eagle(flag):
     model = make_model()
-    model.config.speculators_model_type = "eagle3"
+    model.config.speculators_model_type = "dspark"
     trainer = _trainer(model, strategy="fsdp")
     trainer.config = trainer.config._replace(**{flag: True})
     with pytest.raises(ValueError, match="LEAGLE model"):

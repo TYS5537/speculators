@@ -1,6 +1,24 @@
 # Evaluating Model Performance
 
-## Prerequisites
+## Offline acceptance length
+
+Run one evaluator at a time from the repository root. Set the target and draft paths to a matching pair. Both commands read prompt JSONL files.
+
+```bash
+MODEL=/path/to/Qwen3-4B DRAFT_MODEL=/path/to/leagle/checkpoints/checkpoint_best \
+  DATASETS_ROOT=/path/to/eval_jsonl TEMPERATURE=0 SPEC_TOKENS=7 \
+  bash examples/evaluate/leagle_qwen3_4b_700k.sh
+
+VERIFIER_MODEL=/path/to/Qwen3-4B DRAFT_MODEL=/path/to/dspark/checkpoints/checkpoint_best \
+  DATASETS_ROOT=/path/to/eval_jsonl TEMPERATURE=0 SPEC_TOKENS=7 \
+  bash examples/evaluate/dspark_offline_jsonl.sh
+```
+
+Match the prompts, thinking setting, temperature, proposal count and generation limit. Use the same sample caps for every run. See [LEAGLE evaluation](../algorithms/leagle.md#offline-acceptance-length-evaluation) and [DSpark with DSV4](dspark_dsv4_bf16.md) for details.
+
+## Served throughput
+
+Start a [DSpark server](serve_vllm.md), then prepare the benchmark environment.
 
 ```bash
 cd scripts/evaluate
@@ -23,7 +41,7 @@ For acceptance rates only (skips the sweep):
 python evaluate.py throughput --target http://localhost:8000/v1
 ```
 
-See [`examples/evaluate/`](https://github.com/vllm-project/speculators/tree/main/examples/evaluate) for end-to-end examples that launch a vLLM server and run the pipeline.
+Include the generated `eval_command.txt` and target and draft provenance when publishing results.
 
 ## Options
 
@@ -105,13 +123,13 @@ Results are written to `acceptance.csv` in the output directory with per-categor
 # Compare multiple versions
 python plot.py compare \
     --source "No Spec=nospec/perf_results.csv" \
-    --source "DFlash=dflash/perf_results.csv" \
+    --source "DSpark=dspark/perf_results.csv" \
     --metric latency --output-dir ./plots
 
 # Pairwise speedup (blue = faster, red = regression)
 python plot.py speedup \
     --baseline "No Spec=nospec/perf_results.csv" \
-    --target "DFlash=dflash/perf_results.csv" \
+    --target "DSpark=dspark/perf_results.csv" \
     --metric latency --title "Qwen3-8B" --output-dir ./plots
 ```
 

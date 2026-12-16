@@ -19,11 +19,10 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
-from transformers.models.llama.configuration_llama import LlamaConfig
 from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
 
 from speculators import SpeculatorsConfig, VerifierConfig
-from speculators.models.eagle3 import Eagle3DraftModel, Eagle3SpeculatorConfig
+from speculators.models.leagle import LEagleDraftModel, LEagleSpeculatorConfig
 from speculators.proposals.greedy import GreedyTokenProposalConfig
 from speculators.train.cli import (
     _build_from_config_only,
@@ -39,7 +38,7 @@ from speculators.utils.loading import is_config_only_dir
 # Helpers
 # ---------------------------------------------------------------------------
 
-TINY_LLAMA_KWARGS: dict[str, Any] = {
+TINY_QWEN3_KWARGS: dict[str, Any] = {
     "vocab_size": 64,
     "hidden_size": 32,
     "intermediate_size": 128,
@@ -57,21 +56,20 @@ def _parse(monkeypatch, extra: list[str]) -> argparse.Namespace:
     return argparse.Namespace(**cfg.flatten())
 
 
-def _make_eagle3_config(verifier_name_or_path: str | None = "some-verifier"):
-    return Eagle3SpeculatorConfig(
-        transformer_layer_config=LlamaConfig(
-            **{"_attn_implementation": "eager", **TINY_LLAMA_KWARGS}
+def _make_leagle_config(verifier_name_or_path: str | None = "some-verifier"):
+    return LEagleSpeculatorConfig(
+        transformer_layer_config=Qwen3Config(
+            **{"_attn_implementation": "eager", **TINY_QWEN3_KWARGS}
         ),
         draft_vocab_size=64,
-        norm_before_residual=False,
-        embed_requires_grad=False,
+        aux_hidden_state_layer_ids=[0, 1],
         speculators_config=SpeculatorsConfig(
-            algorithm="eagle3",
+            algorithm="leagle",
             proposal_methods=[GreedyTokenProposalConfig(speculative_tokens=1)],
             default_proposal_method="greedy",
             verifier=VerifierConfig(
                 name_or_path=verifier_name_or_path,
-                architectures=["LlamaForCausalLM"],
+                architectures=["Qwen3ForCausalLM"],
             ),
         ),
     )
@@ -82,7 +80,7 @@ def _save_config_only_dir(
 ) -> Path:
     """Save a full speculator checkpoint then strip the weight files, leaving a
     config-only directory."""
-    model = Eagle3DraftModel(_make_eagle3_config(verifier_name_or_path))
+    model = LEagleDraftModel(_make_leagle_config(verifier_name_or_path))
     model_dir = tmp_path / "config_only"
     model.save_pretrained(str(model_dir))
     weight_files = list(model_dir.glob("*.safetensors")) + list(model_dir.glob("*.bin"))
@@ -278,42 +276,6 @@ def test_from_pretrained_with_explicit_default_flag_errors(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# CLI validation: MTP-from-scratch rejects inapplicable draft-definition flags
-# ---------------------------------------------------------------------------
-
-
-def test_mtp_from_scratch_alone_parses(monkeypatch):
-    args = _parse(monkeypatch, ["--speculator-type", "mtp"])
-    assert args.speculator_type == "mtp"
-    assert args.draft_config == ""
-
-
-@pytest.mark.parametrize(
-    "extra",
-    [
-        ["--draft-config", "c"],
-        ["--num-layers", "5"],
-        ["--draft-arch", "qwen3"],
-        ["--sliding-window", "1024"],
-    ],
-)
-def test_mtp_from_scratch_rejects_inapplicable_flags(monkeypatch, extra):
-    """MTP-from-scratch reuses the verifier decoder config, so --draft-config and
-    decoder-shaping flags do not apply and must error instead of being ignored."""
-    with pytest.raises(SystemExit):
-        _parse(monkeypatch, ["--speculator-type", "mtp", *extra])
-
-
-def test_mtp_with_from_pretrained_parses(monkeypatch):
-    """MTP + --from-pretrained (a converted checkpoint) parses; the MTP-from-scratch
-    rejection only applies when not loading from a checkpoint."""
-    args = _parse(
-        monkeypatch, ["--speculator-type", "mtp", "--from-pretrained", "ckpt"]
-    )
-    assert args.from_pretrained == "ckpt"
-
-
-# ---------------------------------------------------------------------------
 # load_draft_transformer_layer_config
 # ---------------------------------------------------------------------------
 
@@ -355,7 +317,7 @@ def test_load_draft_config_extracts_nested_from_full_config(tmp_path, monkeypatc
     """A full speculator config (with nested transformer_layer_config) is accepted;
     only the decoder definition is used."""
     nested = Qwen3Config(hidden_size=64, num_hidden_layers=5, vocab_size=100).to_dict()
-    full = {"speculators_model_type": "dflash", "transformer_layer_config": nested}
+    full = {"speculators_model_type": "dspark", "transformer_layer_config": nested}
     (tmp_path / "config.json").write_text(json.dumps(full))
     _patch_verifier(monkeypatch, hidden_size=64, vocab_size=64)
 
@@ -385,10 +347,10 @@ def test_build_from_config_only(tmp_path):
     model_dir = _save_config_only_dir(tmp_path)
     assert is_config_only_dir(str(model_dir))
 
-    with patch.object(Eagle3DraftModel, "load_verifier_weights"):
-        built = _build_from_config_only(Eagle3DraftModel, str(model_dir), None, None)
+    with patch.object(LEagleDraftModel, "load_verifier_weights"):
+        built = _build_from_config_only(LEagleDraftModel, str(model_dir), None, None)
 
-    assert isinstance(built, Eagle3DraftModel)
+    assert isinstance(built, LEagleDraftModel)
     # decoder (trainable) weights are freshly/randomly initialized, not NaN
     assert not built.fc.weight.isnan().any()
 
@@ -396,9 +358,9 @@ def test_build_from_config_only(tmp_path):
 def test_build_from_config_only_fills_missing_verifier_name(tmp_path):
     model_dir = _save_config_only_dir(tmp_path, verifier_name_or_path=None)
 
-    with patch.object(Eagle3DraftModel, "load_verifier_weights"):
+    with patch.object(LEagleDraftModel, "load_verifier_weights"):
         built = _build_from_config_only(
-            Eagle3DraftModel,
+            LEagleDraftModel,
             str(model_dir),
             None,
             None,
@@ -414,9 +376,9 @@ def test_build_from_config_only_fills_blank_verifier_name(tmp_path, blanked):
     # fallback must treat any empty value -- not just None -- as "use the CLI arg".
     model_dir = _save_config_only_dir(tmp_path, verifier_name_or_path=blanked)
 
-    with patch.object(Eagle3DraftModel, "load_verifier_weights"):
+    with patch.object(LEagleDraftModel, "load_verifier_weights"):
         built = _build_from_config_only(
-            Eagle3DraftModel,
+            LEagleDraftModel,
             str(model_dir),
             None,
             None,
@@ -429,9 +391,9 @@ def test_build_from_config_only_fills_blank_verifier_name(tmp_path, blanked):
 def test_build_from_config_only_preserves_existing_verifier_name(tmp_path):
     model_dir = _save_config_only_dir(tmp_path, verifier_name_or_path="real-verifier")
 
-    with patch.object(Eagle3DraftModel, "load_verifier_weights"):
+    with patch.object(LEagleDraftModel, "load_verifier_weights"):
         built = _build_from_config_only(
-            Eagle3DraftModel,
+            LEagleDraftModel,
             str(model_dir),
             None,
             None,
@@ -445,12 +407,12 @@ def test_config_roundtrip_drops_attn_implementation(tmp_path):
     # Precondition of the --from-pretrained bug: HF configs never serialize
     # _attn_implementation, so the field does not survive a save/load round-trip
     # and must be re-applied from the CLI selection.
-    config = _make_eagle3_config()
+    config = _make_leagle_config()
     config.transformer_layer_config._attn_implementation = "sdpa"
     save_dir = tmp_path / "roundtrip"
     config.save_pretrained(str(save_dir))
 
-    reloaded = Eagle3SpeculatorConfig.from_pretrained(str(save_dir))
+    reloaded = LEagleSpeculatorConfig.from_pretrained(str(save_dir))
 
     assert reloaded.transformer_layer_config._attn_implementation != "sdpa"
 
@@ -458,9 +420,9 @@ def test_config_roundtrip_drops_attn_implementation(tmp_path):
 def test_build_from_config_only_reapplies_draft_attn_impl(tmp_path):
     model_dir = _save_config_only_dir(tmp_path)
 
-    with patch.object(Eagle3DraftModel, "load_verifier_weights"):
+    with patch.object(LEagleDraftModel, "load_verifier_weights"):
         built = _build_from_config_only(
-            Eagle3DraftModel,
+            LEagleDraftModel,
             str(model_dir),
             None,
             None,
@@ -468,58 +430,6 @@ def test_build_from_config_only_reapplies_draft_attn_impl(tmp_path):
         )
 
     assert built.config.transformer_layer_config._attn_implementation == "sdpa"
-
-
-# ---------------------------------------------------------------------------
-# build_draft_model: MTP-from-scratch routing
-# ---------------------------------------------------------------------------
-
-
-def test_build_draft_model_mtp_from_scratch_uses_verifier_decoder(monkeypatch):
-    """MTP without --from-pretrained reuses the verifier's own decoder config and
-    must not synthesize a decoder or resolve a draft mask token."""
-    verifier_cfg = object()
-    monkeypatch.setattr(
-        "speculators.train.model_init.get_verifier_config",
-        lambda _p, **_kwargs: verifier_cfg,
-    )
-
-    def _must_not_call(*_a, **_k):
-        raise AssertionError("not expected for MTP-from-scratch")
-
-    monkeypatch.setattr(
-        "speculators.train.model_init.create_transformer_layer_config", _must_not_call
-    )
-    monkeypatch.setattr(
-        "speculators.train.model_init.resolve_mask_token_id", _must_not_call
-    )
-
-    captured = {}
-
-    class _FakeMTP:
-        @classmethod
-        def from_training_args(cls, *, verifier_config, t2d, d2t, **kwargs):
-            captured["verifier_config"] = verifier_config
-            captured["num_speculative_steps"] = kwargs.get("num_speculative_steps")
-            return "MTP_MODEL"
-
-    args = SimpleNamespace(
-        speculator_type="mtp",
-        from_pretrained="",
-        draft_config="",
-        verifier_name_or_path="some-verifier",
-        mask_token_id=None,
-        num_speculative_steps=3,
-        draft_mrope_full_head_hack=True,
-    )
-
-    built = build_draft_model(args, _FakeMTP, None, None, None)  # type: ignore[arg-type]
-
-    assert built == "MTP_MODEL"
-    assert captured["verifier_config"] is verifier_cfg
-    assert captured["num_speculative_steps"] == 3
-    # mask token stays unset for MTP (resolve_mask_token_id was never called)
-    assert args.mask_token_id is None
 
 
 # ---------------------------------------------------------------------------
@@ -572,18 +482,16 @@ def _capture_full_attention_indices(
 @pytest.mark.parametrize(
     ("speculator_type", "requested_indices", "expected_indices"),
     [
-        ("dflash", [], []),
         ("dspark", [], []),
-        ("dflash", [1], [1]),
-        ("eagle3", [], []),
-        ("peagle", [], []),
-        ("eagle3", [0, 2], [0, 2]),
+        ("dspark", [1], [1]),
+        ("leagle", [], []),
+        ("leagle", [0, 2], [0, 2]),
     ],
 )
 def test_build_draft_model_routing(
     monkeypatch, speculator_type, requested_indices, expected_indices
 ):
-    """All speculator types (except mtp) default every layer to sliding window
+    """All supported speculator types default every layer to sliding window
     (empty opt-out list) and forward an explicit non-empty list unchanged."""
     assert (
         _capture_full_attention_indices(monkeypatch, speculator_type, requested_indices)

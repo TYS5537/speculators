@@ -1,4 +1,4 @@
-"""Metrics and loss functions for Eagle3 draft model."""
+"""Teacher-forced rollout metrics and reference losses for LEAGLE."""
 
 from functools import partial
 

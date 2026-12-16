@@ -5,7 +5,7 @@ This directory contains the documentation for the Speculators project, built usi
 ## Prerequisites
 
 - Python 3.10 or higher
-- Install the development dependencies: `pip install -e .[dev]`
+- Install the development dependencies: `python -m pip install -e ./hs_connectors -e ".[dev]"`
 
 ## Building the Documentation
 

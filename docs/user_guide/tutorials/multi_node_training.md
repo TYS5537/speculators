@@ -23,12 +23,14 @@ vLLM (extraction nodes)              Trainer (training nodes)
 
 Both sides use `--hidden-states-backend <name>` to select the same backend.
 
-### Built-in Backends
+### Filesystem and distributed backends
 
 | Backend        | Flag                                     | Transfer method                              | Use case                                                     |
 | -------------- | ---------------------------------------- | -------------------------------------------- | ------------------------------------------------------------ |
 | **Filesystem** | `--hidden-states-backend file` (default) | Safetensors files on a shared filesystem     | Single node, or multi-node with a shared NFS/Lustre mount    |
 | **Mooncake**   | `--hidden-states-backend mooncake`       | Distributed key-value store over TCP or RDMA | Multi-node without shared storage; high-throughput streaming |
+
+For FP8 storage, see [hidden-state compression](../hs_compression.md). The [DSV4 transport guide](dsv4_hs_transport_tuning.md) covers the remote setup.
 
 ## Mooncake Backend
 
@@ -72,7 +74,8 @@ On the extraction node(s), launch vLLM with the Mooncake backend. The key additi
 
 ```bash
 # in vLLM venv
-python scripts/launch_vllm.py Qwen/Qwen3-8B \
+python scripts/launch_vllm.py train Qwen/Qwen3-8B \
+  --provenance-dir ./output/server \
   --hidden-states-backend mooncake \
   --mooncake-master <master-ip>:50051 \
   --mooncake-protocol tcp \
@@ -82,7 +85,8 @@ python scripts/launch_vllm.py Qwen/Qwen3-8B \
 For multi-node tensor parallelism (when the model spans multiple nodes), add vLLM's distributed arguments after `--`:
 
 ```bash
-python scripts/launch_vllm.py Qwen/Qwen3-8B \
+python scripts/launch_vllm.py train Qwen/Qwen3-8B \
+  --provenance-dir ./output/server \
   --hidden-states-backend mooncake \
   --mooncake-master <master-ip>:50051 \
   --mooncake-protocol tcp \
@@ -100,7 +104,7 @@ On the training node, point the trainer at the same Mooncake master and the vLLM
 ```bash
 # in speculators venv
 torchrun --standalone --nproc_per_node 4 \
-  -m speculators.train \
+  -m speculators.train --speculator-type dspark \
   --verifier-name-or-path Qwen/Qwen3-8B \
   --data-path ./output \
   --save-path ./output/checkpoints \
@@ -136,7 +140,7 @@ Both the extractor and trainer must be able to reach the Mooncake master and eac
 
 ## Worked Example: Kimi-K3
 
-For a complete multi-node setup including Slurm orchestration, see the [Kimi-K3 DSpark training example](https://github.com/vllm-project/speculators/tree/main/examples/train/kimi_k3_dspark). It demonstrates:
+For a complete multi-node setup including Slurm orchestration, see the [Kimi-K3 DSpark training example](../../../examples/train/kimi_k3_dspark/README.md). It demonstrates:
 
 - Two-node TP8 extraction with expert parallelism
 - Single-node DDP training with 4 ranks

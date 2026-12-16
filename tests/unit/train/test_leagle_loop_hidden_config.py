@@ -58,7 +58,7 @@ def test_both_parsers_yaml_and_forward_kwargs(monkeypatch, tmp_path):
 @pytest.mark.parametrize(
     "extra",
     [
-        ["--speculator-type", "eagle3", "--num-loops", "1"],
+        ["--speculator-type", "dspark", "--num-loops", "1"],
         ["--candidate-head-only", "--from-pretrained", "draft"],
         ["--leagle-loop-hs-loss-weight", "-1"],
         ["--leagle-loop-hs-loss-weight", "nan"],

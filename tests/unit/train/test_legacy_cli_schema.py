@@ -62,9 +62,9 @@ def test_legacy_raw_defaults_do_not_inherit_schema_policy():
         **historical,
         "verifier_name_or_path": "unused-verifier",
     }
-    # These are deliberately pre-finalization values even for the MMuse recipe.
-    mmuse = parser.parse_args(_argv("--speculator-type", "mmuse"))
-    assert (mmuse.num_layers, mmuse.block_size, mmuse.loss_fn) == (1, 8, "kl_div")
+    # These are deliberately pre-finalization values even for the DSpark recipe.
+    dspark = parser.parse_args(_argv("--speculator-type", "dspark"))
+    assert (dspark.num_layers, dspark.block_size, dspark.loss_fn) == (1, 8, "kl_div")
 
 
 def test_legacy_still_requires_verifier_during_argument_parsing(capsys):

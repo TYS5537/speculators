@@ -13,12 +13,10 @@ from speculators.config import SpeculatorModelConfig
 from speculators.model import SpeculatorModel
 from speculators.models.eagle3.data import shift_batch
 from speculators.models.eagle3.rotary_partial import install_partial_neox_rotary
-from speculators.models.mtp.data import shift_batch_mtp
 from speculators.models.utils import get_verifier_config
 from speculators.proposals import GreedyTokenProposalConfig
 from speculators.train.checkpointer import SingleGPUCheckpointer
 from speculators.train.config import TrainConfig
-from speculators.train.config.schema import default_max_anchors
 from speculators.train.dataloader import create_train_val_loaders
 from speculators.train.ddp_options import apply_runtime_ddp_options
 from speculators.train.distributed import (
@@ -119,19 +117,20 @@ def _pretrained_training_config(
     """Select the LEAGLE training checkpoint before dereferencing its initializer."""
     if not cfg.draft.from_pretrained:
         return None, None
+    explicit_leagle = (
+        cfg.speculator_type == "leagle"
+        and cfg.provenance.get("speculator_type", "default") != "default"
+    )
     if (
         not cfg.dry_run
         and not cfg.trainer.no_resume_from_checkpoint
         and not cfg.draft.candidate_head_only
-        and (
-            cfg.speculator_type == "leagle"
-            or cfg.provenance.get("speculator_type") == "default"
-        )
+        and cfg.speculator_type == "leagle"
     ):
         previous = SingleGPUCheckpointer(cfg.trainer.save_path).prev_path
         if previous is not None:
             metadata = previous / "config.json"
-            if cfg.speculator_type == "leagle" or (
+            if explicit_leagle or (
                 metadata.is_file()
                 and json.loads(metadata.read_text(encoding="utf-8")).get(
                     "speculators_model_type"
@@ -145,7 +144,7 @@ def _pretrained_training_config(
                     )
                 return saved, previous
         elif (
-            cfg.speculator_type == "leagle"
+            explicit_leagle
             and cfg.provenance.get("no_resume_from_checkpoint") == "flag"
         ):
             raise ValueError(
@@ -184,8 +183,14 @@ def _resolve_checkpoint_recipe(
     if saved is None or not cfg.draft.from_pretrained:
         return cfg
     algorithm = saved.speculators_model_type
-    if cfg.speculator_type == "leagle" and algorithm != "leagle":
-        raise ValueError("--speculator-type leagle requires a LEAGLE checkpoint")
+    if cfg.speculator_type != algorithm:
+        if cfg.provenance.get("speculator_type", "default") != "default":
+            raise ValueError(
+                f"--speculator-type {cfg.speculator_type} requires a "
+                f"{cfg.speculator_type.upper()} checkpoint"
+            )
+        # An implicit model selection must also inherit its recipe defaults.
+        cfg = cfg.with_checkpoint_recipe(algorithm)
     if (
         algorithm == "leagle"
         and not cfg.draft.candidate_head_only
@@ -210,17 +215,6 @@ def _resolve_checkpoint_recipe(
                 f"Changing LEAGLE --ttt-steps from {steps} to {cfg.loss.ttt_steps} "
                 "requires --no-resume-from-checkpoint and a new --save-path."
             )
-    if (
-        algorithm == "mmuse"
-        and cfg.provenance.get("training_recipe", "default") == "default"
-        and cfg.training_recipe != "legacy"
-    ):
-        return cfg.with_checkpoint_recipe("mmuse", "legacy")
-    if (
-        algorithm != cfg.speculator_type
-        and cfg.provenance.get("max_anchors", "default") == "default"
-    ):
-        cfg.data.max_anchors = default_max_anchors(algorithm, cfg.training_recipe)
     return cfg
 
 
@@ -269,37 +263,14 @@ def _resolve_checkpoint_rollout(
         if pretrained is not None
         else cfg.speculator_type
     )
-    if algorithm not in ("leagle", "mmuse"):
+    if algorithm != "leagle":
         return
     checkpoint = None
     if not cfg.dry_run and not cfg.trainer.no_resume_from_checkpoint:
         checkpoint = (
             resume_checkpoint or SingleGPUCheckpointer(cfg.trainer.save_path).prev_path
         )
-    if algorithm == "leagle":
-        _resolve_leagle_block_size(cfg, pretrained, checkpoint)
-        return
-    name = "correction_logit_feedback"
-    supplied = (
-        cfg.provenance.get(name, "default") != "default"
-        if cfg.provenance
-        else name in cfg.mmuse.model_fields_set
-    )
-    value = cfg.mmuse.correction_logit_feedback if supplied else None
-    if pretrained is not None:
-        saved = pretrained.correction_logit_feedback
-        if value is not None and value != saved:
-            raise ValueError(
-                "--from-pretrained cannot change learned proposal semantics: "
-                f"--correction-logit-feedback={value} (checkpoint: {saved})."
-            )
-        value = saved
-    if checkpoint is not None:
-        value = bool(resolve_resume_rollout(checkpoint, algorithm, value))
-    if value is not None and value != cfg.mmuse.correction_logit_feedback:
-        cfg.mmuse.correction_logit_feedback = value
-        if cfg.provenance:
-            cfg._provenance[name] = "checkpoint"  # noqa: SLF001 -- resolved run manifest.
+    _resolve_leagle_block_size(cfg, pretrained, checkpoint)
 
 
 def main(cfg: TrainConfig):  # noqa: C901
@@ -382,21 +353,7 @@ def main(cfg: TrainConfig):  # noqa: C901
             "better numerical stability and no gradient scaling required."
         )
 
-    if args.speculator_type == "mtp":
-        if args.draft_attn_impl != "simple_flex_attention":
-            raise ValueError(
-                "--draft-attn-impl is not configurable for MTP. "
-                "Must be left with the default value ('simple_flex_attention')."
-            )
-        # MTP reuses the verifier's own decoder as the draft and extracts the
-        # native MTP head weights from the verifier, so there are no vocab
-        # mappings or draft mask token to resolve from the CLI. This works both
-        # with --from-pretrained (a previously converted checkpoint) and without
-        # it (weights are extracted from the verifier on the fly). The decoder
-        # transformer_layer_config is resolved later in build_draft_model.
-        d2t, t2d, draft_vocab_size = None, None, None
-        args.mask_token_id = None
-    elif (
+    if (
         resume_checkpoint is not None
         or cfg.draft.candidate_head_only
         or (
@@ -416,11 +373,6 @@ def main(cfg: TrainConfig):  # noqa: C901
         d2t, t2d, draft_vocab_size = None, None, None
     else:
         d2t, t2d, draft_vocab_size = parse_vocab_mappings(args)
-
-        if args.full_attention_indices and args.speculator_type == "mtp":
-            raise ValueError(
-                "--full-attention-indices is not supported for mtp draft models."
-            )
 
     target_config = get_verifier_config(
         args.verifier_name_or_path, trust_remote_code=args.trust_remote_code
@@ -465,8 +417,7 @@ def main(cfg: TrainConfig):  # noqa: C901
         args, model_class, t2d, d2t, draft_vocab_size, pretrained_config=pretrained
     )
 
-    # Saved configs are authoritative, including enhanced legacy DSpark configs
-    # migrated to MMuse. Use the resolved class for preprocessing/trainer policy.
+    # Use the loaded class for preprocessing and trainer policy.
     model_class = type(draft_model)
     args.speculator_type = draft_model.config.speculators_model_type
     architecture_updated = apply_runtime_optimization_groups(cfg, args, draft_model)
@@ -495,9 +446,6 @@ def main(cfg: TrainConfig):  # noqa: C901
     # Get target layer IDs from the model (resolved at model level)
     num_target_layers = len(draft_model.target_layer_ids)  # type: ignore[arg-type]
 
-    if args.speculator_type == "mtp":
-        args.num_speculative_steps = draft_model.config.num_speculative_steps
-
     # Dry-run: persist an initialized checkpoint and exit before training so the
     # config/weights can be validated (e.g. in vLLM). The saved checkpoint can be
     # fed straight back via --from-pretrained to start training.
@@ -522,13 +470,7 @@ def main(cfg: TrainConfig):  # noqa: C901
     hidden_size = draft_model.config.transformer_layer_config.hidden_size
 
     # Setup dataloaders
-    preprocess_fns = {
-        "eagle3": shift_batch,
-        "leagle": shift_batch,
-        "peagle": shift_batch,
-        "mtp": shift_batch_mtp,
-    }
-    preprocess = preprocess_fns.get(args.speculator_type)
+    preprocess = shift_batch if args.speculator_type == "leagle" else None
 
     backend_registry = HiddenStatesBackend.registry
     backend_cls = backend_registry[args.hidden_states_backend]

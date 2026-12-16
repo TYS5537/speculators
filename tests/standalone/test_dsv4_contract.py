@@ -505,7 +505,7 @@ class ContractTests(unittest.TestCase):
             )
             for changed in (
                 {"draft_config": None},
-                {"speculator_type": "dflash"},
+                {"speculator_type": "leagle"},
                 {"hidden_states_backend": "other"},
                 {"legacy_data": True},
             ):

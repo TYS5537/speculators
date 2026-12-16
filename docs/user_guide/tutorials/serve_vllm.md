@@ -1,34 +1,18 @@
-# Serve in vLLM
+# Serve DSpark with vLLM
 
-This tutorial shows you how to deploy your trained speculator model for production inference using vLLM.
+Use a vLLM build that supports the `dspark` speculative method, the target model, and the draft checkpoint format. Match the target to the checkpoint used at training time. The [LEAGLE offline evaluator](../algorithms/leagle.md#offline-acceptance-length-evaluation) runs separately from vLLM.
 
-After training a speculator, deploying it with vLLM is straightforward. vLLM automatically recognizes the `speculators_config` in your model and enables speculative decoding.
+## Launch a DSpark server
 
-## Basic Serving
-
-```bash
-vllm serve ./checkpoints/checkpoint_best
-```
-
-That's it! vLLM will:
-
-1. Load your speculator model
-2. Read the `speculators_config` from config.json
-3. Load the target/verifier model
-4. Enable speculative decoding automatically
-
-## Long form command
+For a Qwen3-4B draft trained with a seven-position block and sampling from the anchor, supply the target and draft checkpoint explicitly.
 
 ```bash
-vllm serve Qwen/Qwen3-8B \
-  -tp 1 \
+vllm serve Qwen/Qwen3-4B \
   --speculative-config '{
-    "model": "RedHatAI/Qwen3-8B-speculator.eagle3",
-    "num_speculative_tokens": 3,
-    "method": "eagle3"
+    "model": "./output/dspark/checkpoints/checkpoint_best",
+    "num_speculative_tokens": 7,
+    "method": "dspark"
   }'
 ```
 
-For the long form command, pass in the target model first (e.g. `Qwen/Qwen3-8B`) and then specify the draft model in the speculative config (e.g. `RedHatAI/Qwen3-8B-speculator.eagle3`).
-
-The long form command can be used to change the `num_speculative_tokens` or to use a different target model with the speculator. This can be used to combine a quantized target model, with a speculative decoding model for even better performance.
+Choose a proposal count within the checkpoint's available slots. After startup, check the server logs for the selected method and [measure acceptance and throughput](evaluating_performance.md). Record both checkpoints, the vLLM build, launch command and sampling settings with every benchmark.

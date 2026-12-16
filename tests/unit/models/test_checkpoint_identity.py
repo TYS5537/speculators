@@ -10,27 +10,13 @@ from transformers import PreTrainedModel, Qwen3Config
 
 from speculators import SpeculatorModel, SpeculatorModelConfig
 from speculators.config import SpeculatorsConfig, VerifierConfig
-from speculators.models import (
-    DFlash2SpeculatorConfig,
-    DFlashSpeculatorConfig,
-    DSparkSpeculatorConfig,
-    Eagle3SpeculatorConfig,
-    MMuseSpeculatorConfig,
-    MTPSpeculatorConfig,
-    PEagleSpeculatorConfig,
-)
-from speculators.models.dflash import DFlashDraftModel
-from speculators.models.dflash2 import DFlash2DraftModel
+from speculators.models.dspark import DSparkDraftModel, DSparkSpeculatorConfig
+from speculators.models.leagle import LEagleDraftModel, LEagleSpeculatorConfig
 from speculators.proposals.greedy import GreedyTokenProposalConfig
 
 CONFIG_CASES = [
-    (DFlashSpeculatorConfig, "dflash", "DFlashDraftModel", "DFlashSpeculator"),
-    (DFlash2SpeculatorConfig, "dflash2", "DFlash2DraftModel", None),
+    (LEagleSpeculatorConfig, "leagle", "LEagleDraftModel", None),
     (DSparkSpeculatorConfig, "dspark", "DSparkDraftModel", "DSparkSpeculator"),
-    (MMuseSpeculatorConfig, "mmuse", "MMuseDraftModel", "MMuseSpeculator"),
-    (Eagle3SpeculatorConfig, "eagle3", "Eagle3DraftModel", "Eagle3Speculator"),
-    (PEagleSpeculatorConfig, "peagle", "PEagleDraftModel", "PEagleSpeculator"),
-    (MTPSpeculatorConfig, "mtp", "MTPDraftModel", None),
 ]
 
 
@@ -94,13 +80,13 @@ def test_old_architecture_names_and_empty_auto_map_resave_cleanly(
 
 
 def test_valid_auto_map_entries_are_preserved(tmp_path):
-    mappings = {"": "config.MMuseSpeculatorConfig", "AutoConfig": "custom.Config"}
-    config = _config(MMuseSpeculatorConfig, "mmuse", auto_map=mappings)
+    mappings = {"": "config.DSparkSpeculatorConfig", "AutoConfig": "custom.Config"}
+    config = _config(DSparkSpeculatorConfig, "dspark", auto_map=mappings)
     config.save_pretrained(tmp_path)
     saved = json.loads((tmp_path / "config.json").read_text())
     assert saved["auto_map"] == {"AutoConfig": "custom.Config"}
     assert mappings == {
-        "": "config.MMuseSpeculatorConfig",
+        "": "config.DSparkSpeculatorConfig",
         "AutoConfig": "custom.Config",
     }
 
@@ -108,17 +94,17 @@ def test_valid_auto_map_entries_are_preserved(tmp_path):
 def test_explicit_hf_auto_class_registration_still_exports_config(
     tmp_path, monkeypatch
 ):
-    monkeypatch.setattr(MMuseSpeculatorConfig, "_auto_class", "AutoConfig")
-    config = _config(MMuseSpeculatorConfig, "mmuse")
+    monkeypatch.setattr(DSparkSpeculatorConfig, "_auto_class", "AutoConfig")
+    config = _config(DSparkSpeculatorConfig, "dspark")
     config.save_pretrained(tmp_path)
     saved = json.loads((tmp_path / "config.json").read_text())
-    assert saved["auto_map"] == {"AutoConfig": "config.MMuseSpeculatorConfig"}
+    assert saved["auto_map"] == {"AutoConfig": "config.DSparkSpeculatorConfig"}
     assert (tmp_path / "config.py").is_file()
 
 
 @pytest.mark.parametrize(
     "config_class",
-    [DSparkSpeculatorConfig, MMuseSpeculatorConfig, DFlash2SpeculatorConfig],
+    [DSparkSpeculatorConfig],
 )
 def test_real_checkpoint_load_keeps_identity_and_trainable_weights(
     tmp_path, config_class
@@ -163,9 +149,8 @@ def test_real_checkpoint_load_keeps_identity_and_trainable_weights(
 @pytest.mark.parametrize(
     ("loader", "config_class", "algorithm"),
     [
-        (DFlashDraftModel, DSparkSpeculatorConfig, "dspark"),
-        (DFlashDraftModel, DFlash2SpeculatorConfig, "dflash2"),
-        (DFlash2DraftModel, MMuseSpeculatorConfig, "mmuse"),
+        (LEagleDraftModel, DSparkSpeculatorConfig, "dspark"),
+        (DSparkDraftModel, LEagleSpeculatorConfig, "leagle"),
     ],
 )
 def test_explicit_wrong_model_class_fails_before_loading_weights(

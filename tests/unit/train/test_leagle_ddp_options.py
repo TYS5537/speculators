@@ -45,10 +45,10 @@ def test_ddp_flags_are_opt_in_typed_and_restricted_to_ddp_leagle(legacy):
     assert not set(RUNTIME_DEFAULTS).intersection(val)
     for name in ddp_options.DDP_FLAGS:
         flag = "--" + name.replace("_", "-")
-        for extra in ([flag, "--fsdp-shard"], [flag, "--speculator-type", "eagle3"]):
+        for extra in ([flag, "--fsdp-shard"], [flag, "--speculator-type", "dspark"]):
             with pytest.raises(SystemExit):
                 parse(extra)
-    for extra in (["--fsdp-shard"], ["--speculator-type", "eagle3"]):
+    for extra in (["--fsdp-shard"], ["--speculator-type", "dspark"]):
         with pytest.raises(SystemExit):
             parse(["--leagle-ddp-bucket-cap-mb", "64", *extra])
     for value in ("0", "-1", "1.5", "true"):

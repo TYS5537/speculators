@@ -1,8 +1,7 @@
 site_name: Speculators Docs
-site_description: A unified library for building, and storing speculative decoding algorithms for large language model (LLM) inference
-site_url: https://vllm-project.github.io/speculators
-repo_url: https://github.com/vllm-project/speculators
-edit_uri: https://github.com/vllm-project/speculators/tree/main/docs
+site_description: Training and evaluating LEAGLE and DSpark draft models
+repo_url: https://github.com/TYS5537/speculators
+edit_uri: edit/hs_compression/docs/
 
 theme:
   name: material
@@ -123,13 +122,6 @@ plugins:
             show_symbol_type_heading: true
             show_symbol_type_toc: true
             summary: true
-  - redirects:
-      redirect_maps:
-        user_guide/tutorials/train_eagle3_online.md: user_guide/tutorials/train.md
-        user_guide/tutorials/train_eagle3_offline.md: user_guide/tutorials/train.md
-        user_guide/tutorials/train_dflash_online.md: user_guide/tutorials/train.md
-        user_guide/tutorials/train_peagle_offline.md: user_guide/tutorials/train.md
-        user_guide/tutorials/train_mtp_online.md: user_guide/tutorials/train.md
   - search
   - section-index
   - social

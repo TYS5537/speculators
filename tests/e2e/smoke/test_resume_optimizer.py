@@ -48,7 +48,7 @@ def _run_distributed_training(
         "--verifier-name-or-path",
         MODEL,
         "--speculator-type",
-        "eagle3",
+        "leagle",
         "--data-path",
         str(data_path),
         "--hidden-states-path",

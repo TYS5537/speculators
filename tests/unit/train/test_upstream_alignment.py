@@ -19,7 +19,7 @@ from speculators.train.config import TrainConfig
 from speculators.train.optimizers import split_named_params_for_muon
 
 
-@pytest.mark.parametrize("algorithm", ["eagle3", "dflash", "dspark", "mmuse"])
+@pytest.mark.parametrize("algorithm", ["leagle", "dspark"])
 def test_legacy_entry_preserves_resolved_values_and_yaml(
     tmp_path, monkeypatch, algorithm
 ):
@@ -62,10 +62,10 @@ def test_legacy_entry_preserves_resolved_values_and_yaml(
 
 @pytest.mark.parametrize(
     ("recipe", "block", "layers", "loss"),
-    [("legacy", 8, 1, "legacy"), ("upstream", 16, 5, "fused")],
+    [("legacy", 7, 5, "legacy"), ("upstream", 8, 5, "fused")],
 )
 def test_recipe_defaults_are_separate(recipe, block, layers, loss):
-    cfg = TrainConfig(speculator_type="dflash", training_recipe=recipe)
+    cfg = TrainConfig(speculator_type="dspark", training_recipe=recipe)
     assert cfg.dflash.block_size == block
     assert cfg.draft.num_layers == layers
     assert cfg.loss.loss_implementation == loss
@@ -75,7 +75,11 @@ def test_recipe_defaults_are_separate(recipe, block, layers, loss):
 
 def test_explicit_eager_loss_wins_over_legacy_recipe():
     cfg = TrainConfig.from_flat(
-        {"speculator_type": "mmuse", "loss_implementation": "eager"}
+        {
+            "speculator_type": "dspark",
+            "training_recipe": "legacy",
+            "loss_implementation": "eager",
+        }
     )
     assert cfg.training_recipe == "legacy"
     assert cfg.loss.loss_implementation == "eager"
@@ -121,20 +125,19 @@ def test_checkpoint_recipe_inference_preserves_explicit_override(monkeypatch, ex
         "lr": 0.0006,
     }
     if explicit:
-        options["training_recipe"] = "upstream"
+        options["training_recipe"] = "legacy"
     cfg = TrainConfig.from_sources(cli=options, argv=["train"])
     monkeypatch.setattr(
         cli.SpeculatorModelConfig,
         "from_pretrained",
-        lambda _path: SimpleNamespace(speculators_model_type="mmuse"),
+        lambda _path: SimpleNamespace(speculators_model_type="dspark"),
     )
     resolved = cli._resolve_checkpoint_recipe(cfg)
-    assert resolved.training_recipe == ("upstream" if explicit else "legacy")
+    assert resolved.training_recipe == ("legacy" if explicit else "upstream")
     assert resolved.optimizer.lr == 0.0006
-    assert resolved.optimizer.muon_lr == pytest.approx(0.0006 if explicit else 0.006)
-    if not explicit:
-        assert resolved.speculator_type == "mmuse"
-        assert resolved.dflash.block_size == 7
+    assert resolved.optimizer.muon_lr == pytest.approx(0.006 if explicit else 0.0006)
+    assert resolved.speculator_type == "dspark"
+    assert resolved.dflash.block_size == (7 if explicit else 8)
 
 
 def test_zero_requested_vocab_is_not_treated_as_unspecified(tmp_path):

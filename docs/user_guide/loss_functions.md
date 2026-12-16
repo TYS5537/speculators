@@ -1,8 +1,8 @@
 # Loss Functions
 
-The training loss controls what the draft model is optimized for. Select it with `--loss-fn` in [`speculators train`](../cli/train.md), which accepts either a single loss name or a JSON dict for a weighted combination. It applies to Eagle-3, P-EAGLE, DFlash, and DSpark. MTP uses its own multi-step cross-entropy loss and ignores this flag.
+The training loss controls what the draft model is optimized for. Select it with `--loss-fn` in [`speculators train`](../cli/train.md), which accepts either a single loss name or a JSON dict for a weighted combination.
 
-The fused Triton implementation is the default. Use `--loss-implementation eager` for compatibility or numerical validation; eager losses may OOM with DFlash or DSpark.
+Both Qwen3-4B presets select `--loss-implementation legacy` with a CE/TV mixture. The eager implementation can use additional memory when materializing full logits. Keep the loss implementation fixed when comparing compression settings.
 
 ```bash
 speculators train ... --loss-fn kl_div

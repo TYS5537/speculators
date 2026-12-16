@@ -7,7 +7,10 @@ from transformers import PretrainedConfig
 
 from speculators.model import SpeculatorModel
 from speculators.models.dflash.core import DFlashDraftModel
-from speculators.models.dspark.config import DSparkSpeculatorConfig
+from speculators.models.dspark.config import (
+    DSparkSpeculatorConfig,
+    validate_dspark_architecture,
+)
 from speculators.models.dspark.metrics import compute_metrics, select_logged_metrics
 from speculators.models.dspark.model_definitions import ConfidenceHead, MarkovHead
 from speculators.models.metrics import (
@@ -25,7 +28,7 @@ __all__ = ["DSparkDraftModel"]
 
 @SpeculatorModel.register("dspark")
 class DSparkDraftModel(DFlashDraftModel):
-    """The baseline sequential Markov drafter; experimental heads live in MMUSE."""
+    """Sequential Markov drafter with a confidence head."""
 
     config_class: ClassVar[type[DSparkSpeculatorConfig]] = DSparkSpeculatorConfig  # type: ignore[misc,assignment]
 
@@ -34,7 +37,7 @@ class DSparkDraftModel(DFlashDraftModel):
         self._init_sequential_heads(config)
 
     def _init_sequential_heads(self, config: DSparkSpeculatorConfig) -> None:
-        """Initialize the baseline heads; MMUSE overrides this extension point."""
+        """Initialize the Markov and confidence heads."""
         hidden_size = config.transformer_layer_config.hidden_size
         self.markov_head: MarkovHead | None = None
         # Kept as an empty capability for shared evaluators, not an architecture.
@@ -67,12 +70,13 @@ class DSparkDraftModel(DFlashDraftModel):
         d2t: torch.Tensor | None = None,
         **kwargs,
     ) -> "DSparkDraftModel":
-        """Create a DSpark model from training arguments (mirrors DFlash)."""
+        """Create a DSpark model from training arguments."""
+        validate_dspark_architecture(kwargs)
         kwargs.setdefault("block_size", 7)
         enable_confidence_head_arg = kwargs.get("enable_confidence_head")
         confidence_head_with_markov_arg = kwargs.get("confidence_head_with_markov")
         config = cls.config_class(
-            **cls._build_base_config_kwargs("dspark", verifier_config, **kwargs),
+            **cls._build_base_config_kwargs(verifier_config, **kwargs),
             markov_rank=kwargs.get("markov_rank", 256),
             markov_head_type=kwargs.get("markov_head_type", "vanilla"),
             markov_init_std=(

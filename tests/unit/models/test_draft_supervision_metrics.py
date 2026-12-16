@@ -24,9 +24,6 @@ def metrics_modules(monkeypatch):
         "supervision_common", root / "src/speculators/models/metrics.py"
     )
     monkeypatch.setitem(sys.modules, "speculators.models.metrics", common)
-    dflash = _load_file(
-        "supervision_dflash", root / "src/speculators/models/dflash/metrics.py"
-    )
     dspark = _load_file(
         "supervision_dspark", root / "src/speculators/models/dspark/metrics.py"
     )
@@ -42,10 +39,9 @@ def metrics_modules(monkeypatch):
         compile(ast.Module(body=[normalize], type_ignores=[]), str(path), "exec"),
         namespace,
     )
-    return common, dflash, dspark, namespace["normalize_counted_metrics"]
+    return common, dspark, namespace["normalize_counted_metrics"]
 
 
-@pytest.mark.parametrize("algorithm", ["dflash", "dspark"])
 @pytest.mark.parametrize("sample_from_anchor", [True, False])
 @pytest.mark.parametrize(
     "mask_values",
@@ -53,9 +49,9 @@ def metrics_modules(monkeypatch):
     ids=["empty", "partial", "full"],
 )
 def test_supervision_total_is_the_unclamped_post_anchor_count(
-    metrics_modules, algorithm, sample_from_anchor, mask_values
+    metrics_modules, sample_from_anchor, mask_values
 ):
-    common, dflash, dspark, normalize = metrics_modules
+    common, dspark, normalize = metrics_modules
     torch.manual_seed(31)
     logits = torch.randn(1, 8, 5, requires_grad=True)
     targets = torch.randn(1, 8, 5)
@@ -68,17 +64,12 @@ def test_supervision_total_is_the_unclamped_post_anchor_count(
         "sample_from_anchor": sample_from_anchor,
         "loss_config": {"kl_div": (common.kl_div_loss, 1.0)},
     }
-    if algorithm == "dflash":
-        loss, raw = dflash.compute_metrics(logits, targets, mask, **kwargs)
-    else:
-        confidence = torch.zeros(1, 8, requires_grad=True)
-        loss, raw = dspark.compute_metrics(logits, targets, confidence, mask, **kwargs)
-        for diagnostics in (False, True):
-            filtered = dspark.select_logged_metrics(
-                raw, include_diagnostics=diagnostics
-            )
-            assert filtered["supervision_total"].item() == expected_count
-        raw = dspark.select_logged_metrics(raw)
+    confidence = torch.zeros(1, 8, requires_grad=True)
+    loss, raw = dspark.compute_metrics(logits, targets, confidence, mask, **kwargs)
+    for diagnostics in (False, True):
+        filtered = dspark.select_logged_metrics(raw, include_diagnostics=diagnostics)
+        assert filtered["supervision_total"].item() == expected_count
+    raw = dspark.select_logged_metrics(raw)
 
     assert torch.isfinite(loss)
     assert raw["supervision_total"].item() == expected_count

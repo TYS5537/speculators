@@ -10,7 +10,6 @@ from speculators import SpeculatorModel
 from speculators_eval import leagle, parallel
 from speculators_eval.leagle_decoding import check_greedy_output, generate_speculative
 
-from .test_eagle3_offline_eval import make_eagle
 from .test_leagle_offline_eval import make_real_models, save_fixture
 
 
@@ -108,7 +107,7 @@ def test_invalid_svd_rank_fails_before_model_load(tmp_path, rank):
         leagle.load_models(args)
 
 
-def test_svd_switch_conflicts_and_eagle_rejected(tmp_path):
+def test_svd_switch_conflicts(tmp_path):
     args = save_fixture(tmp_path)
     args.candidate_svd_rank, args.candidate_top_k = 4, 2
     args.candidate_head = False
@@ -118,11 +117,6 @@ def test_svd_switch_conflicts_and_eagle_rejected(tmp_path):
     args.candidate_rerank = False
     with pytest.raises(ValueError, match="requires candidate reranking"):
         leagle.validate_args(args)
-    args.candidate_rerank = None
-    _, eagle = make_eagle()
-    eagle.save_pretrained(args.draft_model)
-    with pytest.raises(ValueError, match="only for LEAGLE"):
-        leagle.load_models(args)
 
 
 def test_svd_defaults_are_runtime_values_not_checkpoint_settings(tmp_path):

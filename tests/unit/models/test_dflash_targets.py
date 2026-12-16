@@ -2,11 +2,11 @@ import pytest
 import torch
 from transformers.models.qwen3.modeling_qwen3 import Qwen3Config
 
-from speculators.models.dflash import DFlashSpeculatorConfig
-from speculators.models.dflash.core import DFlashDraftModel
+from speculators.models.dspark import DSparkSpeculatorConfig
+from speculators.models.dspark.core import DSparkDraftModel
 
 
-def _tiny_model(sample_from_anchor: bool) -> DFlashDraftModel:
+def _tiny_model(sample_from_anchor: bool) -> DSparkDraftModel:
     tl_config = Qwen3Config(
         hidden_size=16,
         intermediate_size=32,
@@ -17,7 +17,7 @@ def _tiny_model(sample_from_anchor: bool) -> DFlashDraftModel:
         vocab_size=64,
         _attn_implementation="eager",  # type: ignore[call-arg]
     )
-    config = DFlashSpeculatorConfig(
+    config = DSparkSpeculatorConfig(
         transformer_layer_config=tl_config,
         draft_vocab_size=64,
         block_size=4,
@@ -25,7 +25,7 @@ def _tiny_model(sample_from_anchor: bool) -> DFlashDraftModel:
         mask_token_id=0,
         sample_from_anchor=sample_from_anchor,
     )
-    model = DFlashDraftModel(config)
+    model = DSparkDraftModel(config)
     torch.nn.init.normal_(model.verifier_lm_head.weight)
     torch.nn.init.ones_(model.verifier_norm.weight)
     return model.eval()

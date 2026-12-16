@@ -18,10 +18,8 @@ from speculators import (
     VerifierConfig,
     reload_schemas,
 )
-from speculators.models.dflash.core import DFlashDraftModel
-from speculators.models.eagle3.core import Eagle3DraftModel
-from speculators.models.mtp.core import MTPDraftModel
-from speculators.models.peagle.core import PEagleDraftModel
+from speculators.models.dspark import DSparkDraftModel
+from speculators.models.leagle import LEagleDraftModel
 from speculators.proposals import GreedyTokenProposalConfig
 
 # ===== Test Helper Classes =====
@@ -422,24 +420,15 @@ def test_pretrained_hook_failure_stops_subsequent_work(
 
 
 @pytest.mark.parametrize("loader", [SpeculatorModel, SpeculatorTestModel])
-@pytest.mark.parametrize("external", [False, True])
-def test_pretrained_config_resolution_converts_only_external_checkpoints(
-    speculator_model_test_config, monkeypatch, hf_loader, tmp_path, loader, external
+def test_pretrained_config_resolution_preserves_options(
+    speculator_model_test_config, monkeypatch, hf_loader, tmp_path, loader
 ):
     config = speculator_model_test_config
     model = SpeculatorTestModel(config)
     hf_loader.return_value = (model, {})
     checkpoint = tmp_path / "original"
-    converted = str(tmp_path / "converted")
-    raw_config = {"dflash_config": {}} if external else config.to_dict()
-    inspect_config = Mock(return_value=(raw_config, {}))
     load_config = Mock(return_value=config)
-    convert = Mock(return_value=converted)
-    monkeypatch.setattr(PretrainedConfig, "get_config_dict", inspect_config)
     monkeypatch.setattr(SpeculatorModelConfig, "from_pretrained", load_config)
-    monkeypatch.setattr(
-        "speculators.convert.entrypoints.maybe_convert_external_checkpoint", convert
-    )
     options = {
         "cache_dir": tmp_path / "cache",
         "force_download": False,
@@ -447,22 +436,11 @@ def test_pretrained_config_resolution_converts_only_external_checkpoints(
         "token": "unit-test-token",
         "revision": "test-revision",
     }
-    result = loader.from_pretrained(checkpoint, verifier="target", **options)
+    result = loader.from_pretrained(checkpoint, **options)
     assert result is model
-    inspect_config.assert_called_once_with(checkpoint, cache_dir=options["cache_dir"])
-    if external:
-        convert.assert_called_once_with(
-            checkpoint,
-            verifier="target",
-            cache_dir=options["cache_dir"],
-            config_dict=raw_config,
-        )
-    else:
-        convert.assert_not_called()
-    resolved_path = converted if external else checkpoint
-    load_config.assert_called_once_with(resolved_path, **options)
+    load_config.assert_called_once_with(checkpoint, **options)
     assert hf_loader.call_count == 1
-    assert hf_loader.call_args.args == (SpeculatorTestModel, resolved_path)
+    assert hf_loader.call_args.args == (SpeculatorTestModel, checkpoint)
     assert hf_loader.call_args.kwargs["config"] is config
 
 
@@ -554,7 +532,7 @@ def test_speculator_model_forward_abstract(speculator_model_test_config):
 @pytest.mark.smoke
 @pytest.mark.parametrize(
     "model_class",
-    [Eagle3DraftModel, DFlashDraftModel, PEagleDraftModel, MTPDraftModel],
+    [DSparkDraftModel, LEagleDraftModel],
 )
 def test_save_ignore_keys_are_ignored_on_load_missing(model_class):
     """Weights excluded from saved checkpoints (e.g. verifier_lm_head, which is

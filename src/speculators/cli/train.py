@@ -13,8 +13,8 @@ def train_command(ctx: typer.Context) -> None:
     \b
     Examples:
         speculators train --config config.yaml
-        speculators train --verifier-name-or-path meta-llama/... \\
-            --data-path ./output --speculator-type eagle3
+        speculators train --verifier-name-or-path Qwen/Qwen3-4B \\
+            --data-path ./output --speculator-type leagle
         torchrun --nproc_per_node=4 -m speculators.train \\
             --config config.yaml
     """

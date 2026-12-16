@@ -34,13 +34,10 @@ def metrics_modules(monkeypatch):
         "pruned_distribution_common", ROOT / "src/speculators/models/metrics.py"
     )
     monkeypatch.setitem(sys.modules, "speculators.models.metrics", common)
-    dflash = _load_file(
-        "pruned_distribution_dflash", ROOT / "src/speculators/models/dflash/metrics.py"
-    )
     dspark = _load_file(
         "pruned_distribution_dspark", ROOT / "src/speculators/models/dspark/metrics.py"
     )
-    return common, dflash, dspark
+    return common, dspark
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
@@ -213,7 +210,7 @@ def test_real_backbone_aligns_all_target_statistics_with_teacher_logits(
 
 
 def test_confidence_uses_fifteen_percent_absolute_probability(metrics_modules):
-    common, _, dspark = metrics_modules
+    common, dspark = metrics_modules
     # Target puts 85% outside the draft vocabulary; conditional KD is [2/3, 1/3].
     targets = torch.tensor([[[0.10, 0.05]]]).log()
     logits = targets.clone().requires_grad_()
@@ -244,7 +241,7 @@ def test_confidence_uses_fifteen_percent_absolute_probability(metrics_modules):
 def test_full_target_statistics_leave_conditional_kd_values_and_gradients_unchanged(
     metrics_modules, adaptive_loss
 ):
-    common, _, dspark = metrics_modules
+    common, dspark = metrics_modules
     torch.manual_seed(76)
     values = torch.randn(1, 6, 3)
     targets = torch.randn(1, 6, 3)
@@ -276,11 +273,8 @@ def test_full_target_statistics_leave_conditional_kd_values_and_gradients_unchan
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("algorithm", ["dflash", "dspark"])
-def test_sparse_candidates_cannot_match_an_out_of_subset_target(
-    metrics_modules, algorithm
-):
-    common, dflash, dspark = metrics_modules
+def test_sparse_candidates_cannot_match_an_out_of_subset_target(metrics_modules):
+    common, dspark = metrics_modules
     targets = torch.tensor([[[0.10, 0.05]]]).log()
     kwargs = {
         "loss_config": {"tv": (common.tv_loss, 1.0)},
@@ -289,21 +283,16 @@ def test_sparse_candidates_cannot_match_an_out_of_subset_target(
         "proposal_candidate_logits": torch.zeros(1, 1, 1),
         "target_argmax_ids": torch.full((1, 1), -1),
     }
-    if algorithm == "dflash":
-        _, metrics = dflash.compute_metrics(
-            targets, targets, torch.ones(1, 1), 1, **kwargs
-        )
-    else:
-        _, metrics = dspark.compute_metrics(
-            targets,
-            targets,
-            None,
-            torch.ones(1, 1),
-            1,
-            target_log_normalizer=torch.zeros(1, 1),
-            **kwargs,
-        )
-        assert metrics["accept_rate_sum"].item() == pytest.approx(0.10)
+    _, metrics = dspark.compute_metrics(
+        targets,
+        targets,
+        None,
+        torch.ones(1, 1),
+        1,
+        target_log_normalizer=torch.zeros(1, 1),
+        **kwargs,
+    )
+    assert metrics["accept_rate_sum"].item() == pytest.approx(0.10)
     assert metrics["full_acc_sum"].item() == 0
     assert metrics["position_0_acc_sum"].item() == 0
 

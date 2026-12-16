@@ -263,9 +263,6 @@ select = [
     "S108", # allow probable insecure usage of temporary files in tests
     "PLW2901", # allow variable overwrite in tests
 ]
-"src/speculators/convert/**/*.py" = [
-    "BLE001", # allow catching Exception for conversion errors
-]
 "src/speculators/data_generation/**/*.py" = [
     "S106", # false positives for chat template tokens
     "S324", # MD5 is used for cache keys, not security

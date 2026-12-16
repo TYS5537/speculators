@@ -5,11 +5,9 @@ from contextlib import ExitStack
 import pytest
 import torch
 
-from speculators_eval.eagle3_decoding import propose_eagle3
 from speculators_eval.eagle_cache import cached_proposal
 from speculators_eval.leagle_decoding import generate_speculative
 
-from .test_eagle3_offline_eval import make_eagle
 from .test_leagle_offline_eval import make_real_models
 
 
@@ -20,11 +18,6 @@ def deterministic_cpu():
 
 
 def make_models(variant, reduced=False):
-    if variant in {"llama", "qwen3"}:
-        target, draft = make_eagle(
-            layers=2, arch=variant, reduced=reduced, fc_norm=True, norm_output=False
-        )
-        return target, draft, propose_eagle3
     layers, loops = (1, 1) if variant == "leagle" else (2, 3)
     target, draft = make_real_models(layers=layers, loops=loops, reduced=reduced)
     return target, draft, None
@@ -42,7 +35,7 @@ def reference_proposal(draft, propose, kwargs):
     )
 
 
-@pytest.mark.parametrize("variant", ["llama", "qwen3", "leagle", "looped"])
+@pytest.mark.parametrize("variant", ["leagle", "looped"])
 @pytest.mark.parametrize("reduced", [False, True])
 @pytest.mark.parametrize("temperature", [0.0, 1.0])
 def test_cached_logits_match_reference_after_all_rejection_cases(
@@ -82,7 +75,7 @@ def test_cached_logits_match_reference_after_all_rejection_cases(
         hidden = torch.cat([hidden, torch.randn(1, accepted + 1, 32) * 3], dim=1)
 
 
-@pytest.mark.parametrize("variant", ["llama", "qwen3", "leagle", "looped"])
+@pytest.mark.parametrize("variant", ["leagle", "looped"])
 @pytest.mark.parametrize("temperature", [0.0, 1.0])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_generation_cache_preserves_outputs_and_is_request_local(

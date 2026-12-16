@@ -324,7 +324,10 @@ class Trainer:
             == "deepseek_v4_mean_hc_head"
         )
         algorithm = getattr(model_config, "speculators_model_type", None)
-        check_rollout = self.resume_from_checkpoint and algorithm in ("leagle", "mmuse")
+        check_rollout = self.resume_from_checkpoint and algorithm in {
+            "leagle",
+            "dspark",
+        }
         if not (dsv4 or check_rollout):
             return
         from speculators_dsv4.training_contract import (  # noqa: PLC0415
@@ -343,9 +346,7 @@ class Trainer:
                 resolve_resume_rollout(
                     checkpoint_path,
                     algorithm,
-                    getattr(model_config, "leagle_block_size", 1)
-                    if algorithm == "leagle"
-                    else getattr(model_config, "correction_logit_feedback", True),
+                    getattr(model_config, "leagle_block_size", None),
                 )
 
         distributed_validation(validate, dist if self.is_distributed else None)
@@ -539,7 +540,7 @@ class Trainer:
                 enable_checkpointing(True, layer_ids=layers)
             root_logger.info(
                 "Activation checkpointing enabled for draft decoder layers only "
-                "(non-reentrant); correction/other heads and loss are unchanged."
+                "(non-reentrant); heads and loss are unchanged."
             )
 
     def setup_model(self):
@@ -702,7 +703,7 @@ class Trainer:
     ) -> tuple[bool, int]:
         """Return local supervision and the globally active rank count.
 
-        DFlash/DSpark report the post-alignment count: a nonempty input mask can
+        DSpark reports the post-alignment count: a nonempty input mask can
         still produce no trainable anchor slots. Older models fall back to their
         input mask, or retain the historical behavior when no mask is available.
         """

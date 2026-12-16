@@ -141,7 +141,7 @@ def test_dump_yaml_handles_from_flat_config_without_provenance(tmp_path):
     # falling back to "differs from defaults" to pick the emitted keys.
     resolved = _resolved(
         verifier_name_or_path="m",
-        speculator_type="eagle3",
+        speculator_type="leagle",
         save_path="/tmp/ckpt",
         epochs=7,
         lr=0.3,

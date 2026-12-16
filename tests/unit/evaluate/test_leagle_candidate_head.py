@@ -11,7 +11,6 @@ from speculators.losses import resolve_loss_config
 from speculators_eval import leagle, leagle_decoding, parallel
 from speculators_eval.leagle_decoding import check_greedy_output, generate_speculative
 
-from .test_eagle3_offline_eval import make_eagle
 from .test_leagle_offline_eval import make_real_models, save_fixture
 
 
@@ -170,14 +169,10 @@ def test_training_checkpoint_and_eval_workers_and_provenance(
     assert 1 <= summary[0]["acceptance_length"] <= 8
 
 
-def test_flags_fail_for_dense_checkpoints_eagle_and_disabled_head(tmp_path):
+def test_flags_fail_for_dense_checkpoints_and_disabled_head(tmp_path):
     args = save_fixture(tmp_path)
     args.candidate_head = True
     with pytest.raises(ValueError, match="Train LEAGLE"):
-        leagle.load_models(args)
-    _, eagle = make_eagle()
-    eagle.save_pretrained(args.draft_model)
-    with pytest.raises(ValueError, match="only for LEAGLE"):
         leagle.load_models(args)
     args.candidate_head, args.candidate_top_k = False, 2
     with pytest.raises(ValueError, match="requires --candidate-head"):

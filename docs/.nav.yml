@@ -7,25 +7,25 @@ nav:
           - Loss Functions: user_guide/loss_functions.md
           - Algorithms:
                 - user_guide/algorithms/index.md
-                - Eagle3: user_guide/algorithms/eagle3.md
-                - Dflash: user_guide/algorithms/dflash.md
-                - DFlash2: user_guide/algorithms/dflash2.md
+                - LEAGLE: user_guide/algorithms/leagle.md
                 - DSpark: user_guide/algorithms/dspark.md
-                - P-Eagle: user_guide/algorithms/peagle.md
-                - MTP: user_guide/algorithms/mtp.md
-                - Decision Guide: user_guide/algorithms/decision_guide.md
+          - Hidden-State Compression: user_guide/hs_compression.md
           - Tutorials:
                 - user_guide/tutorials/index.md
                 - Train a Speculator: user_guide/tutorials/train.md
                 - Multi-Node Training: user_guide/tutorials/multi_node_training.md
                 - Response Regeneration: user_guide/tutorials/response_regeneration.md
                 - Evaluating Model Performance: user_guide/tutorials/evaluating_performance.md
-                - Serve in vLLM: user_guide/tutorials/serve_vllm.md
+                - DSpark with DSV4: user_guide/tutorials/dspark_dsv4_bf16.md
+                - DSV4 Hidden-State Transport: user_guide/tutorials/dsv4_hs_transport_tuning.md
+                - Runtime Optimization: user_guide/tutorials/runtime_optimization.md
+                - Serve DSpark in vLLM: user_guide/tutorials/serve_vllm.md
     - Developer Guide:
           - developer/index.md
           - Contributing Guide: developer/contributing.md
           - Code of Conduct: developer/code_of_conduct.md
           - Add New Spec Decode Algorithm: developer/add_algorithm.md
+          - Training Recipes: developer/upstream_alignment.md
           - Design Documents: developer/design_docs.md
           - Branding Guidelines: developer/branding.md
     - API Reference:
@@ -36,7 +36,7 @@ nav:
           - prepare-data: cli/prepare_data.md
           - generate-offline-data: cli/data_generation_offline.md
           - launch_vllm.py: cli/launch_vllm.md
-          - train.py: cli/train.md
+          - train: cli/train.md
           - response_regeneration: cli/response_regeneration.md
     - Community:
           - community/index.md

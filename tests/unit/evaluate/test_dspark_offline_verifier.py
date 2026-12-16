@@ -10,9 +10,7 @@ from transformers import Qwen3Config, Qwen3ForCausalLM
 
 from speculators.config import SpeculatorsConfig, VerifierConfig
 from speculators.model import SpeculatorModel
-from speculators.models.dflash2 import DFlash2DraftModel, DFlash2SpeculatorConfig
 from speculators.models.dspark import DSparkDraftModel, DSparkSpeculatorConfig
-from speculators.models.mmuse import MMuseDraftModel, MMuseSpeculatorConfig
 from speculators.proposals.greedy import GreedyTokenProposalConfig
 from speculators_eval.cli import parse_args
 
@@ -21,8 +19,6 @@ from speculators_eval.cli import parse_args
     ("model_class", "config_class"),
     [
         (DSparkDraftModel, DSparkSpeculatorConfig),
-        (MMuseDraftModel, MMuseSpeculatorConfig),
-        (DFlash2DraftModel, DFlash2SpeculatorConfig),
     ],
 )
 @pytest.mark.parametrize("old_target_exists", [False, True])

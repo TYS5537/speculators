@@ -19,7 +19,7 @@ logger = logging.getLogger("speculators_eval")
 
 def build_parser():
     parser = argparse.ArgumentParser(
-        description="EAGLE3 / LEAGLE single-chain speculation with an HF target."
+        description="LEAGLE single-chain speculation with an HF target."
     )
     parser.add_argument("--verifier-model", required=True)
     parser.add_argument("--draft-model", required=True)
@@ -248,9 +248,7 @@ def candidate_head_settings(args, config=None):
         raise ValueError("--candidate-rerank requires an enabled candidate head")
     if enabled and config:
         if config.get("speculators_model_type") != "leagle":
-            raise ValueError(
-                "--candidate-head is supported only for LEAGLE, not EAGLE3"
-            )
+            raise ValueError("--candidate-head is supported only for LEAGLE")
         if rank is None:
             raise ValueError(
                 "Checkpoint has no candidate head. Train LEAGLE with --candidate-head "
@@ -300,9 +298,7 @@ def optimization_settings(args, config=None, *, head_settings=None):
         )
     if config and any(settings.values()):
         if config.get("speculators_model_type") != "leagle":
-            raise ValueError(
-                "LEAGLE inference optimizations cannot be enabled for EAGLE3"
-            )
+            raise ValueError("Inference optimizations require a LEAGLE checkpoint")
         if settings["sparse_candidates"]:
             if head_settings is None:
                 head_settings = candidate_head_settings(args, config)
@@ -345,8 +341,8 @@ def load_models(args):
         torch.npu.set_device(device)
     dtype = "auto" if args.dtype == "auto" else getattr(torch, args.dtype)
     config = SpeculatorModelConfig.from_pretrained(args.draft_model)
-    if config.speculators_model_type not in ("leagle", "eagle3"):
-        raise ValueError("This entrypoint requires an EAGLE3 or LEAGLE checkpoint")
+    if config.speculators_model_type != "leagle":
+        raise ValueError("This entrypoint requires a LEAGLE checkpoint")
     draft_config = config.to_dict()
     block_size = _resolve_block_size(args, draft_config)
     head_settings = candidate_head_settings(args, draft_config)
@@ -371,11 +367,7 @@ def load_models(args):
         raise ValueError(
             "LEAGLE evaluation currently requires a full-attention Qwen3 target"
         )
-    layer_ids = (
-        config.eagle_aux_hidden_state_layer_ids
-        if config.speculators_model_type == "eagle3"
-        else config.aux_hidden_state_layer_ids
-    )
+    layer_ids = config.aux_hidden_state_layer_ids
     if (
         target.config.hidden_size != config.transformer_layer_config.hidden_size
         or target.config.vocab_size != config.transformer_layer_config.vocab_size
@@ -400,15 +392,14 @@ def load_models(args):
         # Validate checkpoint-resident offsets too: zero placeholders would
         # otherwise silently propose the wrong target-vocabulary token IDs.
         draft.load_vocab_mappings(draft.t2d, draft.d2t)
-    if config.speculators_model_type == "leagle":
-        draft.set_inference_block_size(block_size)
-        logger.info("LEAGLE draft tokens per decoder call: %d", block_size)
-        draft.set_candidate_head(
-            head_settings["enabled"],
-            top_k=head_settings["top_k"],
-            rerank=head_settings["rerank"],
-        )
-        draft.set_inference_optimizations(**optimizations)
+    draft.set_inference_block_size(block_size)
+    logger.info("LEAGLE draft tokens per decoder call: %d", block_size)
+    draft.set_candidate_head(
+        head_settings["enabled"],
+        top_k=head_settings["top_k"],
+        rerank=head_settings["rerank"],
+    )
+    draft.set_inference_optimizations(**optimizations)
     if head_settings["enabled"]:
         logger.info(
             "LEAGLE candidate head enabled: rank=%d scoring=%s candidates=%s",

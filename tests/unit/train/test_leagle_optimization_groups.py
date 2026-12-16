@@ -175,7 +175,7 @@ def test_safe_uses_individually_selected_prerequisites(parse):
 )
 def test_groups_reject_other_algorithms(parse, flag):
     with pytest.raises(SystemExit):
-        parse([*BASE, "--speculator-type", "eagle3", flag])
+        parse([*BASE, "--speculator-type", "dspark", flag])
 
 
 @pytest.mark.parametrize("parse", [typed, legacy])

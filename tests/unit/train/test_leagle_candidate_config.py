@@ -57,7 +57,7 @@ def test_cli_yaml_round_trip_and_legacy_parser_match(monkeypatch, tmp_path, rera
 @pytest.mark.parametrize(
     "extra",
     [
-        ["--speculator-type", "eagle3"],
+        ["--speculator-type", "dspark"],
         ["--candidate-head-rank", "0"],
         ["--candidate-head-top-k", "0"],
         ["--candidate-head-chunk-size", "0"],

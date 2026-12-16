@@ -1,19 +1,8 @@
-# User Guide
+# User guide
 
-Welcome to the Speculators User Guide. This guide will help you get started with training and deploying speculative decoding models.
+Start with [installation](getting_started.md) and [choosing a drafter](algorithms/index.md). Both models share a data preparation, training and checkpoint pipeline.
 
-## Overview
-
-Speculators provides a comprehensive framework for:
-
-- Training speculative decoding models
-- Converting existing models to the Speculators format
-- Deploying models with vLLM
-
-## Quick Links
-
-- [Getting Started](getting_started.md) - Start here if you're new to Speculators
-- [Features](features.md) - Detailed documentation on core features
-- [Loss Functions](loss_functions.md) - Training losses available via `--loss-fn`
-- [Algorithms](algorithms/index.md) - Overview of supported algorithms
-- [Tutorials](tutorials/index.md) - Step-by-step guides
+- [Features](features.md) covers data formats, transport and execution.
+- [Hidden-state compression](hs_compression.md) covers the target features stored for training.
+- [Loss functions](loss_functions.md) explains the supervision available for the draft.
+- [Tutorials](tutorials/index.md) covers training and evaluation.

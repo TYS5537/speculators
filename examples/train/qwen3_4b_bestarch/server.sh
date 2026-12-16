@@ -1,5 +1,5 @@
 #!/bin/bash
-# Shared Qwen3-4B target server for DSpark, MMuse and standalone DFlash2.
+# Qwen3-4B target server for DSpark.
 # Run from the repository root. Edit this file directly; no shared settings.
 set -euo pipefail
 

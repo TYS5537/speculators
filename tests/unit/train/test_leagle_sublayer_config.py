@@ -55,7 +55,7 @@ def test_old_checkpoint_without_mode_retains_full_stack_execution(tmp_path):
     "extra",
     [
         ["--loop-mode", "unknown"],
-        ["--loop-mode", "attn", "--speculator-type", "eagle3"],
+        ["--loop-mode", "attn", "--speculator-type", "dspark"],
         ["--loop-mode", "ffn", "--speculator-type", "dspark"],
     ],
 )

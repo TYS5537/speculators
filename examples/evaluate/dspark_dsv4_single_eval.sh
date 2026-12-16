@@ -27,7 +27,7 @@ cd "$REPO_ROOT"
 export PYTHONPATH="$REPO_ROOT/src:$REPO_ROOT/hs_connectors/src:$REPO_ROOT:${PYTHONPATH:-}"
 
 : "${VERIFIER_MODEL:?Set VERIFIER_MODEL to the local DSV4-Flash checkpoint}"
-: "${DRAFT_MODEL:?Set DRAFT_MODEL to the trained DSV4 DSpark/MMuse checkpoint}"
+: "${DRAFT_MODEL:?Set DRAFT_MODEL to the trained DSV4 DSpark checkpoint}"
 : "${DATASETS_ROOT:?Set DATASETS_ROOT to a JSONL file or directory}"
 : "${HS_PATH:?Set HS_PATH to a parent directory for isolated per-run HS}"
 : "${VLLM_NPUS:?Set VLLM_NPUS to comma-separated physical target NPU IDs}"

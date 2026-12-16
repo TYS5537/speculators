@@ -329,7 +329,7 @@ def test_eval_block_width_rejects_unsupported_settings(tmp_path):
     args.leagle_block_size = 2
     with pytest.raises(ValueError, match="exceeds the trained block size 1"):
         leagle.save_provenance(args)
-    config_path.write_text(json.dumps({"speculators_model_type": "eagle3"}))
+    config_path.write_text(json.dumps({"speculators_model_type": "dspark"}))
     args.leagle_block_size = 1
     with pytest.raises(ValueError, match="only for LEAGLE"):
         leagle.save_provenance(args)

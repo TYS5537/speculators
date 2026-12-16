@@ -5,15 +5,11 @@ import weakref
 
 import pytest
 import torch
-from transformers import LlamaConfig
 
-from speculators.config import SpeculatorsConfig, VerifierConfig
 from speculators.losses import resolve_loss_config
 from speculators.models.dspark.metrics import compute_metrics as dspark_metrics
-from speculators.models.eagle3 import Eagle3DraftModel, Eagle3SpeculatorConfig
 from speculators.models.eagle3 import metrics as eagle_metrics
 from speculators.models.eagle3.metrics import EagleTrainingMetrics
-from speculators.proposals.greedy import GreedyTokenProposalConfig
 from speculators.train.utils import normalize_counted_metrics
 from tests.unit.models.test_leagle import batch, make_model
 
@@ -158,70 +154,14 @@ def test_overlap_chunks_release_probabilities_and_do_not_build_a_graph(monkeypat
     assert not actual.requires_grad
 
 
-def make_draft(algorithm, reduced, *, embed_requires_grad=False):
-    leagle = make_model(layers=1, loops=2, attention="sdpa", reduced=reduced)
-    if algorithm == "leagle":
-        return leagle
-    decoder = LlamaConfig(**leagle.config.transformer_layer_config.to_dict())
-    decoder._attn_implementation = "sdpa"
-    model = Eagle3DraftModel(
-        Eagle3SpeculatorConfig(
-            transformer_layer_config=decoder,
-            draft_vocab_size=leagle.draft_vocab_size,
-            eagle_aux_hidden_state_layer_ids=[0, 1],
-            norm_before_residual=True,
-            norm_before_fc=True,
-            norm_output=True,
-            embed_requires_grad=embed_requires_grad,
-            speculators_config=SpeculatorsConfig(
-                algorithm="eagle3",
-                proposal_methods=[GreedyTokenProposalConfig(speculative_tokens=7)],
-                default_proposal_method="greedy",
-                verifier=VerifierConfig(
-                    name_or_path=None, architectures=["LlamaForCausalLM"]
-                ),
-            ),
-        )
-    )
-    model.load_vocab_mappings(leagle.t2d, leagle.d2t)
-    with torch.no_grad():
-        for name in ("embed_tokens", "lm_head", "verifier_lm_head"):
-            getattr(model, name).weight.copy_(getattr(leagle, name).weight)
-    return model
-
-
-@pytest.mark.parametrize("train_embeddings", [False, True])
-def test_eagle3_respects_embedding_gradients_and_packed_loss(train_embeddings):
-    model = make_draft("eagle3", False, embed_requires_grad=train_embeddings).train()
-    inputs = batch()
-    inputs["document_ids"] = torch.tensor([[0, 0, 1, 1, -1, -1]])
-    inputs["loss_mask"] = torch.tensor([[0, 0, 1, 0, 1, 1]])
-    inputs["verifier_last_hidden_states"] = torch.randn(1, 6, 16)
-    inputs["loss_config"] = resolve_loss_config("kl_div", "eager")
-    # Only token 2 is supervised. For step >= 1 its source is in document 0.
-    _, first_step, _ = model(**inputs, ttt_steps=1)
-    _, all_steps, _ = model(**inputs, ttt_steps=3)
-    torch.testing.assert_close(all_steps, first_step)
-    assert all_steps.item() > 0
-    all_steps.backward()
-    gradient = model.embed_tokens.weight.grad
-    if train_embeddings:
-        assert gradient is not None
-        assert torch.isfinite(gradient).all()
-        assert gradient.abs().sum() > 0
-    else:
-        assert gradient is None
-
-
-@pytest.mark.parametrize("algorithm", ["eagle3", "leagle"])
 @pytest.mark.parametrize("reduced", [False, True])
 @pytest.mark.parametrize("loss_fn", ["kl_div", '{"ce": 0.1, "tv": 0.9}'])
 def test_model_logging_preserves_loss_gradients_updates_and_rng(
-    algorithm, reduced, loss_fn, monkeypatch
+    reduced, loss_fn, monkeypatch
 ):
     torch.manual_seed(19)
     torch.set_num_threads(1)
-    model = make_draft(algorithm, reduced)
+    model = make_model(layers=1, loops=2, attention="sdpa", reduced=reduced)
     inputs = batch()
     inputs["loss_mask"] = torch.tensor([[1, 1, 0, 1, 1, 1]])
     inputs["verifier_last_hidden_states"] = torch.randn(1, 6, 16)

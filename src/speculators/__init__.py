@@ -28,42 +28,18 @@ from .config import (
 )
 from .model import SpeculatorModel
 from .models import (
-    DFlash2DraftModel,
-    DFlash2SpeculatorConfig,
-    DFlashDraftModel,
-    DFlashSpeculatorConfig,
     DSparkDraftModel,
     DSparkSpeculatorConfig,
-    Eagle3DraftModel,
-    Eagle3SpeculatorConfig,
     LEagleDraftModel,
     LEagleSpeculatorConfig,
-    MMuseDraftModel,
-    MMuseSpeculatorConfig,
-    MTPDraftModel,
-    MTPSpeculatorConfig,
-    PEagleDraftModel,
-    PEagleSpeculatorConfig,
 )
 from .proposals import TokenProposalConfig
 
 __all__ = [
-    "DFlash2DraftModel",
-    "DFlash2SpeculatorConfig",
-    "DFlashDraftModel",
-    "DFlashSpeculatorConfig",
     "DSparkDraftModel",
     "DSparkSpeculatorConfig",
-    "Eagle3DraftModel",
-    "Eagle3SpeculatorConfig",
     "LEagleDraftModel",
     "LEagleSpeculatorConfig",
-    "MMuseDraftModel",
-    "MMuseSpeculatorConfig",
-    "MTPDraftModel",
-    "MTPSpeculatorConfig",
-    "PEagleDraftModel",
-    "PEagleSpeculatorConfig",
     "SpeculatorModel",
     "SpeculatorModelConfig",
     "SpeculatorsConfig",

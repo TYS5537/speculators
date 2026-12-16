@@ -1,18 +1,18 @@
 # DSpark
 
-DSpark extends [DFlash](dflash.md) with two heads on top of the same block-parallel draft backbone: a low-rank Markov head that biases each draft position by the token before it, and a confidence head that predicts per-position acceptance probability. Pure block-parallel drafting has no dependency between tokens inside a block, so acceptance decays toward the end of the block -- the Markov head restores that dependency, and the confidence signal indicates how far a block is worth verifying. The draft model subclasses DFlash, so the architecture and training pipeline are otherwise unchanged, and it can be paired with any supported verifier. Serving uses vLLM's own `dspark` method (`"method": "dspark"` in `--speculative-config`).
+DSpark uses a block-parallel decoder with two heads. A low-rank Markov head conditions each draft position on its predecessor, and a confidence head predicts the acceptance probability at each position. The internal DFlash backbone supplies the shared attention and block loss implementation. Select `--speculator-type dspark` for training and the `dspark` method for a compatible vLLM server.
 
 ## How It Works
 
 ### Markov Head
 
-The head adds a low-rank logit bias `B = W1 @ W2` to the DFlash logits: `W1` embeds the previous block token (verifier vocabulary) into `markov_rank` dimensions and `W2` projects to the draft vocabulary. Three variants are available:
+The head adds a low-rank logit bias `B = W1 @ W2` to the backbone logits: `W1` embeds the previous block token (verifier vocabulary) into `markov_rank` dimensions and `W2` projects to the draft vocabulary. Three variants are available:
 
 - **`vanilla` (default)**: bias from the previous token alone
 - **`gated`**: bias gated by the backbone hidden state
 - **`rnn`**: recurrent state carried across positions within the block
 
-Setting `--markov-rank 0` disables the head, leaving pure DFlash drafting. It must be paired with `--no-confidence-head-with-markov`, since that option requires a Markov head.
+Setting `--markov-rank 0` disables the head, leaving the block decoder to predict token logits. It must be paired with `--no-confidence-head-with-markov`, since that option requires a Markov head.
 
 ### Confidence Head
 
@@ -20,7 +20,7 @@ A linear head predicts each position's acceptance probability from the backbone 
 
 ### Sample From Anchor
 
-DSpark defaults to `sample_from_anchor: True` -- the anchor and all mask positions predict future tokens, producing `block_size` speculative tokens. See [DFlash](dflash.md#sample-from-anchor) for details.
+DSpark defaults to `sample_from_anchor: True` -- the anchor and all mask positions predict future tokens, producing `block_size` speculative tokens. With `--no-sample-from-anchor`, the anchor supplies the input and the remaining `block_size - 1` positions predict tokens.
 
 ## Key Parameters
 
@@ -32,7 +32,7 @@ DSpark defaults to `sample_from_anchor: True` -- the anchor and all mask positio
 | `--confidence-head-with-markov` | enabled   | Feed the Markov previous-token embedding into the confidence head |
 | `--confidence-head-alpha`       | 1.0       | Weight of the confidence-head BCE term                            |
 
-All DFlash parameters (`--block-size`, `--max-anchors`, `--num-layers`, ...) apply unchanged.
+Set `--block-size` for the proposal budget, `--max-anchors` for the number of training starts per pack, and `--num-layers` for the draft depth.
 
 ## Pretrained Models
 
@@ -59,5 +59,6 @@ DSpark is based on research from DeepSeek: [arXiv Paper](https://arxiv.org/abs/2
 
 ## See Also
 
-- [DFlash](dflash.md) -- The base algorithm DSpark extends
-- [Train a Speculator](../tutorials/train.md) -- Step-by-step training guide (select DSpark, then online, offline, or hybrid)
+- [DSpark with DSV4](../tutorials/dspark_dsv4_bf16.md)
+- [Kimi K3 multi-node deployment](../tutorials/multi_node_training.md#worked-example-kimi-k3)
+- [Train a Speculator](../tutorials/train.md)

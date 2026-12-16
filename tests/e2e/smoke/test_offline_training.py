@@ -42,46 +42,12 @@ MM_MODEL = "Qwen/Qwen3-VL-2B-Instruct"
         (
             TEXT_MODEL,
             "hf:inference-optimization/speculators-ci-datasets:smoke_regen",
-            "eagle3",
+            "leagle",
             [],
             None,
             8192,
         ),
-        (MM_MODEL, "sharegpt4v_coco", "eagle3", [], None, 8192),  # Multimodal
-        (
-            TEXT_MODEL,
-            "hf:inference-optimization/speculators-ci-datasets:smoke_regen",
-            "dflash",
-            ["--block-size", "8", "--max-anchors", "256", "--num-layers", "3"],
-            [1, 13, 25],
-            8192,
-        ),  # DFlash with 3 layers + verifier last layer
-        (
-            TEXT_MODEL,
-            "hf:inference-optimization/speculators-ci-datasets:smoke_regen",
-            "dflash2",
-            ["--block-size", "8", "--max-anchors", "256", "--num-layers", "3"],
-            [1, 13, 25],
-            151936,
-        ),  # DFlash2 with convolution + candidate selector
-        (
-            TEXT_MODEL,
-            "hf:inference-optimization/speculators-ci-datasets:smoke_regen",
-            "peagle",
-            [
-                "--num-layers",
-                "4",
-                "--num-depths",
-                "4",
-                "--down-sample-ratio",
-                "0.7",
-                "--down-sample-ratio-min",
-                "0.2",
-                "--no-norm-before-residual",
-            ],
-            None,
-            8192,
-        ),  # P-EAGLE with parallel multi-token prediction
+        (MM_MODEL, "sharegpt4v_coco", "leagle", [], None, 8192),  # Multimodal
         (
             TEXT_MODEL,
             "hf:inference-optimization/speculators-ci-datasets:smoke_regen",
@@ -163,7 +129,7 @@ def run_offline_e2e(
     max_tokens: int = 50,
     ignore_eos: bool = True,
     acceptance_thresholds: list[float] | None = None,
-    speculator_type: str = "eagle3",
+    speculator_type: str = "leagle",
     extra_train_args: list[str] | None = None,
     target_layer_ids: list[int] | None = None,
     log_freq: int = 1,

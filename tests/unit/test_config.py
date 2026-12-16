@@ -3,7 +3,6 @@ Unit tests for the config module in the Speculators library.
 """
 
 import copy
-import json
 import tempfile
 from pathlib import Path
 from typing import Literal
@@ -11,7 +10,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from pydantic import ValidationError
-from transformers import LlamaConfig, PretrainedConfig
+from transformers import PretrainedConfig, Qwen3Config
 
 from speculators import (
     SpeculatorModelConfig,
@@ -20,7 +19,7 @@ from speculators import (
     VerifierConfig,
     reload_schemas,
 )
-from speculators.models.eagle3 import Eagle3SpeculatorConfig
+from speculators.models.leagle import LEagleSpeculatorConfig
 from speculators.proposals.greedy import GreedyTokenProposalConfig
 
 # ===== TokenProposalConfig Tests =====
@@ -126,7 +125,7 @@ def test_verifier_config_from_verifier_config(mock_pretrained_config):
 def test_verifier_config_from_pretrained_reads_architectures(tmp_path):
     """from_pretrained reads architectures from the verifier's own config.json
     (not from a draft decoder config, which has none)."""
-    LlamaConfig(
+    Qwen3Config(
         hidden_size=32,
         num_hidden_layers=2,
         architectures=["LlamaForCausalLM"],
@@ -141,7 +140,7 @@ def test_verifier_config_from_pretrained_reads_architectures(tmp_path):
 @pytest.mark.smoke
 def test_verifier_config_from_pretrained_defaults_to_empty(tmp_path):
     """A config without an ``architectures`` entry yields an empty list."""
-    LlamaConfig(hidden_size=32, num_hidden_layers=2).save_pretrained(tmp_path)
+    Qwen3Config(hidden_size=32, num_hidden_layers=2).save_pretrained(tmp_path)
 
     config = VerifierConfig.from_pretrained(str(tmp_path))
 
@@ -303,7 +302,7 @@ def test_speculator_model_config_auto_registry():
     classes = SpeculatorModelConfig.registered_classes()
     class_names = [cls.__name__ for cls in classes]
     assert len(class_names) > 0
-    assert "Eagle3SpeculatorConfig" in class_names
+    assert "LEagleSpeculatorConfig" in class_names
 
 
 @pytest.mark.smoke
@@ -434,29 +433,9 @@ def test_speculator_model_config_from_pretrained_hf_hub(sample_speculators_confi
         assert config.test_field == 678
 
 
-@pytest.mark.smoke
-def test_speculator_model_config_from_pretrained_conversion(sample_speculators_config):
-    # conversion not implemented yet, ensure it raises NotImplementedError
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        tmp_path = Path(tmp_dir) / "config.json"
-        config_data = {
-            "speculators_config": sample_speculators_config.model_dump(),
-            "test_field": 678,
-        }
-        with tmp_path.open("w") as f:
-            json.dump(config_data, f)
+# ===== LEagleSpeculatorConfig Tests =====
 
-        with pytest.raises(NotImplementedError) as exc_info:
-            SpeculatorModelConfig.from_pretrained(tmp_path, convert_to_speculator=True)
-
-    assert "Loading a non-speculator model config is not supported yet" in str(
-        exc_info.value
-    )
-
-
-# ===== Eagle3SpeculatorConfig Tests =====
-
-TINY_LLAMA_CONFIG = LlamaConfig(
+TINY_QWEN3_CONFIG = Qwen3Config(
     vocab_size=64,
     hidden_size=32,
     intermediate_size=128,
@@ -470,9 +449,9 @@ TINY_LLAMA_CONFIG = LlamaConfig(
 )
 
 
-def _make_eagle3_speculators_config():
+def _make_leagle_speculators_config():
     return SpeculatorsConfig(
-        algorithm="eagle3",
+        algorithm="leagle",
         proposal_methods=[GreedyTokenProposalConfig(speculative_tokens=1)],
         default_proposal_method="greedy",
         verifier=VerifierConfig(
@@ -483,29 +462,28 @@ def _make_eagle3_speculators_config():
 
 
 @pytest.mark.sanity
-def test_eagle3_config_norm_output_roundtrip():
-    original = Eagle3SpeculatorConfig(
-        transformer_layer_config=copy.deepcopy(TINY_LLAMA_CONFIG),
-        draft_vocab_size=32000,
-        norm_before_residual=False,
+def test_leagle_config_norm_output_roundtrip():
+    original = LEagleSpeculatorConfig(
+        transformer_layer_config=copy.deepcopy(TINY_QWEN3_CONFIG),
+        draft_vocab_size=64,
         norm_output=True,
-        speculators_config=_make_eagle3_speculators_config(),
+        speculators_config=_make_leagle_speculators_config(),
     )
 
     config_dict = original.model_dump()
     assert config_dict["norm_output"] is True
 
-    recreated = Eagle3SpeculatorConfig.model_validate(config_dict)
+    recreated = LEagleSpeculatorConfig.model_validate(config_dict)
     assert recreated.norm_output is True
 
 
 @pytest.mark.sanity
-def test_eagle3_config_norm_output_dict_roundtrip():
-    original = Eagle3SpeculatorConfig(
-        transformer_layer_config=copy.deepcopy(TINY_LLAMA_CONFIG),
-        draft_vocab_size=32000,
+def test_leagle_config_norm_output_dict_roundtrip():
+    original = LEagleSpeculatorConfig(
+        transformer_layer_config=copy.deepcopy(TINY_QWEN3_CONFIG),
+        draft_vocab_size=64,
         norm_output=True,
-        speculators_config=_make_eagle3_speculators_config(),
+        speculators_config=_make_leagle_speculators_config(),
     )
 
     config_dict = original.to_dict()
@@ -516,12 +494,12 @@ def test_eagle3_config_norm_output_dict_roundtrip():
 
 
 @pytest.mark.sanity
-def test_eagle3_config_norm_output_pretrained_roundtrip():
-    original = Eagle3SpeculatorConfig(
-        transformer_layer_config=copy.deepcopy(TINY_LLAMA_CONFIG),
-        draft_vocab_size=32000,
+def test_leagle_config_norm_output_pretrained_roundtrip():
+    original = LEagleSpeculatorConfig(
+        transformer_layer_config=copy.deepcopy(TINY_QWEN3_CONFIG),
+        draft_vocab_size=64,
         norm_output=True,
-        speculators_config=_make_eagle3_speculators_config(),
+        speculators_config=_make_leagle_speculators_config(),
     )
 
     with tempfile.TemporaryDirectory() as tmp_dir:
@@ -532,37 +510,10 @@ def test_eagle3_config_norm_output_pretrained_roundtrip():
 
 
 @pytest.mark.sanity
-def test_eagle3_config_norm_output_defaults():
-    config = Eagle3SpeculatorConfig(
-        transformer_layer_config=copy.deepcopy(TINY_LLAMA_CONFIG),
-        speculators_config=_make_eagle3_speculators_config(),
+def test_leagle_config_norm_output_defaults():
+    config = LEagleSpeculatorConfig(
+        draft_vocab_size=64,
+        transformer_layer_config=copy.deepcopy(TINY_QWEN3_CONFIG),
+        speculators_config=_make_leagle_speculators_config(),
     )
-    assert config.norm_output is False
-    assert config.fc_norm is False
-
-
-@pytest.mark.sanity
-def test_eagle3_config_rejects_both_norm_before_fc_and_fc_norm():
-    with pytest.raises(ValidationError, match="mutually exclusive"):
-        Eagle3SpeculatorConfig(
-            transformer_layer_config=copy.deepcopy(TINY_LLAMA_CONFIG),
-            norm_before_fc=True,
-            fc_norm=True,
-            speculators_config=_make_eagle3_speculators_config(),
-        )
-
-
-@pytest.mark.sanity
-def test_eagle3_config_fc_norm_roundtrip():
-    original = Eagle3SpeculatorConfig(
-        transformer_layer_config=copy.deepcopy(TINY_LLAMA_CONFIG),
-        draft_vocab_size=32000,
-        fc_norm=True,
-        speculators_config=_make_eagle3_speculators_config(),
-    )
-
-    config_dict = original.to_dict()
-    assert config_dict["fc_norm"] is True
-
-    reloaded = SpeculatorModelConfig.from_dict(config_dict)
-    assert reloaded.fc_norm is True
+    assert config.norm_output is True

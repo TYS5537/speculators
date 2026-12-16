@@ -1,8 +1,4 @@
-"""Shared attention utilities for speculator models.
-
-This module contains attention functions and utilities shared across different
-speculator architectures (EAGLE3, DFlash, etc.) to avoid code duplication.
-"""
+"""Shared attention utilities for DSpark and LEAGLE."""
 
 from collections.abc import Callable
 
@@ -27,9 +23,6 @@ def flex_attention_forward(
     **_kwargs,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Shared flex attention forward implementation.
-
-    This function is used by both EAGLE3 and DFlash attention mechanisms to avoid
-    code duplication and ensure consistent behavior.
 
     Args:
         module: The attention module (unused but required for interface compatibility).

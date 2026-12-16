@@ -88,8 +88,8 @@ For example, `my_prompts.jsonl` may contain:
 
 ```jsonl
 {"id":"prompt-1","prompt":"Explain speculative decoding."}
-{"id":"prompt-2","messages":[{"role":"system","content":"Be concise."},{"role":"user","content":"What is EAGLE?"}]}
-{"id":"prompt-3","conversations":[{"from":"human","value":"Compare EAGLE and DFlash."}]}
+{"id":"prompt-2","messages":[{"role":"system","content":"Be concise."},{"role":"user","content":"What is LEAGLE?"}]}
+{"id":"prompt-3","conversations":[{"from":"human","value":"Compare LEAGLE and DSpark."}]}
 ```
 
 Run regeneration with:

@@ -29,7 +29,6 @@ __all__ = [
     "purge_newfiles",
     "run_data_generation_offline",
     "run_prepare_data",
-    "run_stitch_mtp",
     "run_training",
     "run_vllm_engine",
     "stop_mooncake_master",
@@ -162,7 +161,10 @@ def launch_vllm_server(
     cmd = [
         VLLM_PYTHON,
         str(SCRIPTS_DIR / "launch_vllm.py"),
+        "train",
         model,
+        "--provenance-dir",
+        str(Path(hidden_states_path).parent),
         "--hidden-states-path",
         str(hidden_states_path),
         "--hidden-states-backend",
@@ -413,7 +415,7 @@ def run_training(
     online: bool = True,
     hidden_states_path: Path | None = None,
     timeout: float | None = None,
-    speculator_type: str = "eagle3",
+    speculator_type: str = "leagle",
     extra_train_args: list[str] | None = None,
     target_layer_ids: list[int] | None = None,
     num_layers: int | None = None,
@@ -481,27 +483,6 @@ def run_training(
         train_cmd, stderr=subprocess.PIPE, text=True, check=False, timeout=timeout
     )
     assert result.returncode == 0, f"train.py failed:\n{result.stderr}"
-
-
-def run_stitch_mtp(
-    finetuned_checkpoint: Path,
-    verifier_path: str,
-    output_path: Path,
-    timeout: float | None = None,
-):
-    cmd = [
-        sys.executable,
-        str(SCRIPTS_DIR / "stitch_mtp.py"),
-        str(finetuned_checkpoint),
-        verifier_path,
-        "--output-path",
-        str(output_path),
-    ]
-    logger.info("Stitching MTP weights: {}", " ".join(cmd))
-    result = subprocess.run(  # noqa: S603
-        cmd, capture_output=True, text=True, check=False, timeout=timeout
-    )
-    assert result.returncode == 0, f"stitch_mtp.py failed:\n{result.stderr}"
 
 
 def run_vllm_engine(

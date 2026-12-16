@@ -1,7 +1,1 @@
-from speculators.models.dflash.config import DFlashSpeculatorConfig
-from speculators.models.dflash.core import DFlashDraftModel
-
-__all__ = [
-    "DFlashDraftModel",
-    "DFlashSpeculatorConfig",
-]
+"""Internal decoder components shared by DSpark and LEAGLE."""
