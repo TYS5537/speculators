@@ -94,6 +94,7 @@ def api(monkeypatch):
             "ArrowDataset",
             "_ValidatedHiddenStates",
             "_has_multimodal_content",
+            "_split_teacher",
             "build_client_item",
         },
         namespace,

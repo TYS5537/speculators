@@ -34,6 +34,7 @@ from speculators.models.leagle.sparse_candidates import SparseCandidateLogits
 from speculators.models.leagle.svd_head import SVDCandidateHead
 from speculators.models.leagle.training import sample_training_anchors
 from speculators.models.metrics import resolve_training_loss
+from speculators.models.sparse_teacher import SparseTeacher
 from speculators.models.utils import (
     flatten_rope_parameters,
     resolve_target_layer_ids,
@@ -688,6 +689,7 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
         )
         chunked_head = (
             self.candidate_head_only
+            or isinstance(verifier_last_hidden_states, SparseTeacher)
             or leagle_chunked_loss
             or leagle_teacher_cache
             or leagle_masked_head

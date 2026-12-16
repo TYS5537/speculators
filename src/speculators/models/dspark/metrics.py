@@ -20,6 +20,7 @@ from torch.nn.functional import (
     softmax,
 )
 
+from speculators.losses.utils import reduce_masked_loss
 from speculators.models.metrics import (
     LossConfig,
     compound_loss,
@@ -29,6 +30,7 @@ from speculators.models.metrics import (
     position_weights,
     select_metric_schema,
 )
+from speculators.models.sparse_teacher import SparseTeacher, SparseTerms
 
 __all__ = [
     "compute_metrics",
@@ -76,7 +78,7 @@ def _masked_weighted_mean(
 
 def _first_error_focal_loss(
     logits: torch.Tensor,
-    targets: torch.Tensor,
+    targets: torch.Tensor | SparseTeacher,
     loss_mask: torch.Tensor,
     block_size: int,
     weights: torch.Tensor,
@@ -84,7 +86,11 @@ def _first_error_focal_loss(
 ) -> torch.Tensor:
     """CE at each block's first greedy mismatch (chain breaker)."""
     pred_ids = torch.argmax(logits, dim=-1)
-    target_ids = torch.argmax(targets, dim=-1)
+    target_ids = (
+        targets.target_ids
+        if isinstance(targets, SparseTeacher)
+        else torch.argmax(targets, dim=-1)
+    )
     vocab = logits.shape[-1]
     ce = cross_entropy(
         logits.reshape(-1, vocab),
@@ -113,6 +119,35 @@ def _accept_length(
 ) -> torch.Tensor:
     prefix = (probs * draft_mask).cumprod(dim=-1)
     return prefix.sum(dim=-1) + 1.0
+
+
+def _sparse_loss(
+    values: SparseTerms,
+    loss_mask: torch.Tensor,
+    pos_idx: torch.Tensor,
+    loss_config: LossConfig,
+    decay_fn: Callable,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Apply the same masking, position decay and term logging as compound_loss."""
+    terms = {"ce": values.ce, "tv": 1.0 - values.overlap}
+    total = loss_mask.new_zeros((), dtype=torch.float32)
+    logged = {}
+    for name, (_, weight) in loss_config.items():
+        term = reduce_masked_loss(terms[name], loss_mask, pos_idx, decay_fn)
+        if len(loss_config) > 1:
+            logged[f"{name}_loss"] = term.detach()
+        total = total + weight * term
+    return total, logged
+
+
+def _diagnostic_overlap(
+    logits: torch.Tensor,
+    target_p: torch.Tensor | SparseTeacher,
+    loss_config: LossConfig,
+) -> torch.Tensor:
+    if isinstance(target_p, SparseTeacher):
+        return target_p.evaluate(logits, loss_config).overlap
+    return torch.minimum(softmax(logits.float(), dim=-1), target_p).sum(-1)
 
 
 def _change_outcome_metrics(
@@ -152,7 +187,7 @@ def _change_outcome_metrics(
 
 def compute_metrics(  # noqa: C901
     logits: torch.Tensor,  # [1, T, draft_vocab_size]
-    targets: torch.Tensor,  # [1, T, draft_vocab_size]
+    targets: torch.Tensor | SparseTeacher,
     confidence_logits: torch.Tensor | None,  # [1, T] or None
     loss_mask: torch.Tensor,  # [1, T]
     block_size: int,
@@ -189,7 +224,10 @@ def compute_metrics(  # noqa: C901
         raise ValueError(
             "Full target normalizer and argmax IDs must be provided together"
         )
-    if (
+    if isinstance(targets, SparseTeacher):
+        if target_log_normalizer is not None or proposal_candidate_ids is not None:
+            raise ValueError("Top-K teacher requires full-vocabulary draft proposals")
+    elif (
         target_log_normalizer is not None
         and target_argmax_ids is not None
         and (
@@ -210,56 +248,65 @@ def compute_metrics(  # noqa: C901
         if proposal_candidate_ids.shape[:-1] != logits.shape[:-1]:
             raise ValueError("Proposal candidates must align with draft positions")
 
-    # Analytical overlap (also SSAL score); needed for confidence / accept metrics.
+    # Only the main loss differentiates through the sparse overlap. The
+    # confidence head and all acceptance diagnostics use detached values.
+    target_p: torch.Tensor | SparseTeacher
+    if isinstance(targets, SparseTeacher):
+        sparse = targets.evaluate(logits, loss_config)
+        target_p = targets
+        accept_rate = sparse.overlap.detach()
+        target_ids = sparse.ids
+        pred_ids = logits.argmax(dim=-1)
+    else:
+        with torch.no_grad():
+            target_p = (
+                softmax(targets.float(), dim=-1)
+                if target_log_normalizer is None
+                else torch.exp(
+                    targets.float() - target_log_normalizer.float().unsqueeze(-1)
+                )
+            )
+            target_ids = (
+                torch.argmax(targets, dim=-1)
+                if target_argmax_ids is None
+                else target_argmax_ids
+            )
+            if proposal_candidate_ids is not None:
+                if proposal_candidate_logits is None:
+                    raise RuntimeError("Proposal candidate logits are missing")
+                draft_p = softmax(proposal_candidate_logits.float(), dim=-1)
+                candidate_target_p = target_p.gather(-1, proposal_candidate_ids)
+                accept_rate = torch.minimum(draft_p, candidate_target_p).sum(dim=-1)
+                del candidate_target_p
+                selected = proposal_candidate_logits.argmax(dim=-1, keepdim=True)
+                pred_ids = proposal_candidate_ids.gather(-1, selected).squeeze(-1)
+            else:
+                draft_p = softmax(logits.float(), dim=-1)
+                accept_rate = (
+                    (1.0 - tv_loss_fn(logits, targets)).clamp(0.0, 1.0)
+                    if tv_loss_fn is not None and target_log_normalizer is None
+                    else torch.minimum(draft_p, target_p).sum(dim=-1)
+                )
+                pred_ids = torch.argmax(logits, dim=-1)
+            del draft_p
+
     with torch.no_grad():
-        target_p = (
-            softmax(targets.float(), dim=-1)
-            if target_log_normalizer is None
-            else torch.exp(
-                targets.float() - target_log_normalizer.float().unsqueeze(-1)
-            )
-        )
-        target_ids = (
-            torch.argmax(targets, dim=-1)
-            if target_argmax_ids is None
-            else target_argmax_ids
-        )
-        if proposal_candidate_ids is not None:
-            if proposal_candidate_logits is None:
-                raise RuntimeError("Proposal candidate logits are missing")
-            draft_p = softmax(proposal_candidate_logits.float(), dim=-1)
-            candidate_target_p = target_p.gather(-1, proposal_candidate_ids)
-            accept_rate = torch.minimum(draft_p, candidate_target_p).sum(dim=-1)
-            del candidate_target_p
-            selected = proposal_candidate_logits.argmax(dim=-1, keepdim=True)
-            pred_ids = proposal_candidate_ids.gather(-1, selected).squeeze(-1)
-        else:
-            draft_p = softmax(logits.float(), dim=-1)
-            accept_rate = (
-                (1.0 - tv_loss_fn(logits, targets)).clamp(0.0, 1.0)
-                if tv_loss_fn is not None and target_log_normalizer is None
-                else torch.minimum(draft_p, target_p).sum(dim=-1)
-            )
-            pred_ids = torch.argmax(logits, dim=-1)
-        del draft_p
         rollout_accept_rate = None
         if rollout_logits is not None:
             if rollout_logits.shape != logits.shape:
                 raise ValueError("rollout_logits and logits must have the same shape")
-            rollout_p = softmax(rollout_logits.float(), dim=-1)
-            rollout_accept_rate = torch.minimum(rollout_p, target_p).sum(dim=-1)
-            del rollout_p
+            rollout_accept_rate = _diagnostic_overlap(
+                rollout_logits, target_p, loss_config
+            )
         collaboration_base_accept_rate = None
         if collaboration_base_logits is not None:
             if collaboration_base_logits.shape != logits.shape:
                 raise ValueError(
                     "collaboration_base_logits and logits must have the same shape"
                 )
-            collaboration_base_p = softmax(collaboration_base_logits.float(), dim=-1)
-            collaboration_base_accept_rate = torch.minimum(
-                collaboration_base_p, target_p
-            ).sum(dim=-1)
-            del collaboration_base_p
+            collaboration_base_accept_rate = _diagnostic_overlap(
+                collaboration_base_logits, target_p, loss_config
+            )
         # Only optional base diagnostics need these full-vocabulary probabilities
         # after this point. Do not retain them while building the loss graph.
         if base_logits is None:
@@ -292,7 +339,11 @@ def compute_metrics(  # noqa: C901
             with torch.no_grad():
                 # CAT weights the unchanged conditional KD target; unlike SSAL,
                 # it does not model the actual speculative acceptance rate.
-                adaptive_scores = softmax(targets.float(), dim=-1).amax(dim=-1)
+                adaptive_scores = (
+                    targets.probs[targets.offsets[:-1]].view_as(loss_mask)
+                    if isinstance(targets, SparseTeacher)
+                    else softmax(targets.float(), dim=-1).amax(dim=-1)
+                )
         draft_weights = position_weights(
             pos_idx.to(logits.dtype),
             block_size=block_size,
@@ -305,8 +356,17 @@ def compute_metrics(  # noqa: C901
         )
         decay_fn = lambda _pos, **_kw: draft_weights  # noqa: E731
 
-    final_draft_loss, term_losses = compound_loss(
-        logits, targets, loss_mask, pos_idx, loss_config=loss_config, decay_fn=decay_fn
+    final_draft_loss, term_losses = (
+        _sparse_loss(sparse, loss_mask, pos_idx, loss_config, decay_fn)
+        if isinstance(targets, SparseTeacher)
+        else compound_loss(
+            logits,
+            targets,
+            loss_mask,
+            pos_idx,
+            loss_config=loss_config,
+            decay_fn=decay_fn,
+        )
     )
     final_objective = final_draft_loss
 
@@ -330,14 +390,25 @@ def compute_metrics(  # noqa: C901
     base_loss = None
     if base_logits is not None:
         with torch.no_grad():
-            base_loss, _ = compound_loss(
-                base_logits.detach(),
-                targets,
-                loss_mask,
-                pos_idx,
-                loss_config=loss_config,
-                decay_fn=decay_fn,
-            )
+            if isinstance(targets, SparseTeacher):
+                base = targets.evaluate(base_logits, loss_config)
+                base_accept_rate = base.overlap
+                base_loss, _ = _sparse_loss(
+                    base, loss_mask, pos_idx, loss_config, decay_fn
+                )
+            else:
+                base_loss, _ = compound_loss(
+                    base_logits.detach(),
+                    targets,
+                    loss_mask,
+                    pos_idx,
+                    loss_config=loss_config,
+                    decay_fn=decay_fn,
+                )
+                base_accept_rate = _diagnostic_overlap(
+                    base_logits, target_p, loss_config
+                )
+            del target_p
             if first_error_focal_alpha > 0.0:
                 base_fe_loss = _first_error_focal_loss(
                     base_logits.detach(),
@@ -440,9 +511,6 @@ def compute_metrics(  # noqa: C901
         metrics["accept_len_total"] = block_valid.sum().clamp_min(1.0)
 
         if base_logits is not None:
-            base_p = softmax(base_logits.float(), dim=-1)
-            base_accept_rate = torch.minimum(base_p, target_p).sum(dim=-1)
-            del base_p, target_p
             base_accept_blocks = base_accept_rate.view(num_blocks, block_size)
             base_prefix = (base_accept_blocks[:, start_pos:] * draft_mask).cumprod(
                 dim=-1

@@ -733,6 +733,11 @@ def _validate_speczip_producer(codec_path, target_layer_ids, config, vllm_args):
             if codec.get_slice("layout").get_shape() != [2]:
                 raise ValueError(f"Invalid SpecZip layout in {codec_path}")
             slots, width = codec.get_tensor("layout").tolist()
+            teacher_vocab = (
+                codec.get_tensor("teacher_vocab_size").item()
+                if "teacher_vocab_size" in set(codec.keys())
+                else None
+            )
     except SafetensorError as exc:
         raise ValueError(f"Invalid SpecZip codebook at {codec_path}") from exc
     hidden_size = getattr(config, "hidden_size", None)
@@ -751,6 +756,11 @@ def _validate_speczip_producer(codec_path, target_layer_ids, config, vllm_args):
         raise ValueError(
             "SpecZip producer expects BF16 hidden states. Use --dtype bfloat16."
         )
+    if teacher_vocab is not None and teacher_vocab != getattr(
+        config, "vocab_size", None
+    ):
+        raise ValueError("SpecZip Top-K codebook does not match the target vocabulary")
+    return teacher_vocab is not None
 
 
 def _build_train_cmd(args, vllm_args):
@@ -802,12 +812,14 @@ def _build_train_cmd(args, vllm_args):
     backend_cls = _backend_registry[args.hidden_states_backend]
     kv_transfer_config = backend_cls.build_kv_transfer_config(args)
     if getattr(args, "speczip_codec", None) is not None:
-        _validate_speczip_producer(
-            kv_transfer_config["kv_connector_extra_config"]["speczip_codec"],
-            target_layer_ids,
-            config,
-            vllm_args,
-        )
+        extra = kv_transfer_config["kv_connector_extra_config"]
+        if _validate_speczip_producer(
+            extra["speczip_codec"], target_layer_ids, config, vllm_args
+        ):
+            target = Path(args.model).resolve()
+            if not target.is_dir():
+                raise ValueError("Top-K generation requires a local target checkpoint")
+            extra["speczip_teacher_model"] = str(target)
     return _build_extraction_cmd(
         args.model,
         target_layer_ids,

@@ -49,7 +49,7 @@ python scripts/launch_vllm.py train Qwen/Qwen3-4B \
 
 Pass these options before the `--` separator. The device and writer options require `--speczip-codec`.
 
-- **`--speczip-codec PATH`** selects the fitted codebook. The producer reads BF16 auxiliary states followed by the final teacher layer and writes packed responses directly. The codebook controls the auxiliary bit allocation and the teacher format (BF16 or lossy FP8).
+- **`--speczip-codec PATH`** selects the fitted codebook. The producer reads BF16 auxiliary states followed by the final teacher layer and writes packed responses directly. The codebook controls the auxiliary bit allocation and the teacher format (BF16, FP8, or [adaptive Top-K probabilities](../user_guide/hs_compression.md#topk-teacher)). Top-K requires a local target model directory with supported safetensors weights. The producer loads the final RMSNorm and output head from that directory.
 - **`--speczip-device`** selects the projection device. The default `auto` uses the source CUDA or NPU device when available and falls back to CPU for other source devices. Explicit choices are `cpu`, `cuda`, `cuda:N`, `npu` and `npu:N`.
 - **`--speczip-queue-depth`** bounds the number of pending writes. The default is `4`. A full queue stalls new submissions until a writer frees a slot.
 - **`--speczip-workers`** sets the number of writer threads. The default is `1`. Both writer settings must be positive integers. Increasing concurrency can increase memory use.

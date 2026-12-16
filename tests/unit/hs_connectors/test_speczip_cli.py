@@ -90,6 +90,57 @@ def test_fp8_fit_only_and_resume_include_scale_bytes(source, tmp_path, capsys):
         _run(source, dest, "--resume", "--teacher-compression", "bf16")
 
 
+def test_adaptive_teacher_transcode_and_resume(source, tmp_path, capsys):
+    model = tmp_path / "target"
+    model.mkdir()
+    config = {
+        "model_type": "qwen3",
+        "vocab_size": 128,
+        "hidden_size": 16,
+        "rms_norm_eps": 1e-6,
+    }
+    (model / "config.json").write_text(json.dumps(config))
+    save_file(
+        {
+            "model.norm.weight": torch.ones(16).bfloat16(),
+            "lm_head.weight": torch.randn(128, 16).bfloat16(),
+        },
+        model / "model.safetensors",
+    )
+    dest = tmp_path / "topk"
+    options = ["--teacher-compression", "topk", "--teacher-threshold", "0.99"]
+    with pytest.raises(ValueError, match="teacher-model"):
+        _run(source, dest, *options)
+    _run(source, dest, *options, "--teacher-model", str(model))
+    stats = json.loads(capsys.readouterr().out)
+    assert stats["teacher_threshold"] == 0.99
+    assert 1 <= stats["mean_k"] <= stats["max_k"] <= 128
+    assert 0 <= stats["mean_tail_mass"] <= 0.01001
+    assert stats["teacher_bytes"] == (
+        (12 + 8 * stats["mean_k"]) * stats["tokens"] + 8 * stats["files"]
+    )
+    _run(source, dest, "--resume")
+    assert json.loads(capsys.readouterr().out)["skipped"] == 2
+    original = tmp_path / "auxiliary"
+    _run(source, original, "--fit-only")
+    capsys.readouterr()
+    _run(
+        source,
+        dest,
+        "--resume",
+        "--codec",
+        str(original / "speczip.safetensors"),
+        "--teacher-compression",
+        "topk",
+    )
+    assert json.loads(capsys.readouterr().out)["teacher_threshold"] == 0.99
+    with pytest.raises(ValueError, match="teacher-threshold"):
+        _run(source, dest, "--resume", "--teacher-threshold", "0.98")
+    _write_sample(source, 8)
+    _run(source, dest, "--resume", "--teacher-model", str(model))
+    assert json.loads(capsys.readouterr().out)["files"] == 3
+
+
 def test_reuse_codec_with_teacher_override(source, tmp_path, capsys):
     original, dest = tmp_path / "raw", tmp_path / "fp8"
     _run(source, original, "--fit-only")

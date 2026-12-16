@@ -23,6 +23,7 @@ from transformers import (
 )
 
 from speculators.model import SpeculatorModel
+from speculators.models.sparse_teacher import SparseTeacher
 from speculators.train.checkpointer import (
     BaseCheckpointer,
     DistributedCheckpointer,
@@ -877,7 +878,7 @@ class Trainer:
             error_records = batch.pop("error_records", 0)
             gpu_batch = {
                 k: v.to(self.local_rank, non_blocking=True)
-                if isinstance(v, torch.Tensor)
+                if isinstance(v, (torch.Tensor, SparseTeacher))
                 else v
                 for k, v in batch.items()
             }
@@ -985,7 +986,7 @@ class Trainer:
             batch.pop("error_records", None)
             gpu_batch = {
                 k: v.to(self.local_rank, non_blocking=True)
-                if isinstance(v, torch.Tensor)
+                if isinstance(v, (torch.Tensor, SparseTeacher))
                 else v
                 for k, v in batch.items()
             }

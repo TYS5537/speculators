@@ -22,6 +22,18 @@ if [[ ! -d "$DATA_PATH" ]]; then
     echo "Missing preprocessed dataset: $DATA_PATH" >&2
     exit 2
 fi
+case "${TEACHER_COMPRESSION:-bf16}" in
+    topk)
+        TEACHER_ARGS=(--teacher-model "${MODEL:-../../Qwen3-4B}"
+            --teacher-threshold "${TEACHER_THRESHOLD:-0.999}") ;;
+    bf16|fp8)
+        TEACHER_ARGS=()
+        if [[ -n "${TEACHER_THRESHOLD:-}" ]]; then
+            echo "TEACHER_THRESHOLD requires TEACHER_COMPRESSION=topk" >&2
+            exit 2
+        fi ;;
+    *) echo "TEACHER_COMPRESSION must be bf16, fp8 or topk" >&2; exit 2 ;;
+esac
 
 CLIENT=(--generate-offline-data --preprocessed-data "$DATA_PATH"
     --concurrency "$CONCURRENCY" --validate-outputs --fail-on-error)
@@ -35,9 +47,21 @@ if [[ -z "${SPECZIP_CODEC:-}" && ! -f "$CODEC" ]]; then
     SPECZIP_CODEC="" bash "$SERVER" "${CLIENT[@]}" --output "$CALIBRATION_DIR" --max-samples 256
     "${PYTHON:-python}" scripts/speczip.py --fit-only \
         --input-dir "$CALIBRATION_DIR" --output-dir "$SPECZIP_CACHE" \
-        --ratio "${SPECZIP_RATIO:-16}" --teacher-compression "${TEACHER_COMPRESSION:-bf16}"
+        --ratio "${SPECZIP_RATIO:-16}" --teacher-compression "${TEACHER_COMPRESSION:-bf16}" \
+        "${TEACHER_ARGS[@]}"
 else
     echo "Using existing codebook settings: $CODEC"
+    if [[ -n "${TEACHER_COMPRESSION:-}" && -f "$CODEC" ]]; then
+        "${PYTHON:-python}" - "$CODEC" "$TEACHER_COMPRESSION" "${TEACHER_THRESHOLD:-}" <<'PY'
+import sys
+from hs_connectors.speczip import SpecZipCodec
+
+path, mode, threshold = sys.argv[1:]
+codec = SpecZipCodec.load(path)
+if codec.teacher_compression != mode or (threshold and float(threshold) != codec.teacher_threshold):
+    sys.exit("Teacher settings conflict with the existing codebook. Select a new SPECZIP_CACHE.")
+PY
+    fi
 fi
 
 export SPECZIP_CODEC="$CODEC"

@@ -1,14 +1,15 @@
 """SpecZip PCA-RWF for a shared cache of auxiliary hidden states.
 
-Escaped auxiliary rows remain in BF16. The teacher is independent of PCA
-and can optionally use per-token FP8. See Appendix A of https://arxiv.org/abs/2611.35534
-for the auxiliary bit budget and scalar quantizer.
+Escaped auxiliary rows remain in BF16. The teacher is independent of PCA and
+can store BF16 or FP8 hidden states, or an adaptive top-k distribution.
+See Appendix A of https://arxiv.org/abs/2611.35534 for the auxiliary bit budget.
 """
 
 from __future__ import annotations
 
 import hashlib
 import math
+from bisect import bisect_right
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -23,11 +24,19 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     BatchSource = Callable[[], Iterable[torch.Tensor]]
+    TeacherProjector = Callable[[torch.Tensor, float], dict[str, torch.Tensor]]
 
-# Keep the original BF16 codebook tensors and SHA-256 fingerprint unchanged.
-_BF16_VERSION = 1
-_FP8_VERSION = 2
+# Keep the original BF16 and FP8 codebooks and SHA-256 fingerprints unchanged.
+_TEACHER_VERSIONS = {"bf16": 1, "fp8": 2, "topk": 3}
 _TEACHER_SCALES = "speczip_teacher_scales"
+_TOPK_FIELDS = (
+    "speczip_teacher_offsets",
+    "speczip_teacher_ids",
+    "speczip_teacher_probs",
+    "speczip_teacher_tail",
+)
+_MASS_TOLERANCE = 1e-5
+_VALIDATION_ENTRIES = 1 << 19
 _ROWS = 256
 _SINK_COORDS = 8
 _MAX_BITS = 8
@@ -44,7 +53,17 @@ def _teacher_dtype(compression: str) -> torch.dtype:
         if not hasattr(torch, "float8_e4m3fn"):
             raise RuntimeError("SpecZip FP8 teachers require torch.float8_e4m3fn")
         return torch.float8_e4m3fn
-    raise ValueError("teacher_compression must be 'bf16' or 'fp8'")
+    raise ValueError("teacher_compression must be 'bf16', 'fp8' or 'topk'")
+
+
+def _check_teacher_options(compression: str, threshold: float, vocab: int) -> None:
+    if compression != "topk":
+        _teacher_dtype(compression)
+        return
+    if not 0 < threshold <= 1:
+        raise ValueError("teacher_threshold must be in (0, 1]")
+    if type(vocab) is not int or not 0 < vocab <= torch.iinfo(torch.int32).max:
+        raise ValueError("topk requires a positive int32 teacher_vocab_size")
 
 
 def _check_hs(hs: torch.Tensor, layout: tuple[int, int] | None) -> None:
@@ -160,11 +179,88 @@ def _tokens(sample: dict[str, torch.Tensor]) -> torch.Tensor:
     return tokens.cpu().contiguous()
 
 
+def _tensor(
+    sample: dict[str, torch.Tensor],
+    key: str,
+    shape: tuple[int, ...],
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    value = sample.get(key)
+    if (
+        not isinstance(value, torch.Tensor)
+        or value.shape != shape
+        or value.dtype != dtype
+        or value.device.type != "cpu"
+    ):
+        raise ValueError(f"Invalid {key}, expected {shape} and {dtype} on CPU")
+    return value
+
+
+def _check_topk(
+    sample: dict[str, torch.Tensor], length: int, vocab: int, threshold: float
+) -> None:
+    """Validate the original normalized sparse distribution, including its tail."""
+    offsets = _tensor(sample, "speczip_teacher_offsets", (length + 1,), torch.long)
+    entries = int(offsets[-1])
+    ids = _tensor(sample, "speczip_teacher_ids", (entries,), torch.int32)
+    probs = _tensor(sample, "speczip_teacher_probs", (entries,), torch.float32)
+    tail = _tensor(sample, "speczip_teacher_tail", (length,), torch.float32)
+    sizes = offsets.diff()
+    if offsets[0] != 0 or (sizes < 1).any() or (sizes > vocab).any():
+        raise ValueError("Invalid topk teacher offsets")
+    if not ((tail >= 0) & (tail <= 1)).all():
+        raise ValueError("Invalid topk teacher tail probabilities")
+
+    # Batch by retained entries so one diffuse row doesn't force tiny batches
+    # for all other rows. Also bound (row, token ID) keys to signed int32.
+    max_rows = torch.iinfo(torch.int32).max // vocab
+    bounds = offsets.tolist()
+    start = 0
+    while start < length:
+        end = bisect_right(bounds, bounds[start] + _VALIDATION_ENTRIES) - 1
+        stop = max(start + 1, min(end, start + max_rows))
+        part = slice(bounds[start], bounds[stop])
+        _check_topk_rows(
+            ids[part],
+            probs[part],
+            tail[start:stop],
+            sizes[start:stop],
+            vocab,
+            threshold,
+        )
+        start = stop
+
+
+def _check_topk_rows(ids, probs, tail, sizes, vocab, threshold):
+    if (ids < 0).any() or (ids >= vocab).any():
+        raise ValueError("Invalid topk teacher vocabulary IDs")
+    if not ((probs >= 0) & (probs <= 1)).all():
+        raise ValueError("Invalid topk teacher probabilities")
+    row = torch.repeat_interleave(sizes.int(), output_size=ids.numel())
+    if ((row[1:] == row[:-1]) & (probs[1:] > probs[:-1])).any():
+        raise ValueError("Expected topk teacher probabilities in descending order")
+    # Sort the disposable keys in-place, without a permutation or a second
+    # tensor of unique elements. Input tensors may be read-only mappings.
+    keys = row.mul_(vocab).add_(ids).numpy()
+    keys.sort()
+    if (keys[1:] == keys[:-1]).any():
+        raise ValueError("Duplicate topk teacher vocabulary IDs")
+    mass = torch.segment_reduce(probs.double(), "sum", lengths=sizes)
+    if ((mass + tail - 1).abs() > _MASS_TOLERANCE).any():
+        raise ValueError("Invalid topk teacher probability sum")
+    if (mass < threshold - _MASS_TOLERANCE).any():
+        raise ValueError("Insufficient topk teacher probability coverage")
+    if ((sizes == vocab) & (tail > _MASS_TOLERANCE)).any():
+        raise ValueError("Unexpected topk teacher tail for full vocabulary")
+
+
 def _teacher_chunks(
     sample: dict[str, torch.Tensor],
 ) -> Iterator[tuple[slice, torch.Tensor]]:
     """Apply FP8 scales in FP32 before rounding to BF16 on validation or copy."""
-    teacher = sample["speczip_teacher"]
+    teacher = sample.get("speczip_teacher")
+    if teacher is None:
+        return
     scales = sample.get(_TEACHER_SCALES)
     for start in range(0, len(teacher), _ROWS):
         part = slice(start, start + _ROWS)
@@ -187,6 +283,8 @@ class SpecZipCodec:
     threshold: float
     ratio: float
     teacher_compression: str = "bf16"
+    teacher_threshold: float = 0.999
+    teacher_vocab_size: int = 0
     codec_id: torch.Tensor = field(init=False)
     levels: torch.Tensor = field(init=False, repr=False)
     _codes: CodeLayout = field(init=False, repr=False)
@@ -208,9 +306,13 @@ class SpecZipCodec:
         ratio: float = 16.0,
         escape_fraction: float = 0.0012,
         teacher_compression: str = "bf16",
+        teacher_threshold: float = 0.999,
+        teacher_vocab_size: int = 0,
     ) -> SpecZipCodec:
         """Fit on a repeatable source of BF16 [T, taps + teacher, H] batches."""
-        _teacher_dtype(teacher_compression)
+        _check_teacher_options(
+            teacher_compression, teacher_threshold, teacher_vocab_size
+        )
         if not math.isfinite(ratio) or ratio < _MIN_RATIO:
             raise ValueError("SpecZip ratio must be finite and at least 2")
         if not 0 <= escape_fraction < 1:
@@ -254,11 +356,13 @@ class SpecZipCodec:
             threshold,
             ratio,
             teacher_compression,
+            teacher_threshold,
+            teacher_vocab_size,
         )
 
     def _tensors(self) -> dict[str, torch.Tensor]:
-        version = _FP8_VERSION if self.teacher_compression == "fp8" else _BF16_VERSION
-        return {
+        version = _TEACHER_VERSIONS[self.teacher_compression]
+        data = {
             "layout": torch.tensor(self.layout, dtype=torch.long),
             "version": torch.tensor([version], dtype=torch.long),
             "threshold": torch.tensor([self.threshold], dtype=torch.float64),
@@ -269,9 +373,19 @@ class SpecZipCodec:
             "step": self.step,
             "coords": self.coords,
         }
+        if self.teacher_compression == "topk":
+            data["teacher_threshold"] = torch.tensor(
+                [self.teacher_threshold], dtype=torch.float64
+            )
+            data["teacher_vocab_size"] = torch.tensor(
+                [self.teacher_vocab_size], dtype=torch.long
+            )
+        return data
 
     def _validate(self) -> None:
-        _teacher_dtype(self.teacher_compression)
+        _check_teacher_options(
+            self.teacher_compression, self.teacher_threshold, self.teacher_vocab_size
+        )
         slots, width = self.layout
         size = (slots - 1) * width
         k = self.bits.numel()
@@ -314,9 +428,18 @@ class SpecZipCodec:
     def load(cls, path: str | Path) -> SpecZipCodec:
         data = load_file(str(path))
         try:
-            version = data["version"].tolist()
-            if version not in ([_BF16_VERSION], [_FP8_VERSION]):
+            version = _tensor(data, "version", (1,), torch.long).item()
+            mode = next((k for k, v in _TEACHER_VERSIONS.items() if v == version), None)
+            if mode is None:
                 raise ValueError("Unsupported SpecZip codebook version")
+            options = {}
+            if mode == "topk":
+                options["teacher_threshold"] = _tensor(
+                    data, "teacher_threshold", (1,), torch.float64
+                ).item()
+                options["teacher_vocab_size"] = _tensor(
+                    data, "teacher_vocab_size", (1,), torch.long
+                ).item()
             codec = cls(
                 tuple(data["layout"].tolist()),
                 data["mean"],
@@ -326,7 +449,8 @@ class SpecZipCodec:
                 data["coords"],
                 data["threshold"].item(),
                 data["ratio"].item(),
-                teacher_compression="fp8" if version == [_FP8_VERSION] else "bf16",
+                teacher_compression=mode,
+                **options,
             )
             if not torch.equal(codec.codec_id, data["codec_id"]):
                 raise ValueError("SpecZip codebook fingerprint mismatch")
@@ -349,7 +473,30 @@ class SpecZipCodec:
         self.mean, self.basis, self.step, self.levels = self._projection(device)
         return self
 
-    def _encode_teacher(self, teacher: torch.Tensor) -> dict[str, torch.Tensor]:
+    def _encode_teacher(
+        self,
+        teacher: torch.Tensor,
+        teacher_projector: TeacherProjector | None = None,
+    ) -> dict[str, torch.Tensor]:
+        if self.teacher_compression == "topk":
+            if teacher_projector is None:
+                raise ValueError(
+                    "SpecZip topk requires a teacher_projector or a "
+                    "prepacked response from a topk producer"
+                )
+            vocab = self.teacher_vocab_size
+            if (
+                getattr(teacher_projector, "vocab_size", vocab) != vocab
+                or getattr(teacher_projector, "hidden_size", self.layout[1])
+                != self.layout[1]
+            ):
+                raise ValueError("Teacher projector dimensions disagree with the codec")
+            packed = teacher_projector(teacher, self.teacher_threshold)
+            if packed.keys() != set(_TOPK_FIELDS):
+                raise ValueError("Unexpected fields from topk teacher projector")
+            _check_topk(packed, len(teacher), vocab, self.teacher_threshold)
+            return packed
+        teacher = teacher.cpu()
         if self.teacher_compression == "bf16":
             return {
                 "speczip_teacher": teacher.clone(memory_format=torch.contiguous_format)
@@ -370,6 +517,7 @@ class SpecZipCodec:
         sample: dict[str, torch.Tensor],
         *,
         device: str | torch.device | None = None,
+        teacher_projector: TeacherProjector | None = None,
     ) -> dict[str, torch.Tensor]:
         """Pack only ordinary auxiliary rows. The persisted tensors live on CPU."""
         tokens = _tokens(sample)
@@ -419,7 +567,7 @@ class SpecZipCodec:
         return {
             "speczip_id": self.codec_id.clone(),
             "token_ids": tokens.clone(),
-            **self._encode_teacher(hs[:, -1].cpu()),
+            **self._encode_teacher(hs[:, -1], teacher_projector),
             "speczip_codes": torch.cat(codes)
             if codes
             else torch.empty(0, self.row_bytes, dtype=torch.uint8),
@@ -455,6 +603,21 @@ class SpecZipCodec:
         ):
             raise ValueError("Invalid SpecZip escape indices")
         count = len(indices)
+        _tensor(sample, "speczip_codes", (length - count, self.row_bytes), torch.uint8)
+        _tensor(sample, "speczip_rows", (count, self.mean.numel()), torch.bfloat16)
+        if self.teacher_compression == "topk":
+            if "speczip_teacher" in sample or _TEACHER_SCALES in sample:
+                raise ValueError("Unexpected dense teacher in topk SpecZip cache")
+            _check_topk(sample, length, self.teacher_vocab_size, self.teacher_threshold)
+            return
+        if any(key in sample for key in _TOPK_FIELDS):
+            raise ValueError("Unexpected topk teacher in dense SpecZip cache")
+        _tensor(
+            sample,
+            "speczip_teacher",
+            (length, self.layout[1]),
+            _teacher_dtype(self.teacher_compression),
+        )
         if self.teacher_compression == "fp8":
             scales = sample.get(_TEACHER_SCALES)
             if (
@@ -467,22 +630,6 @@ class SpecZipCodec:
                 raise ValueError("Invalid SpecZip FP8 teacher scales")
         elif _TEACHER_SCALES in sample:
             raise ValueError("Unexpected teacher scales in BF16 SpecZip cache")
-        for key, shape, dtype in (
-            ("speczip_codes", (length - count, self.row_bytes), torch.uint8),
-            (
-                "speczip_teacher",
-                (length, self.layout[1]),
-                _teacher_dtype(self.teacher_compression),
-            ),
-            ("speczip_rows", (count, self.mean.numel()), torch.bfloat16),
-        ):
-            value = sample.get(key)
-            if (
-                not isinstance(value, torch.Tensor)
-                or value.shape != shape
-                or value.dtype != dtype
-            ):
-                raise ValueError(f"Invalid {key}, expected {shape} and {dtype}")
 
     @torch.no_grad()
     def prepare_for_cache(
@@ -521,22 +668,32 @@ class SpecZipCodec:
             "speczip_indices": indices[:escaped].clone(),
             "speczip_rows": rows[:escaped].clone(),
             "speczip_codes": codes[: n - escaped].clone(),
-            "speczip_teacher": sample["speczip_teacher"][:n].clone(),
         }
+        if self.teacher_compression == "topk":
+            offsets = sample["speczip_teacher_offsets"][: n + 1]
+            entries = int(offsets[-1])
+            prefix["speczip_teacher_offsets"] = offsets.clone()
+            prefix["speczip_teacher_tail"] = sample["speczip_teacher_tail"][:n].clone()
+            for key in ("speczip_teacher_ids", "speczip_teacher_probs"):
+                prefix[key] = sample[key][:entries].clone()
+            return prefix
+        prefix["speczip_teacher"] = sample["speczip_teacher"][:n].clone()
         if _TEACHER_SCALES in sample:
             prefix[_TEACHER_SCALES] = sample[_TEACHER_SCALES][:n].clone()
         return prefix
 
     @torch.no_grad()
     def decode(self, sample: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-        """Reconstruct the unshifted auxiliary and teacher tensor for either drafter."""
+        """Restore auxiliary taps and either dense teacher HS or sparse supervision."""
         tokens = _tokens(sample)
         self._check_payload(sample, len(tokens))
         indices = sample["speczip_indices"]
-        out = torch.empty(len(tokens), *self.layout, dtype=torch.bfloat16)
+        slots, width = self.layout
+        sparse = self.teacher_compression == "topk"
+        out = torch.empty(len(tokens), slots - int(sparse), width, dtype=torch.bfloat16)
         for part, block in _teacher_chunks(sample):
             out[part, -1] = block
-        aux = out[:, :-1].flatten(1)
+        aux = out[:, : slots - 1].flatten(1)
         aux[indices] = sample["speczip_rows"]
         ordinary = torch.ones(len(tokens), dtype=torch.bool)
         ordinary[indices] = False
@@ -556,4 +713,10 @@ class SpecZipCodec:
             aux[selected] = restored.bfloat16().cpu()
         if not all(torch.isfinite(chunk).all() for chunk in out.split(_ROWS)):
             raise ValueError("Non-finite decoded SpecZip hidden states")
-        return {"token_ids": tokens, "hidden_states": out}
+        decoded = {"token_ids": tokens, "hidden_states": out}
+        if sparse:
+            decoded.update({key: sample[key] for key in _TOPK_FIELDS})
+            decoded["speczip_teacher_vocab_size"] = torch.tensor(
+                self.teacher_vocab_size, dtype=torch.long
+            )
+        return decoded

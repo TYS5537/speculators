@@ -24,6 +24,7 @@ from speculators.models.leagle.shared_loss import normalized_distribution, share
 from speculators.models.leagle.teacher_cache import cached_terms
 from speculators.models.leagle.training import TVOverlapProbe
 from speculators.models.metrics import tv_loss_fused_or_eager
+from speculators.models.sparse_teacher import SparseTeacher, select_teacher
 
 
 def validate_chunked_loss(loss_config):
@@ -59,6 +60,16 @@ def _project_chunk(
     shared_normalization=False,
 ):
     logits = project_output(hidden, weight, down_weight)
+    if isinstance(teacher_hidden, SparseTeacher):
+        result = teacher_hidden.evaluate(logits, loss_config)
+        terms = {"ce": result.ce, "tv": 1 - result.overlap}
+        return (
+            tuple(terms[name] for name in loss_config),
+            logits.argmax(-1) if predict else None,
+            result.ids if metrics else None,
+            result.overlap.detach() if metrics else None,
+            logits.detach() if candidate else None,
+        )
     if shared_normalization:
         if teacher_cache is not None:
             probabilities, target_ids = teacher_cache.get(
@@ -207,7 +218,7 @@ def chunked_training_step(objective, hidden, step, mask, rows):
         )
         arguments = (
             hidden[:, start:end],
-            objective.targets[:, teacher_rows],
+            select_teacher(objective.targets, teacher_rows),
             objective.draft_weight,
             objective.teacher_weight,
             objective.down_weight,

@@ -16,7 +16,9 @@ from typing import Any
 
 import pytest
 import torch
+from datasets import Dataset
 from hs_connectors.speczip import SpecZipCodec
+from hs_connectors.topk_projection import TopKProjector
 from safetensors import safe_open
 from safetensors.torch import save_file
 from transformers import Qwen3ForCausalLM
@@ -28,6 +30,8 @@ from speculators import SpeculatorModel, SpeculatorModelConfig
 from speculators.losses import resolve_loss_config
 from speculators.losses.eager import tv_loss
 from speculators.models.eagle3.data import shift_batch
+from speculators.models.sparse_teacher import SparseTeacher
+from speculators.train import data as training_data
 from speculators.train.checkpointer import SingleGPUCheckpointer
 from tests.conftest import requires_cuda
 from tests.integration.conftest import (
@@ -167,7 +171,7 @@ def _greedy_draft(model, target, ids, states):
 
 
 @pytest.mark.parametrize("spec", ALL_SPECS)
-@pytest.mark.parametrize("teacher_compression", ["bf16", "fp8"])
+@pytest.mark.parametrize("teacher_compression", ["bf16", "fp8", "topk"])
 def test_speczip_training_step_cpu(spec, teacher_compression, tmp_path, monkeypatch):
     """Train with packed HS, discard the cache, reload and draft from raw HS."""
     monkeypatch.chdir(tmp_path)
@@ -176,23 +180,52 @@ def test_speczip_training_step_cpu(spec, teacher_compression, tmp_path, monkeypa
     data = torch.randn(
         512, HIDDEN_MULTIPLIER + 1, HIDDEN_SIZE, dtype=torch.bfloat16, generator=rng
     )
+    target = Qwen3ForCausalLM(copy.deepcopy(TINY_QWEN3_CONFIG)).bfloat16().eval()
+    target.save_pretrained(tmp_path / "target")
+    sparse = teacher_compression == "topk"
+    projector = TopKProjector.from_pretrained(tmp_path / "target") if sparse else None
     codec = SpecZipCodec.fit(
-        lambda: [data[:400]], ratio=16, teacher_compression=teacher_compression
+        lambda: [data[:400]],
+        ratio=16,
+        teacher_compression=teacher_compression,
+        teacher_vocab_size=VOCAB_SIZE if sparse else 0,
     )
     sample = _make_samples([48])[0]
     raw = {"token_ids": sample["input_ids"], "hidden_states": data[400:448]}
     with TemporaryDirectory(dir=tmp_path) as folder:
         cache = Path(folder)
         codec.save(cache / "speczip.safetensors")
-        save_file(codec.encode(raw), cache / "hs_0.safetensors")
-        restored = SpecZipTransfer(cache).get_cached(0)["hidden_states"]
-    del codec
-    assert restored.dtype == torch.bfloat16
-    assert torch.equal(restored[:, -1], raw["hidden_states"][:, -1]) == (
-        teacher_compression == "bf16"
-    )
-    sample["hidden_states"] = restored[:, :-1].flatten(1)
-    sample["verifier_last_hidden_states"] = restored[:, -1]
+        save_file(
+            codec.encode(raw, teacher_projector=projector), cache / "hs_0.safetensors"
+        )
+        rows = Dataset.from_dict(
+            {
+                "input_ids": [sample["input_ids"].tolist()],
+                "loss_mask": [sample["loss_mask"].tolist()],
+                "seq_len": [48],
+            }
+        ).with_format("torch")
+        monkeypatch.setattr(training_data, "load_from_disk", lambda _: rows)
+        sample = training_data.ArrowDataset(
+            max_len=48,
+            datapath=tmp_path,
+            transfer=SpecZipTransfer(cache),
+            on_missing="raise",
+            pretokenized_text_only=spec.name == "dspark",
+        )[0]
+    del codec, projector
+    assert sample["hidden_states"].dtype == torch.bfloat16
+    assert sample["hidden_states"].shape == (48, HIDDEN_MULTIPLIER * HIDDEN_SIZE)
+    teacher = sample["verifier_last_hidden_states"]
+    if sparse:
+        assert isinstance(teacher, SparseTeacher)
+        with torch.no_grad():
+            ids = target.lm_head(target.model.norm(data[400:448, -1])).argmax(-1)
+        assert torch.equal(teacher.target_ids[0], ids)
+    else:
+        assert torch.equal(teacher, raw["hidden_states"][:, -1]) == (
+            teacher_compression == "bf16"
+        )
     batch = make_batch(
         samples=[sample],
         max_len=48,
@@ -201,8 +234,6 @@ def test_speczip_training_step_cpu(spec, teacher_compression, tmp_path, monkeypa
         device="cpu",
     )
     model = spec.factory(device="cpu", draft_attn_impl="sdpa")
-    target = Qwen3ForCausalLM(copy.deepcopy(TINY_QWEN3_CONFIG)).bfloat16().eval()
-    target.save_pretrained(tmp_path / "target")
     model.config.speculators_config.verifier.name_or_path = "./target"
     model._load_verifier_weights(overwrite_embed_tokens=True, overwrite_lm_head=True)
     optimizer = torch.optim.SGD(model.parameters(), lr=0.01)

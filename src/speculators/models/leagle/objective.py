@@ -21,6 +21,7 @@ from speculators.models.leagle.output_head import training_output_weights
 from speculators.models.leagle.shared_loss import CandidateTeacher
 from speculators.models.leagle.teacher_cache import TeacherCache, validate_teacher_cache
 from speculators.models.leagle.training import TVOverlapProbe, trajectory_targets
+from speculators.models.sparse_teacher import SparseTeacher
 
 
 def select_candidate_positions(mask, stride, step):
@@ -69,10 +70,11 @@ class TrainingObjective:
     ):
         self.model, self.docs, self.decay = model, docs, decay
         self.anchor_indices = anchor_indices
+        sparse = isinstance(teacher_hidden, SparseTeacher)
         # Combining CE/TV adjoints before a low-precision cast changes gradients.
         # Keep native loss kernels in BF16/FP16, including FP32-input autocast.
-        self.shared_normalization = shared_normalization and supports_fp32_head(
-            teacher_hidden
+        self.shared_normalization = (
+            not sparse and shared_normalization and supports_fp32_head(teacher_hidden)
         )
         self.stream_main_loss = stream_main_loss
         self.checkpoint_chunks = checkpoint_chunks
@@ -114,7 +116,7 @@ class TrainingObjective:
         )
         if chunk_size:
             validate_chunked_loss(self.loss_config)
-        if shared_normalization or stream_main_loss:
+        if not sparse and (shared_normalization or stream_main_loss):
             validate_teacher_cache(self.loss_config, teacher_hidden.device)
         if stream_main_loss and (
             self.draft_weight.requires_grad
@@ -124,12 +126,46 @@ class TrainingObjective:
         self.loop_hs_weight = loop_hs_loss_weight
         self.loop_hs = None
         self.compact_target_indices = None
+        self.teacher_cache = None
+        if sparse:
+            # Probabilities are already cached. Project only the draft chunks.
+            self._set_sparse_targets(teacher_hidden, loop_hs_loss)
+            return
+        self._set_dense_targets(
+            teacher_hidden,
+            steps,
+            loop_hs_loss,
+            teacher_cache_mb,
+            cache_supervised,
+            cache_teacher_indices,
+        )
+
+    def _set_sparse_targets(self, teacher, loop_hs_loss):
+        if loop_hs_loss:
+            raise ValueError("LEAGLE loop HS alignment requires a dense teacher")
+        if self.draft_weight.shape[0] != teacher.vocab_size:
+            raise ValueError("Top-K teachers require the full draft vocabulary")
+        if not set(self.loss_config) <= {"ce", "tv"}:
+            raise ValueError("Top-K teachers support only CE and TV losses")
+        self.targets = teacher
+
+    def _set_dense_targets(
+        self,
+        teacher_hidden,
+        steps,
+        loop_hs_loss,
+        teacher_cache_mb,
+        cache_supervised,
+        cache_teacher_indices,
+    ):
+        model, docs = self.model, self.docs
+        anchor_indices, chunk_size = self.anchor_indices, self.chunk_size
         cache_mask = self.valid
         with torch.no_grad():
             self.targets = model.verifier_norm(teacher_hidden)
-            if loop_hs_loss and loop_hs_loss_weight > 0 and model.config.num_loops > 1:
+            if loop_hs_loss and self.loop_hs_weight > 0 and model.config.num_loops > 1:
                 self.loop_hs = LoopHiddenAlignment(
-                    model, self.targets, docs, self.valid, decay, anchor_indices
+                    model, self.targets, docs, self.valid, self.decay, anchor_indices
                 )
             if anchor_indices is not None and (not chunk_size or teacher_cache_mb):
                 # Dense and cached projections only visit the union of sampled spans.
@@ -140,7 +176,6 @@ class TrainingObjective:
                 cache_mask = self.valid[:, unique]
             if not chunk_size:
                 self.targets = model.verifier_lm_head(self.targets)
-        self.teacher_cache = None
         if teacher_cache_mb:
             validate_teacher_cache(self.loss_config, teacher_hidden.device)
             self.teacher_cache = TeacherCache(
@@ -153,10 +188,12 @@ class TrainingObjective:
                 cache_indices=cache_teacher_indices,
             )
         self.target_ids = (
-            self.targets.argmax(-1) if collect and not chunk_size else None
+            self.targets.argmax(-1) if self.collect_metrics and not chunk_size else None
         )
         self.probe = (
-            TVOverlapProbe(self.loss_config) if collect and not chunk_size else None
+            TVOverlapProbe(self.loss_config)
+            if self.collect_metrics and not chunk_size
+            else None
         )
         if self.probe is not None:
             self.loss_config = self.probe.loss_config

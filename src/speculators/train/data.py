@@ -23,6 +23,7 @@ from speculators.data_generation.vllm_client import (
     InvalidResponseError,
     generate_hidden_states,
 )
+from speculators.models.sparse_teacher import SparseTeacher
 from speculators.train.noise_transforms import TransformTensors
 from speculators.train.recovery import (
     RECOVERY_METADATA_KEY,
@@ -226,6 +227,15 @@ class BaseDataset(Dataset):
         return data
 
 
+def _split_teacher(loaded_hs):
+    hidden = loaded_hs["hidden_states"]
+    if "speczip_teacher_offsets" in loaded_hs:
+        # A Top-K sample stores only auxiliary HS. Trim its ragged labels to
+        # the same causal prefix selected during text or multimodal alignment.
+        return hidden, SparseTeacher.from_cache(loaded_hs).narrow(0, len(hidden))
+    return hidden[:, :-1], hidden[:, -1]
+
+
 class ArrowDataset(BaseDataset):
     def __init__(
         self,
@@ -376,7 +386,7 @@ class ArrowDataset(BaseDataset):
         hidden = loaded_hs["hidden_states"]
         length = input_ids.shape[0]
         expected_ndim = 3  # [tokens, auxiliary slots + teacher, hidden width]
-        minimum_slots = 2  # At least one auxiliary slot plus the teacher.
+        minimum_slots = 1 if "speczip_teacher_offsets" in loaded_hs else 2
         if (
             tokens.ndim != 1
             or hidden.ndim != expected_ndim
@@ -399,7 +409,10 @@ class ArrowDataset(BaseDataset):
                 + remedy
             )
         # Views only: leave a longer cached file and its loaded tensors intact.
-        prefix = {"token_ids": tokens[:length], "hidden_states": hidden[:length]}
+        prefix = loaded_hs | {
+            "token_ids": tokens[:length],
+            "hidden_states": hidden[:length],
+        }
         check_hidden_states(prefix, input_ids.tolist())
         return _ValidatedHiddenStates(prefix)
 
@@ -624,14 +637,11 @@ class ArrowDataset(BaseDataset):
             ) from exc
 
         profile_tensors(loaded_hs)
+        hidden, teacher = _split_teacher(loaded_hs)
         return {
-            "hidden_states": loaded_hs["hidden_states"][:, :-1].flatten(
-                1
-            ),  # [seq_len, 3 * hidden_size]
+            "hidden_states": hidden.flatten(1),
             "input_ids": loaded_hs["token_ids"],  # [seq_len]
-            "verifier_last_hidden_states": loaded_hs["hidden_states"][
-                :, -1
-            ],  # [seq_len, hidden_size]
+            "verifier_last_hidden_states": teacher,
             "loss_mask": dataset_item["loss_mask"],  # [seq_len]
         }
 
@@ -771,6 +781,26 @@ class CollateFn:
 
         return new_batch, unavailable, num_dropped
 
+    def _pack_feature(self, key, values):
+        if key == "lengths":
+            return torch.cat(values, dim=0)
+        first = values[0]
+        if isinstance(first, SparseTeacher):
+            return SparseTeacher.pack(values, self.max_len)
+        # One copy per sample, casting dense hidden states during the write.
+        dtype = self.dtype if "hidden_states" in key else first.dtype
+        out = torch.zeros(
+            (self.max_len, *first.shape[1:]), dtype=dtype, device=first.device
+        )
+        offset = 0
+        for tensor in values:
+            num_rows = min(tensor.shape[0], self.max_len - offset)
+            out[offset : offset + num_rows] = tensor[:num_rows]
+            offset += num_rows
+            if offset == self.max_len:
+                break
+        return out.unsqueeze(0)
+
     def __call__(
         self, batch: Sequence[BatchType | SampleUnavailable | None]
     ) -> BatchType:
@@ -795,27 +825,10 @@ class CollateFn:
         else:
             locally_empty = False
 
-        collated_data: BatchType = {}
-        for key in batch[0]:  # type: ignore[union-attr]
-            if key == "lengths":
-                collated_data[key] = torch.cat([b[key] for b in batch], dim=0)  # type: ignore[index]
-                continue
-            # one copy per sample: preallocated buffer, hidden states cast during write
-            first = batch[0][key]  # type: ignore[index]
-            buffer_dtype = dtype if "hidden_states" in key else first.dtype
-            out = torch.zeros(
-                (max_len, *first.shape[1:]), dtype=buffer_dtype, device=first.device
-            )
-            offset = 0
-            for b in batch:
-                tensor = b[key]  # type: ignore[index]
-                num_rows = min(tensor.shape[0], max_len - offset)
-                out[offset : offset + num_rows] = tensor[:num_rows]
-                offset += num_rows
-                if offset == max_len:
-                    break
-            collated_data[key] = out.unsqueeze(0)
-            # shape: [1, max_len, ...]
+        collated_data: BatchType = {
+            key: self._pack_feature(key, [b[key] for b in batch])  # type: ignore[index]
+            for key in batch[0]  # type: ignore[union-attr]
+        }
 
         # Include lengths until while they fit in max_len
         # The last included length is (if necessary) truncated

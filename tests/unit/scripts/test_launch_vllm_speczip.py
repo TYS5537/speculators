@@ -23,7 +23,7 @@ def run_offline_recipe(settings=""):
     return run_shell(
         r"""
 unset VLLM_NPUS VLLM_PORT CONCURRENCY MAX_SAMPLES SPECZIP_CODEC SPECZIP_CACHE
-unset SPECZIP_RATIO TEACHER_COMPRESSION RESUME DRAFT_MODEL
+unset SPECZIP_RATIO TEACHER_COMPRESSION TEACHER_THRESHOLD RESUME DRAFT_MODEL MODEL
 export DATA_PATH="prepared data" PYTHON=mock_python
 mkdir "$DATA_PATH"
 export BASH_ENV="$PWD/stubs"
@@ -103,6 +103,15 @@ def test_offline_recipe_does_not_refit_an_explicit_missing_codec():
     assert "scripts/launch_vllm.py" not in result.stdout
 
 
+def test_offline_recipe_forwards_adaptive_topk_settings():
+    result = run_offline_recipe(
+        'export MODEL="local model" TEACHER_COMPRESSION=topk TEACHER_THRESHOLD=0.997'
+    )
+    assert result.returncode == 0, result.stderr
+    assert "--teacher-compression topk --teacher-model local model" in result.stdout
+    assert "--teacher-threshold 0.997" in result.stdout
+
+
 @pytest.mark.parametrize("recipe", ["leagle_qwen3_4b_700k", "qwen3_4b_bestarch"])
 @pytest.mark.parametrize("mode", ["legacy", "defaults", "device", "overrides"])
 def test_qwen_server_speczip_wrapper(recipe, mode):
@@ -171,7 +180,7 @@ curl() { return 1; }
 @pytest.fixture
 def launch(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
-    config = SimpleNamespace(num_hidden_layers=28, hidden_size=8)
+    config = SimpleNamespace(num_hidden_layers=28, hidden_size=8, vocab_size=128)
     monkeypatch.setattr(
         transformers.AutoConfig,
         "from_pretrained",
@@ -217,6 +226,31 @@ def codebook(tmp_path):
 
 def test_bf16_producer_is_unchanged_without_codebook(launch):
     assert launch() == launch(backend="file")
+
+
+def test_topk_producer_uses_matching_local_model(launch, tmp_path):
+    data = torch.randn(48, 4, 8, dtype=torch.bfloat16)
+    codebook = tmp_path / "speczip.safetensors"
+    for vocab in (128, 64):
+        SpecZipCodec.fit(
+            lambda: [data],
+            ratio=8,
+            teacher_compression="topk",
+            teacher_vocab_size=vocab,
+        ).save(codebook)
+        if vocab == 128:
+            with pytest.raises(ValueError, match="local target"):
+                launch("--speczip-codec", codebook.name)
+            (tmp_path / "target").mkdir()
+            extra = launch("--speczip-codec", codebook.name)[
+                "kv_connector_extra_config"
+            ]
+            assert extra["speczip_teacher_model"] == str(
+                (tmp_path / "target").resolve()
+            )
+        else:
+            with pytest.raises(ValueError, match="vocabulary"):
+                launch("--speczip-codec", codebook.name)
 
 
 def test_packed_producer_defaults_and_absolute_codec_path(launch, tmp_path, codebook):

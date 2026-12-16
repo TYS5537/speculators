@@ -23,6 +23,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.example_hidden_states_connecto
 
 from hs_connectors.cache_io import atomic_publish
 from hs_connectors.speczip import SpecZipCodec
+from hs_connectors.topk_projection import TopKProjector
 
 
 def _projection_device(requested: str, source: torch.device) -> torch.device:
@@ -54,6 +55,8 @@ class SpecZipHiddenStatesConnector(ExampleHiddenStatesConnector):
             )
         extra = self._kv_transfer_config.get_from_extra_config
         self._codec_path = extra("speczip_codec", None)
+        self._teacher_model = extra("speczip_teacher_model", None)
+        self._teacher_projector: TopKProjector | None = None
         self._requested_device = extra("speczip_device", "auto")
         depth = extra("speczip_queue_depth", 4)
         if not self._codec_path or depth < 1 or not self.use_lock:
@@ -79,11 +82,23 @@ class SpecZipHiddenStatesConnector(ExampleHiddenStatesConnector):
         self._copy_device = torch.get_device_module(cache.device)
         with self._source_device():
             self._copy_stream = self._copy_device.Stream()
+        if codec.teacher_compression == "topk":
+            if not self._teacher_model:
+                raise ValueError("Top-K SpecZip requires speczip_teacher_model")
+            projector = TopKProjector.from_pretrained(
+                self._teacher_model, device=self._projection
+            )
+            if (
+                projector.hidden_size != codec.layout[1]
+                or projector.vocab_size != codec.teacher_vocab_size
+            ):
+                raise ValueError("Top-K verifier dimensions do not match SpecZip codec")
+            self._teacher_projector = projector
         if self._projection.type != "cpu":
             module = torch.get_device_module(self._projection)
             with module.device(self._projection):
                 codec.to(self._projection)
-                # All writer streams will read this single immutable basis.
+                # Writer streams share the immutable basis and optional teacher.
                 module.current_stream().synchronize()
         self._codec = codec
 
@@ -158,7 +173,7 @@ class SpecZipHiddenStatesConnector(ExampleHiddenStatesConnector):
         if self._codec is None:
             raise RuntimeError("SpecZip writer was not initialized")
         if self._projection.type == "cpu":
-            return self._codec.encode(sample)
+            return self._codec.encode(sample, teacher_projector=self._teacher_projector)
         module = torch.get_device_module(self._projection)
         with module.device(self._projection):
             if not hasattr(self._streams, "encode"):
@@ -168,7 +183,9 @@ class SpecZipHiddenStatesConnector(ExampleHiddenStatesConnector):
                 states = sample["hidden_states"]
                 if states.device.type != "cpu":
                     states.record_stream(stream)
-                return self._codec.encode(sample)
+                return self._codec.encode(
+                    sample, teacher_projector=self._teacher_projector
+                )
 
     @torch.inference_mode()
     def _write_sample(

@@ -1,6 +1,6 @@
 # LEAGLE 与 DSpark 的 HS 压缩方案
 
-`speczip` 后端已经接入 [LEAGLE](algorithms/leagle.md) 和 [DSpark](algorithms/dspark.md)。辅助层使用 PCA–RWF，最后一层 Teacher HS 默认原样保留 BF16，也可单独使用 FP8 有损量化。两种模式均保留原始 token ID。两个模型可以共用缓存。真实训练的接受长度和吞吐仍需分别测量。
+`speczip` 后端已经接入 [LEAGLE](algorithms/leagle.md) 和 [DSpark](algorithms/dspark.md)。辅助层使用 PCA–RWF，Teacher 默认保留 BF16 HS，也可选择 FP8 量化 HS 或[自适应 Top-K 概率分布](#topk-teacher)。三种模式均保留原始 token ID。两个模型可以共用缓存。真实训练的接受长度和吞吐仍需分别测量。
 
 ## 边生成边压缩，直接写离线缓存
 
@@ -23,7 +23,7 @@ VLLM_NPUS=0,1,2,3 CONCURRENCY=64 MAX_SAMPLES=1024 \
     bash examples/train/leagle_qwen3_4b_700k/generate.sh
 ```
 
-`SPECZIP_RATIO` 和 `TEACHER_COMPRESSION` 只在首次拟合时生效。也可指定 `SPECZIP_CODEC` 复用外部码本。直接运行 `server.sh` 仍默认使用卡 0、1，供在线训练或下面的分步流程使用。
+`SPECZIP_RATIO`、`TEACHER_COMPRESSION` 和 `TEACHER_THRESHOLD` 在首次拟合时写入码本。也可指定 `SPECZIP_CODEC` 复用外部码本。若显式指定的 Teacher 模式或阈值与码本冲突，生成脚本会报错。直接运行 `server.sh` 仍默认使用卡 0、1，供在线训练或下面的分步流程使用。
 
 ## 手动分步生成
 
@@ -113,6 +113,30 @@ python scripts/speczip.py --input-dir ./cache/bf16 --output-dir ./cache/speczip1
 - `--codec` 默认沿用原码本的 Teacher 设置。显式更改模式会生成不同的码本指纹，须使用新的输出目录。`--resume` 不允许更改已有缓存的模式。在线缓存可在 `--fit-only` 时选用相同参数。训练端从码本自动读取模式，继续使用 `--hidden-states-backend speczip`。下方示例中的 `SPECZIP_CACHE` 改为 `./cache/speczip16_fp8` 即可。
 - JSON 输出中的 `teacher_bytes` 和 `teacher_ratio` 已计入缩放值。以宽度 2,560 为例，每个 token 的 Teacher 从 5,120 B 减至 2,564 B。FP8 会改变用于计算损失的监督分布，建议用同一批样本比较 Teacher 的 Top-1 一致率、分布差异和最终接受长度。
 
+<a id="topk-teacher"></a>
+
+### 自适应 Top-K Teacher 分布
+
+建议先在独立目录试跑 256 条。脚本默认的辅助层压缩倍率仍为 16×。保留其余设置，去掉 `MAX_SAMPLES=256` 再运行即可补齐全量缓存。训练时让下方任一训练脚本的 `SPECZIP_CACHE` 指向这个目录即可。
+
+```bash
+SPECZIP_CACHE=./zipped_hs/qwen3_4b_700k_topk MAX_SAMPLES=256 \
+TEACHER_COMPRESSION=topk TEACHER_THRESHOLD=0.999 \
+    bash examples/train/leagle_qwen3_4b_700k/generate.sh
+```
+
+已有原始 BF16 缓存时，也可以直接转码。若复用已有辅助层 PCA，将 `--ratio 16` 换为 `--codec <原码本路径>`。中断后用相同输入和输出目录、`--resume` 和 `--teacher-model` 续跑。手动校准可在首次转码命令中加 `--fit-only`。
+
+```bash
+python scripts/speczip.py --input-dir ./cache/bf16 \
+    --output-dir ./zipped_hs/qwen3_4b_700k_topk --ratio 16 \
+    --teacher-compression topk --teacher-threshold 0.999 --teacher-model ../../Qwen3-4B
+```
+
+- **生成**。使用与提取 HS 一致的本地 Hugging Face safetensors 权重。[投影器](../../hs_connectors/src/hs_connectors/topk_projection.py)读取最终 RMSNorm 和无偏置 LM head。Qwen3-4B 每个写入进程的 BF16 输出权重额外占约 742 MiB，另需分块投影工作区。服务端会从启动模型路径加载权重。在线训练也需要服务端使用匹配的 Top-K 码本，训练端无法将原始 BF16 响应直接转为 Top-K。
+- **存储**。每个 token 取累计概率达到阈值的最小 K，保留原始概率、词表 ID 和剩余概率总和。阈值范围为 `(0, 1]`，默认 `0.999`，设为 `1` 时保留全词表。此模式无法恢复 Teacher HS。每条记录用 FP32 概率和 int32 ID，另有 FP32 尾部概率和 int64 偏移。Teacher 约占 `12 + 8 × mean_k` B/token，另加每个文件 8 B 和文件头。Qwen3-4B 的 BF16 Teacher 为 5,120 B/token，平均 K 达到 639 时 Top-K 已更大。观察生成进度的 `mean_k` 和结束日志中的 `mean_tail_mass` 与每 token 字节数。续跑统计只计新增行。
+- **训练**。[稀疏监督](../../src/speculators/models/sparse_teacher.py)支持全词表 CE 和 TV，包括示例的 0.1 CE + 0.9 TV。CE 保留投影后的原始 argmax。TV 对保留项逐项计算，把其余词合成一项，draft 仍按全词表归一化。合并尾部低估的单位置 TV 至多为该位置的 Teacher 尾部概率，忽略舍入时阈值 0.999 对应上限 0.001。这个界限不约束最终接受长度的变化。需要 Loop HS Loss、KL 或裁剪词表时请选择 BF16 或 FP8。训练得到的 checkpoint 不依赖 Top-K 文件。
+
 ### 用完整缓存训练
 
 两套 Qwen3-4B 示例使用相同的 NPU，分开运行。模型和 Arrow 数据路径须与生成缓存时一致。对 LEAGLE 续训也要传入相同的 `SPECZIP_CACHE`。 如果使用上文离线转码的结果，将 `SPECZIP_CACHE` 改为对应的转码输出目录。
@@ -147,7 +171,7 @@ LEAGLE 也能移除压缩适配器并直接读取原始 HS。其循环推理需�
 
 ### 边训练边缓存
 
-已有校准码本时，在训练 CLI 中使用 `--hidden-states-backend speczip --hidden-states-path ./cache/fit16 --on-missing generate --on-generate cache`。服务端启用同一码本时，训练端直接解码压缩响应。仍使用 `file` 服务或启动 `speczip` 服务时省略 `--speczip-codec`，则 vLLM 写出 BF16 临时文件，训练端负责压缩再解码。两条路径的首次训练均使用解码结果。`--on-generate delete` 会删除生成文件。
+已有校准码本时，在训练 CLI 中使用 `--hidden-states-backend speczip --hidden-states-path ./cache/fit16 --on-missing generate --on-generate cache`。服务端启用同一码本时，训练端直接解码压缩响应。仅 BF16 和 FP8 模式也支持由 `file` 服务或未指定 `--speczip-codec` 的 `speczip` 服务写出 BF16 临时文件，交给训练端压缩再解码。两条路径的首次训练均使用解码结果。`--on-generate delete` 会删除生成文件。
 
 `--resume` 只适用于转码脚本生成的缓存。向压缩目录继续离线生成时，必须传入匹配的 `--speczip-codec`。当前支持 Arrow 数据和共享文件系统，未接入 HTTP、Mooncake、DSV4 专用流程或 `--legacy-data`。
 
@@ -171,7 +195,7 @@ LEAGLE 也能移除压缩适配器并直接读取原始 HS。其循环推理需�
 | Teacher 用途 | [生成监督分布](../../src/speculators/models/leagle/objective.py#L129)，可选 Loop HS Loss，示例默认关闭           | [主干产生监督分布](../../src/speculators/models/dspark/core.py#L198)，再计算块预测及相关损失                 |
 | 重点指标     | 分步准确率、后段接受长度损失、实际块宽                                                                           | 块内各位置接受率、首错位置、置信度校准                                                                       |
 
-**缓存中保留未移位、未采样的逐 token 数据。** 目标模型权重、输入 token、位置与掩码、样本索引映射、层序和编码版本一致时，两个架构可读取同一份缓存。解码后恢复 `token_ids[T]` 与 `hidden_states[T,6,2560]`，再由[训练数据入口](../../src/speculators/train/data.py#L628)分离辅助 HS 和 Teacher。禁止提前固化 LEAGLE 移位、DSpark 锚点或某个模型的 FC 输出。
+**缓存中保留未移位、未采样的逐 token 数据。** 目标模型权重、输入 token、位置与掩码、样本索引映射、层序和编码版本一致时，两个架构可读取同一份缓存。解码后恢复 `token_ids[T]`。BF16 和 FP8 模式恢复 `hidden_states[T,6,2560]`，Top-K 模式恢复 `hidden_states[T,5,2560]` 和变长的逐位置监督分布，再由[训练数据入口](../../src/speculators/train/data.py)对齐。禁止提前固化 LEAGLE 移位、DSpark 锚点或某个模型的 FC 输出。
 
 ## 2. 合并优先级
 
@@ -194,7 +218,7 @@ LEAGLE 也能移除压缩适配器并直接读取原始 HS。其循环推理需�
 
 ## 3. 缓存接入
 
-启用[生成端连接器](../../hs_connectors/src/hs_connectors/speczip_hidden_states_connector.py)后，只有压缩文件经过共享目录。[离线生成入口](../../src/speculators/data_generation/offline_runner.py)直接归档结果，全程无需逆 PCA。已有完整原始缓存可使用[转码脚本](../../scripts/speczip.py)。在线训练由 [SpecZipTransfer](../../hs_connectors/src/hs_connectors/transfer.py) 接收压缩文件，也兼容原始 BF16 响应。
+启用[生成端连接器](../../hs_connectors/src/hs_connectors/speczip_hidden_states_connector.py)后，只有压缩文件经过共享目录。[离线生成入口](../../src/speculators/data_generation/offline_runner.py)直接归档结果，全程无需逆 PCA。已有完整原始缓存可使用[转码脚本](../../scripts/speczip.py)。在线训练由 [SpecZipTransfer](../../hs_connectors/src/hs_connectors/transfer.py) 接收压缩文件，BF16 和 FP8 模式也兼容原始 BF16 响应。
 
 ## 4. 实验与验收
 

@@ -11,6 +11,7 @@ from speculators.models.leagle.chunked_loss import (
     predict_chunks,
     run_loss_chunk,
 )
+from speculators.models.sparse_teacher import select_teacher
 
 
 def masked_training_step(objective, hidden, step, mask, rows):
@@ -52,7 +53,7 @@ def masked_training_step(objective, hidden, step, mask, rows):
         )
         arguments = (
             hidden[:, selected],
-            objective.targets[:, target_indices],
+            select_teacher(objective.targets, target_indices),
             objective.draft_weight,
             objective.teacher_weight,
             objective.down_weight,

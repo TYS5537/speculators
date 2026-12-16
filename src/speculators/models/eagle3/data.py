@@ -1,5 +1,6 @@
 import torch
 
+from speculators.models.sparse_teacher import SparseTeacher
 from speculators.train.data import BatchType
 
 __all__ = ["shift_batch"]
@@ -27,7 +28,11 @@ def shift_batch(batch: BatchType):
 
     input_ids = input_ids[1:]
     hidden_states = hidden_states[:-1]
-    verifier_last_hidden_states = verifier_last_hidden_states[1:]
+    verifier_last_hidden_states = (
+        verifier_last_hidden_states.narrow(1, len(input_ids))
+        if isinstance(verifier_last_hidden_states, SparseTeacher)
+        else verifier_last_hidden_states[1:]
+    )
     loss_mask = loss_mask[1:]
     # Clamp to 0 so the collate_fn fallback empty sample (seq_len=0) doesn't
     # produce a negative length.

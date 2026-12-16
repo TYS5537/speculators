@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 import torch
 from hs_connectors.cache_io import atomic_publish, cache_indices
 from hs_connectors.speczip import SpecZipCodec, tensor_sha256
+from hs_connectors.topk_projection import TopKProjector
 from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 from tqdm import tqdm
@@ -30,12 +31,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--codec", type=Path, help="Reuse a fitted speczip.safetensors")
     parser.add_argument(
         "--teacher-compression",
-        choices=("bf16", "fp8"),
+        choices=("bf16", "fp8", "topk"),
         help=(
-            "Store the final teacher slot in BF16 or lossy per-token FP8. "
+            "Store BF16, per-token FP8 or adaptive Top-K probabilities plus tail. "
             "New fits default to BF16. Reused codecs retain their mode unless "
             "overridden for a fresh output directory."
         ),
+    )
+    parser.add_argument(
+        "--teacher-model",
+        type=Path,
+        help="Local target checkpoint providing the final norm and LM head for topk.",
+    )
+    parser.add_argument(
+        "--teacher-threshold",
+        type=float,
+        help="Minimum retained probability mass for topk (default 0.999).",
     )
     parser.add_argument(
         "--resume",
@@ -66,6 +77,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             parser.error("Omit calibration options when using --resume or --codec")
     if args.calibration_tokens is not None and args.calibration_tokens < 2:  # noqa: PLR2004
         parser.error("--calibration-tokens must be at least 2")
+    if args.teacher_threshold is not None and not 0 < args.teacher_threshold <= 1:
+        parser.error("--teacher-threshold must be in (0, 1]")
     return args
 
 
@@ -94,16 +107,39 @@ def _calibration_batches(
             break
 
 
+def _teacher_options(args, base=None):
+    mode = args.teacher_compression or (base.teacher_compression if base else "bf16")
+    if mode != "topk":
+        if args.teacher_threshold is not None or args.teacher_model is not None:
+            raise ValueError("--teacher-model and --teacher-threshold require topk")
+        return {
+            "teacher_compression": mode,
+            "teacher_vocab_size": 0,
+            "teacher_threshold": 0.999,
+        }
+    if not args.teacher_model:
+        raise ValueError("Top-K encoding requires --teacher-model")
+    config = json.loads(
+        (args.teacher_model / "config.json").read_text(encoding="utf-8")
+    )
+    if (
+        base
+        and base.teacher_compression == "topk"
+        and base.teacher_vocab_size != config["vocab_size"]
+    ):
+        raise ValueError("Teacher model vocabulary does not match the codebook")
+    return {
+        "teacher_compression": mode,
+        "teacher_vocab_size": config["vocab_size"],
+        "teacher_threshold": args.teacher_threshold
+        or (base.teacher_threshold if base else 0.999),
+    }
+
+
 def _prepare_codec(
     args: argparse.Namespace, indices: set[int], path: Path
 ) -> SpecZipCodec:
-    if args.codec:
-        codec = SpecZipCodec.load(args.codec)
-        if (
-            args.teacher_compression
-            and args.teacher_compression != codec.teacher_compression
-        ):
-            codec = replace(codec, teacher_compression=args.teacher_compression)
+    codec = SpecZipCodec.load(args.codec) if args.codec else None
     if args.resume:
         output_codec = SpecZipCodec.load(path)
         if (
@@ -111,10 +147,27 @@ def _prepare_codec(
             and args.teacher_compression != output_codec.teacher_compression
         ):
             raise ValueError("--teacher-compression does not match the output codec")
-        if args.codec and not torch.equal(output_codec.codec_id, codec.codec_id):
+        if args.teacher_threshold is not None and (
+            output_codec.teacher_compression != "topk"
+            or args.teacher_threshold != output_codec.teacher_threshold
+        ):
+            raise ValueError("--teacher-threshold does not match the output codec")
+        if args.teacher_model and output_codec.teacher_compression != "topk":
+            raise ValueError("--teacher-model requires topk")
+        if codec is not None and args.teacher_compression:
+            # Reuse the saved supervision settings when the caller only
+            # repeats the auxiliary codebook and mode, without a threshold.
+            codec = replace(
+                codec,
+                teacher_compression=output_codec.teacher_compression,
+                teacher_threshold=output_codec.teacher_threshold,
+                teacher_vocab_size=output_codec.teacher_vocab_size,
+            )
+        if codec is not None and not torch.equal(output_codec.codec_id, codec.codec_id):
             raise ValueError("--codec does not match the output codec")
         return output_codec
-    if not args.codec:
+    options = _teacher_options(args, codec)
+    if codec is None:
         order = sorted(indices)
         random.Random(0).shuffle(order)
         batches = partial(
@@ -126,11 +179,13 @@ def _prepare_codec(
         codec = SpecZipCodec.fit(
             batches,
             ratio=16.0 if args.ratio is None else args.ratio,
-            teacher_compression=args.teacher_compression or "bf16",
+            **options,
             escape_fraction=0.0012
             if args.escape_fraction is None
             else args.escape_fraction,
         )
+    else:
+        codec = replace(codec, **options)
     with atomic_publish(path) as temporary:
         codec.save(temporary)
     return codec
@@ -159,6 +214,9 @@ def _transcode(
     args: argparse.Namespace, codec: SpecZipCodec, indices: set[int], existing: set[int]
 ) -> dict:
     encoder = None
+    projector = None
+    retained = max_k = 0
+    tail_mass = 0.0
     source_bytes = cache_bytes = plain_aux = packed_aux = tokens = escaped = 0
     plain_teacher = packed_teacher = 0
     # Verify all existing entries before publishing any new files.
@@ -173,7 +231,13 @@ def _transcode(
             # A complete resume only verifies hashes and needs no accelerator.
             if encoder is None:
                 encoder = codec.to(args.device)
-            packed = encoder.encode(sample)
+                if codec.teacher_compression == "topk":
+                    if not args.teacher_model:
+                        raise ValueError("Top-K encoding requires --teacher-model")
+                    projector = TopKProjector.from_pretrained(
+                        args.teacher_model, device=args.device
+                    )
+            packed = encoder.encode(sample, teacher_projector=projector)
             metadata = {
                 "source_sha256": tensor_sha256(sample),
                 "encoded_sha256": tensor_sha256(packed),
@@ -190,9 +254,13 @@ def _transcode(
             for k in ("speczip_codes", "speczip_indices", "speczip_rows")
         )
         plain_teacher += sample["hidden_states"][:, -1].nbytes
-        packed_teacher += packed["speczip_teacher"].nbytes
-        if "speczip_teacher_scales" in packed:
-            packed_teacher += packed["speczip_teacher_scales"].nbytes
+        packed_teacher += sum(
+            v.nbytes for k, v in packed.items() if k.startswith("speczip_teacher")
+        )
+        if codec.teacher_compression == "topk" and len(packed["token_ids"]):
+            retained += packed["speczip_teacher_ids"].numel()
+            max_k = max(max_k, int(packed["speczip_teacher_offsets"].diff().max()))
+            tail_mass += packed["speczip_teacher_tail"].double().sum().item()
     return {
         "files": len(indices),
         "skipped": len(existing),
@@ -203,6 +271,15 @@ def _transcode(
         "auxiliary_ratio": plain_aux / packed_aux if packed_aux else None,
         "teacher_bytes": packed_teacher,
         "teacher_ratio": plain_teacher / packed_teacher if packed_teacher else None,
+        **(
+            {
+                "mean_k": retained / tokens,
+                "max_k": max_k,
+                "mean_tail_mass": tail_mass / tokens,
+            }
+            if codec.teacher_compression == "topk" and tokens
+            else {}
+        ),
         "cache_ratio": source_bytes / cache_bytes,
     }
 
@@ -230,6 +307,9 @@ def main(argv: list[str] | None = None) -> None:
         "dimensions": codec.mean.numel(),
         "kept_directions": codec.bits.numel(),
     }
+    if codec.teacher_compression == "topk":
+        summary["teacher_threshold"] = codec.teacher_threshold
+        summary["teacher_vocab_size"] = codec.teacher_vocab_size
     if not args.fit_only:
         stats = _transcode(args, codec, indices, existing)
         total = stats["cache_bytes"] + path.stat().st_size

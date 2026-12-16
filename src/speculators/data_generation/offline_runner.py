@@ -8,7 +8,7 @@ import os
 import shutil
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 from uuid import uuid4
 
 import openai
@@ -40,6 +40,12 @@ logger = logging.getLogger(__name__)
 
 class _SpecZipError(ValueError):
     """The producer and destination must agree before any more rows are saved."""
+
+
+class _TopKStats(NamedTuple):
+    tokens: int
+    entries: int
+    tail_mass: float
 
 
 class FailureTracker:
@@ -168,7 +174,7 @@ def _validated_payload(
     *,
     legacy: bool,
     codec: SpecZipCodec | None = None,
-) -> dict | None:
+) -> tuple[dict | None, _TopKStats | None]:
     allow_prefix = item.get("messages") is not None if legacy else "messages" in item
     if codec is not None:
         try:
@@ -178,8 +184,16 @@ def _validated_payload(
             )
         except (KeyError, ValueError, RuntimeError, SafetensorError) as exc:
             raise _SpecZipError(f"Invalid SpecZip response at {source}: {exc}") from exc
-        # Returning None releases the full source mapping before publication.
-        return None if prepared is sample else prepared
+        # Keep just three counters for intact responses. Release the complete
+        # mapping before linking the file, without re-opening it for statistics.
+        topk = None
+        if "speczip_teacher_offsets" in prepared:
+            topk = _TopKStats(
+                len(prepared["token_ids"]),
+                prepared["speczip_teacher_ids"].numel(),
+                prepared["speczip_teacher_tail"].sum(dtype=torch.float64).item(),
+            )
+        return (None if prepared is sample else prepared), topk
     loaded = None
     if validate or allow_prefix:
         sample = load_file(source)
@@ -190,7 +204,7 @@ def _validated_payload(
         )
         if legacy and not allow_prefix:
             loaded = None  # Legacy validated text is moved, not reserialized.
-    return loaded
+    return loaded, None
 
 
 def validate_and_publish(
@@ -201,14 +215,13 @@ def validate_and_publish(
     *,
     legacy: bool = False,
     codec: SpecZipCodec | None = None,
-) -> None:
+) -> _TopKStats | None:
     """Validate before publication; keep legacy text artifacts byte-for-byte."""
-    publish_hidden_states(
-        source,
-        target,
-        _validated_payload(source, item, validate, legacy=legacy, codec=codec),
-        codec=codec,
+    payload, topk = _validated_payload(
+        source, item, validate, legacy=legacy, codec=codec
     )
+    publish_hidden_states(source, target, payload, codec=codec)
+    return topk
 
 
 async def worker(
@@ -243,6 +256,7 @@ async def worker(
             queue.task_done()
             continue
         target = hidden_states_output_dir / f"hs_{idx}.safetensors"
+        topk = None
         try:
             async with vllm_semaphore:
                 started = time.perf_counter() if stats is not None else 0
@@ -271,7 +285,7 @@ async def worker(
                         or validate_outputs
                         or item.get("messages") is not None
                     ):
-                        prefix = await asyncio.to_thread(
+                        prefix, topk = await asyncio.to_thread(
                             _validated_payload,
                             source,
                             item,
@@ -285,7 +299,7 @@ async def worker(
                         publish_hidden_states, source, target, prefix, codec=codec
                     )
                 else:
-                    await asyncio.to_thread(
+                    topk = await asyncio.to_thread(
                         validate_and_publish,
                         source,
                         target,
@@ -320,6 +334,10 @@ async def worker(
                 stats["total_vllm_s"] += vllm_s
                 stats["total_wait_s"] += wait_s
                 stats["total_write_s"] += write_s
+                if topk is not None:
+                    stats["tokens"] = stats.get("tokens", 0) + topk.tokens
+                    stats["entries"] = stats.get("entries", 0) + topk.entries
+                    stats["tail_mass"] = stats.get("tail_mass", 0.0) + topk.tail_mass
                 log.debug(
                     "Sample %d: vLLM %.0f ms, lock wait %.0f ms, write %.0f ms",
                     idx,
@@ -339,6 +357,8 @@ async def worker(
 def _update_progress(pbar, stats):
     elapsed = time.perf_counter() - stats["start_time"]
     postfix = {"ok": stats["ok"], "err": stats["errors"]}
+    if stats.get("tokens"):
+        postfix["mean_k"] = f"{stats['entries'] / stats['tokens']:.1f}"
     if elapsed > 0 and stats["ok"] > 0:
         postfix["rps"] = f"{stats['ok'] / elapsed:.1f}"
         postfix["vllm"] = f"{stats['total_vllm_s'] / stats['ok'] * 1000:.0f}ms"
@@ -503,6 +523,14 @@ async def run_generation(args, dataset, *, legacy=False, log=logger):
             stats["total_vllm_s"] / stats["ok"] * 1000,
             stats["total_wait_s"] / stats["ok"] * 1000,
             stats["total_write_s"] / stats["ok"] * 1000,
+        )
+    if stats and stats.get("tokens"):
+        log.info(
+            "Top-K teacher in new rows: mean_k=%.2f, mean_tail_mass=%.6g, "
+            "%.1f bytes/token excluding file headers",
+            stats["entries"] / stats["tokens"],
+            stats["tail_mass"] / stats["tokens"],
+            12 + 8 * (stats["entries"] + stats["ok"]) / stats["tokens"],
         )
     num_saved = len(to_process) - len(skipped_indices)
     log.info(f"Saved {num_saved} new data points to {directory}")

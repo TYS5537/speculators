@@ -12,6 +12,7 @@ from unittest.mock import patch
 import pytest
 import torch
 from hs_connectors.speczip import SpecZipCodec
+from hs_connectors.topk_projection import TopKProjector
 from safetensors.torch import save_file
 
 from speculators.data_generation import offline_runner
@@ -229,6 +230,33 @@ def test_packed_resume_cannot_adopt_incompatible_rows(speczip_cache, failure):
     with pytest.raises(ValueError, match="SpecZip"):
         asyncio.run(offline_runner.run_generation(args, [{}] * 3))
     assert {p.name: p.read_bytes() for p in speczip_cache.iterdir()} == before
+
+
+def test_topk_publication_counts_only_aligned_tokens(tmp_path):
+    hs = torch.randn(128, 3, 4, generator=torch.Generator().manual_seed(1)).bfloat16()
+    codec = SpecZipCodec.fit(
+        lambda: [hs],
+        teacher_compression="topk",
+        teacher_vocab_size=4,
+        teacher_threshold=0.75,
+    )
+    codec.save(tmp_path / "speczip.safetensors")
+    projector = TopKProjector(
+        torch.ones(4, dtype=torch.bfloat16), torch.eye(4, dtype=torch.bfloat16), 1e-6
+    )
+    packed = codec.encode(_payload(), teacher_projector=projector)
+    source = tmp_path / "response.safetensors"
+    save_file(packed, source)
+    stats = offline_runner.validate_and_publish(
+        str(source),
+        tmp_path / "hs_0.safetensors",
+        {"input_ids": [1], "messages": []},
+        False,
+        codec=codec,
+    )
+    assert stats.tokens == 1
+    assert stats.entries == 3
+    assert stats.tail_mass == pytest.approx(0.25)
 
 
 @pytest.mark.parametrize("failure", [None, "copy", "conflict"])

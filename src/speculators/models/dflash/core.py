@@ -1,5 +1,5 @@
 from collections.abc import Sequence
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 import torch
 from torch import nn
@@ -29,6 +29,9 @@ from speculators.models.utils import (
     resolve_target_layer_ids,
     resolve_verifier_norm_class,
 )
+
+if TYPE_CHECKING:
+    from speculators.models.sparse_teacher import SparseTeacher
 
 # Build a sparse block mask without materializing the dense [Q, KV] grid.
 _compiled_create_block_mask = torch.compile(create_block_mask)
@@ -308,7 +311,7 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         hidden_states: torch.Tensor,  # [1, total_seq_len, num_hidden*hidden_size]
         input_ids: torch.Tensor,  # [1, total_seq_len]
         loss_mask: torch.Tensor,  # [1, total_seq_len]
-        verifier_last_hidden_states: torch.Tensor,  # [1, total_seq_len, hidden_size]
+        verifier_last_hidden_states: "torch.Tensor | SparseTeacher",
         document_ids: torch.Tensor,  # [1, total_seq_len]
         position_ids: torch.Tensor | None = None,  # [1, total_seq_len]
         *,
@@ -368,31 +371,45 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
 
         target_log_normalizer = None
         target_argmax_ids = None
+        targets: torch.Tensor | SparseTeacher
         with torch.no_grad():
             target_positions = anchored_block_indices
             if not self.config.sample_from_anchor:
                 target_positions = (target_positions - 1) % total_seq_len
-            verifier_pre_lm_hidden = self.verifier_norm(
-                verifier_last_hidden_states[:, target_positions].to(
-                    self.verifier_norm.weight.dtype
-                )
-            )
-            if self.use_draft_vocab:
-                if self.d2t is None:
-                    raise RuntimeError(
-                        "Pruned target statistics require vocabulary mappings"
-                    )
-                draft_token_ids = self.d2t + torch.arange(
-                    self.draft_vocab_size, device=self.d2t.device
-                )
-                verifier_logits, target_log_normalizer, target_argmax_ids = (
-                    project_target_distribution(
-                        verifier_pre_lm_hidden, self.verifier_lm_head, draft_token_ids
+            if isinstance(verifier_last_hidden_states, torch.Tensor):
+                verifier_pre_lm_hidden = self.verifier_norm(
+                    verifier_last_hidden_states[:, target_positions].to(
+                        self.verifier_norm.weight.dtype
                     )
                 )
+                if self.use_draft_vocab:
+                    if self.d2t is None:
+                        raise RuntimeError(
+                            "Pruned target statistics require vocabulary mappings"
+                        )
+                    draft_token_ids = self.d2t + torch.arange(
+                        self.draft_vocab_size, device=self.d2t.device
+                    )
+                    targets, target_log_normalizer, target_argmax_ids = (
+                        project_target_distribution(
+                            verifier_pre_lm_hidden,
+                            self.verifier_lm_head,
+                            draft_token_ids,
+                        )
+                    )
+                else:
+                    targets = self.verifier_lm_head(verifier_pre_lm_hidden)
             else:
-                verifier_logits = self.verifier_lm_head(verifier_pre_lm_hidden)
-            targets = verifier_logits
+                # The cached teacher already includes normalization and projection.
+                teacher = verifier_last_hidden_states
+                if (
+                    self.use_draft_vocab
+                    or teacher.vocab_size != self.verifier_vocab_size
+                ):
+                    raise ValueError(
+                        "Top-K teacher requires a matching full vocabulary"
+                    )
+                targets = teacher.select(target_positions)
 
         for layer_idx, layer in enumerate(self.layers):
             layer_kwargs = dict(

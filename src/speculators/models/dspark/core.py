@@ -18,6 +18,7 @@ from speculators.models.metrics import (
     resolve_loss_config,
     resolve_training_loss,
 )
+from speculators.models.sparse_teacher import SparseTeacher
 from speculators.models.utils import conditional_torch_compile
 
 _DSPARK_PAPER_LOSS_FN = '{"ce": 0.1, "tv": 0.9}'
@@ -170,7 +171,7 @@ class DSparkDraftModel(DFlashDraftModel):
         hidden_states: torch.Tensor,  # [1, total_seq_len, num_hidden*hidden_size]
         input_ids: torch.Tensor,  # [1, total_seq_len]
         loss_mask: torch.Tensor,  # [1, total_seq_len]
-        verifier_last_hidden_states: torch.Tensor,  # [1, total_seq_len, hidden_size]
+        verifier_last_hidden_states: torch.Tensor | SparseTeacher,
         document_ids: torch.Tensor,  # [1, total_seq_len]
         position_ids: torch.Tensor | None = None,  # [1, total_seq_len]
         loss_config: LossConfig | None = None,
