@@ -3,6 +3,8 @@
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 source "$REPO_ROOT/examples/train/common/ascend_training_env.sh"
 DATA_PATH="${DATA_PATH:-../../datasets/open_perfectblend_qwen3_4b_700k}"
+# LEAGLE expands its token frequency path before calling launch_offline.
+if [[ -n "${RESAMPLED_DIR:-}" ]]; then DATA_PATH="${RESAMPLED_DIR%/}/data"; fi
 TRAIN_NPUS="${TRAIN_NPUS:-0,1,2,3,4,5,6,7}"
 PYTHON="${PYTHON:-python}"
 RESUME="${RESUME:-0}"
@@ -19,54 +21,65 @@ fi
 # Check the prefix once, before allocating any NPUs. Never derive a split
 # from the number of files: a gap must not silently change the validation set.
 check_offline_data() {
-    "$PYTHON" - "$@" <<'PY'
+    "$PYTHON" - "$DRY_RUN" "$@" <<'PY'
 import json
 import os
 import sys
 from pathlib import Path
 
+def read_ready(root):
+    path = root / "ready.json"
+    if not path.is_file():
+        sys.exit("Resampling is incomplete. Finish generation before offline training.")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+preview, algorithm, *args = sys.argv[1:]
+bundle = os.environ.get("RESAMPLED_DIR")
+if preview == "1":
+    print(read_ready(Path(bundle))["max_seq_len"])
+    sys.exit()
+
 from datasets import load_from_disk
 from hs_connectors.cache_io import cache_indices
 from speculators.train.config import TrainConfig
 
-algorithm, *args = sys.argv[1:]
 cfg = TrainConfig.resolve(args).flatten()
 if cfg["speculator_type"] != algorithm:
     sys.exit(f"Expected a {algorithm} checkpoint. Check OUTPUT_DIR.")
 backend = cfg["hidden_states_backend"]
 if cfg["legacy_data"] or not cfg.get("hidden_states_path") or backend not in ("file", "speczip"):
     sys.exit("Expected an Arrow dataset and a local HS cache.")
-cache = Path(cfg["hidden_states_path"])
-if os.environ.get("SPECZIP_CACHE") and Path(os.environ["SPECZIP_CACHE"]).resolve() != cache.resolve():
+cache = Path(cfg["hidden_states_path"]).resolve()
+if os.environ.get("SPECZIP_CACHE") and Path(os.environ["SPECZIP_CACHE"]).resolve() != cache:
     sys.exit("SPECZIP_CACHE conflicts with the saved run.")
 if os.environ.get("MAX_SAMPLES") and int(os.environ["MAX_SAMPLES"]) != cfg["max_samples"]:
     sys.exit("MAX_SAMPLES conflicts with the saved train/validation split.")
-data = Path(cfg["data_path"])
+data = Path(cfg["data_path"]).resolve()
+model = Path(cfg["verifier_name_or_path"]).resolve()
 if backend == "speczip" and not (cache / "speczip.safetensors").is_file():
     sys.exit(f"Missing SpecZip codebook in {cache}. Check SPECZIP_CACHE.")
-if not data.is_dir() or not Path(cfg["verifier_name_or_path"]).is_dir():
+if not data.is_dir() or not model.is_dir():
     sys.exit("Check MODEL and DATA_PATH. Run from the repository root.")
 if algorithm == "leagle" and not (data / "token_freq.pt").is_file():
     if not all((data / f"{name}-151936.npy").is_file() for name in ("d2t", "t2d")):
         sys.exit(f"Missing token_freq.pt or paired full vocabulary mappings in {data}.")
 rows = len(load_from_disk(str(data)))
-root = cache.resolve().parent
-if os.environ.get("RESAMPLED_DIR") and Path(os.environ["RESAMPLED_DIR"]).resolve() != root:
+root = cache.parent
+longest = 0
+if bundle and Path(bundle).resolve() != root:
     sys.exit("RESAMPLED_DIR conflicts with the saved run.")
-if backend == "file" or os.environ.get("RESAMPLED_DIR") or (root / "identity.json").exists():
-    if not (root / "ready.json").is_file():
-        sys.exit("Resampling is incomplete. Finish generation before offline training.")
-    ready = json.loads((root / "ready.json").read_text(encoding="utf-8"))
-    if cfg["total_seq_len"] < ready["max_seq_len"]:
-        print(f"Warning: SEQ_LENGTH={cfg['total_seq_len']} truncates long rows. "
-              f"Full dataset maximum is {ready['max_seq_len']} tokens.", file=sys.stderr)
-    if (cache.resolve() != root / "hidden_states" or data.resolve() != root / "data"
+if backend == "file" or bundle or (root / "identity.json").exists():
+    ready = read_ready(root)
+    if (cache != root / "hidden_states" or data != root / "data"
             or ready["backend"] != backend or ready["rows"] != rows):
         sys.exit("Resampled data, backend and cache must match the same completed run.")
     identity = json.loads((root / "identity.json").read_text(encoding="utf-8"))["identity"]
-    if (identity["target_layer_ids"] != list(cfg["target_layer_ids"])
-            or identity["model"] != str(Path(cfg["verifier_name_or_path"]).resolve())):
+    if identity["target_layer_ids"] != list(cfg["target_layer_ids"]) or identity["model"] != str(model):
         sys.exit("Model or target layers differ from the resampling run.")
+    longest = ready["max_seq_len"]
+    if ("--config" in args or "--total-seq-len" in args) and cfg["total_seq_len"] < longest:
+        print(f"Warning: SEQ_LENGTH={cfg['total_seq_len']} truncates long rows. "
+              f"Full dataset maximum is {longest} tokens.", file=sys.stderr)
 count = min(rows, cfg["max_samples"] or rows)
 split = int(count * cfg["train_data_ratio"])
 if not 0 < split < count:
@@ -76,7 +89,7 @@ gap = next((i for i in range(count) if i not in existing), None)
 if gap is not None:
     sys.exit(f"Missing {cache / f'hs_{gap}.safetensors'} among the first {count} rows. "
              "Finish generation or set MAX_SAMPLES to the generated prefix for a new run.")
-print(f"{backend} cache {cache} covers {count} rows ({split} train, {count - split} validation).")
+print(longest, f"{backend} cache {cache} covers {count} rows ({split} train, {count - split} validation).")
 PY
 }
 
@@ -101,21 +114,8 @@ launch_offline() {
         local backend=speczip cache="${SPECZIP_CACHE:-./zipped_hs/qwen3_4b_700k}"
         if [[ -n "${RESAMPLED_DIR:-}" ]]; then
             [[ -z "${SPECZIP_CACHE:-}" ]] || fail "Set only one of RESAMPLED_DIR and SPECZIP_CACHE."
-            DATA_PATH="${RESAMPLED_DIR%/}/data"
             cache="${RESAMPLED_DIR%/}/hidden_states"
             [[ -f "$cache/speczip.safetensors" ]] || backend=file
-            # Keep final-token supervision when a regenerated chat exceeds 3072 tokens.
-            if [[ -z "${SEQ_LENGTH:-}" && -f "$RESAMPLED_DIR/ready.json" ]]; then
-                SEQ_LENGTH="$("$PYTHON" - "$RESAMPLED_DIR/ready.json" <<'PY'
-import json
-import sys
-
-with open(sys.argv[1], encoding="utf-8") as source:
-    longest = json.load(source)["max_seq_len"]
-print(max(3072, ((longest + 127) // 128) * 128))
-PY
-)"
-            fi
         fi
         args=(
             --speculator-type "$method" --no-resume-from-checkpoint
@@ -123,7 +123,7 @@ PY
             --hidden-states-backend "$backend" --hidden-states-path "$cache"
             --target-layer-ids 1 9 17 25 33 --draft-attn-impl sdpa
             --epochs "${EPOCHS:-$epochs}" --seed "${SEED:-42}" --run-name "$run" --logger tensorboard
-            --total-seq-len "${SEQ_LENGTH:-3072}" --train-data-ratio "${TRAIN_DATA_RATIO:-0.9}"
+            --train-data-ratio "${TRAIN_DATA_RATIO:-0.9}"
             --num-workers "${NUM_WORKERS:-4}" --prefetch-factor "${PREFETCH_FACTOR:-2}"
             --hidden-states-dtype bfloat16 --noise-std "${NOISE_STD:-0.05}" --max-anchors "${MAX_ANCHORS:-512}"
             --loss-implementation legacy --loss-fn '{"ce": 0.1, "tv": 0.9}'
@@ -132,6 +132,7 @@ PY
             "$@"
         )
         if [[ -n "${MAX_SAMPLES:-}" ]]; then args+=(--max-samples "$MAX_SAMPLES"); fi
+        if [[ -n "${SEQ_LENGTH:-}" ]]; then args+=(--total-seq-len "$SEQ_LENGTH"); fi
     fi
     args+=(--on-missing raise
            --save-path "$checkpoints" --log-dir "$out/tensorboard")
@@ -139,6 +140,36 @@ PY
     configure_ascend_training_env
     export GLOO_SOCKET_IFNAME="${GLOO_SOCKET_IFNAME:-lo}"
     export PYTHONPATH="$REPO_ROOT/src:$REPO_ROOT/hs_connectors/src:$REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}"
+    local pid_file="$logs/train.pid" previous_pid
+    if [[ "$DRY_RUN" == 0 ]]; then
+        if [[ -f "$pid_file" ]]; then
+            read -r previous_pid < "$pid_file" || true
+            if [[ "$previous_pid" =~ ^[0-9]+$ ]] && kill -0 "$previous_pid" 2>/dev/null; then
+                fail "Trainer $previous_pid is still running in $out."
+            fi
+        fi
+        if [[ "$RESUME" == 1 ]]; then
+            [[ -f "$checkpoints/run.yaml" ]] || fail "Missing $checkpoints/run.yaml for RESUME=1."
+            if ! compgen -G "$checkpoints/*/training_state.json" >/dev/null &&
+               ! compgen -G "$checkpoints/.previous-*/training_state.json" >/dev/null; then
+                fail "No saved training progress in $checkpoints."
+            fi
+        elif [[ -e "$checkpoints" || -e "$pid_file" ]]; then
+            fail "Run directory already used: $out. Set RESUME=1 or choose a new OUTPUT_DIR."
+        fi
+    fi
+    # One preflight returns the maximum and a summary. Preview needs only metadata.
+    local result longest=0 summary
+    if [[ "$DRY_RUN" == 0 || ( "$RESUME" == 0 && -n "${RESAMPLED_DIR:-}" &&
+            -z "${SEQ_LENGTH:-}" && -f "$RESAMPLED_DIR/ready.json" ) ]]; then
+        result="$(check_offline_data "$method" "${args[@]}")"
+        read -r longest summary <<< "${result##*$'\n'}"
+        [[ "$longest" =~ ^[0-9]+$ ]] || fail "Invalid maximum sequence length."
+        [[ -z "$summary" ]] || echo "$summary"
+    fi
+    if [[ "$RESUME" == 0 && -z "${SEQ_LENGTH:-}" ]]; then
+        args+=(--total-seq-len "$((longest > 3072 ? (longest + 127) / 128 * 128 : 3072))")
+    fi
     cmd=(env ASCEND_RT_VISIBLE_DEVICES="$TRAIN_NPUS" "$PYTHON" -m torch.distributed.run
         --standalone --nproc_per_node "${#devices[@]}" -m speculators.train "${args[@]}")
     if [[ "$DRY_RUN" == 1 ]]; then
@@ -146,24 +177,6 @@ PY
         printf '\n'
         return
     fi
-
-    local pid_file="$logs/train.pid" previous_pid
-    if [[ -f "$pid_file" ]]; then
-        read -r previous_pid < "$pid_file" || true
-        if [[ "$previous_pid" =~ ^[0-9]+$ ]] && kill -0 "$previous_pid" 2>/dev/null; then
-            fail "Trainer $previous_pid is still running in $out."
-        fi
-    fi
-    if [[ "$RESUME" == 1 ]]; then
-        [[ -f "$checkpoints/run.yaml" ]] || fail "Missing $checkpoints/run.yaml for RESUME=1."
-        if ! compgen -G "$checkpoints/*/training_state.json" >/dev/null &&
-           ! compgen -G "$checkpoints/.previous-*/training_state.json" >/dev/null; then
-            fail "No saved training progress in $checkpoints."
-        fi
-    elif [[ -e "$checkpoints" || -e "$pid_file" ]]; then
-        fail "Run directory already used: $out. Set RESUME=1 or choose a new OUTPUT_DIR."
-    fi
-    check_offline_data "$method" "${args[@]}"
     mkdir -p "$logs"
     local log_file="$logs/train_$(date +%Y%m%d_%H%M%S)_$$.log"
     nohup "${cmd[@]}" > "$log_file" 2>&1 &

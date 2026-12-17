@@ -23,7 +23,9 @@ bash examples/train/qwen3_4b_700k_offline/train_dspark.sh
 
 [专用调度器](../../hs_connectors/src/hs_connectors/final_token_scheduler.py) 面向 [vLLM 0.27.1 同步调度接口](https://github.com/vllm-project/vllm/blob/v0.27.1/vllm/v1/core/sched/scheduler.py#L1927-L1943)。请求遇到 EOS、停止 token 或生成长度上限时，保留 KV，额外处理一次最后的真实 token。额外预测不会进入回答、下一轮历史或训练数据。该路径用于单条非流式输出，不使用字符串停止、logprobs 或结构化解码。原始[连接器会排除最后一个采样结果](https://github.com/vllm-project/vllm/blob/v0.27.1/vllm/distributed/kv_transfer/kv_connector/v1/example_hidden_states_connector.py#L481-L484)。若文件恰好只缺最后一行且此前 token 全部正确，客户端用完整原始 token ID 回放一次。上下文不足以回放、长度仍不符或 token 错位时，任务报错并停止发布，需保证服务的上下文可容纳完整序列和额外一步。
 
-每个完整会话独立提交。中断后使用相同模型、数据和参数重跑可跳过已完成会话。更换输入、上限、权重或码本时请另选目录。工作目录和输出目录需要支持文件锁与硬链接。保留 `.work/` 以便断点恢复，最终 HS 文件通过硬链接共享同一份数据。
+每个完整会话独立提交，中断后用相同参数重跑会跳过已完成会话。生成结束后，脚本按输入顺序分批写入最终 Arrow 文件。工作目录和输出目录需要支持文件锁与硬链接。请保留 `.work/` 以便断点恢复，最终 HS 文件通过硬链接共享同一份数据。
+
+再次运行时，若已有 `ready.json`，脚本会在启动 vLLM 前核对模型权重、配置、本地输入文件和可选码本，并检查 Arrow 行数、词频文件及 HS 编号。校验通过即可复用，校验失败会报告具体问题，两种情况都不会启动服务。此检查不逐行读取 HS 张量。更换输入、上限、权重或码本时请另选目录。
 
 完成后 `data/` 存放 Arrow 与 `token_freq.pt`，`hidden_states/` 存放按原始会话和轮次排列的 HS。检查 `ready.json` 的 `conversations`、`rows`、`replays` 和 `max_seq_len`。大量回放意味着需要检查后端是否使用了专用调度器。两套离线脚本在设置 `RESAMPLED_DIR` 后会校验数据和缓存，并默认把训练长度设为至少 3072、能容纳最长样本的 128 倍数。长样本可能显著增加显存占用。显式设置较小的 `SEQ_LENGTH` 会在训练时截断长样本，磁盘数据保持完整。
 

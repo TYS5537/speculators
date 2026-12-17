@@ -7,94 +7,35 @@ import random
 import sys
 import time
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Annotated, Any, cast
 
 import aiohttp
 import typer
-from datasets import load_dataset
-from tqdm import tqdm
 from transformers import AutoTokenizer
 
-from speculators.data_generation.configs import DATASET_CONFIGS, DatasetConfig
 from speculators.data_generation.regeneration_helpers import (  # noqa: F401
-    _TOOL_RESPONSE_RE,
-    RETRYABLE_HTTP_STATUSES,
-    SERVER_ERROR_STATUS,
-    TurnResults,
-    _content_hash,
-    _is_present,
-    _list_field,
-    _maybe_json,
+    MULTIMODAL_DATASETS,
+    REGEN_DATASETS,
     _post_chat,
     _primary_identifier,
+    _sample_from_response,
     build_boundary_sample,
     detect_server_model,
+    extract_conversation,
     extract_tools,
-    extract_turn_results,
-    iter_regeneration_items,
+    load_input_dataset,
     load_seen,
-    log_regeneration_summary,
-    next_cached_tool_result,
-    prepare_regeneration_row,
+    prepare_row,
     process_regeneration_queue,
-    read_generation,
     regenerate_turns,
+    run_jsonl_regeneration,
     sanitize_filename,
 )
-from speculators.data_generation.vllm_client import (  # noqa: F401
-    DEFAULT_MAX_RETRIES,
-    InvalidResponseError,
-    with_retries,
-)
+from speculators.data_generation.vllm_client import DEFAULT_MAX_RETRIES
 
 logger = logging.getLogger(__name__)
-
-# On-policy regeneration has no multimodal support yet; off-policy `prepare-data`
-# does, so these presets are gated here rather than dropped from the registry.
-MULTIMODAL_DATASETS = {"sharegpt4v_coco"}
-REGEN_DATASETS = [name for name in DATASET_CONFIGS if name not in MULTIMODAL_DATASETS]
-
-
-# ---------------------------------------------------------------------------
-# Row ingestion: user/system turns, tool schema, cached tool results
-# ---------------------------------------------------------------------------
-
-
-def _conversation_messages(row: dict[str, Any]) -> list:
-    """The ``messages``, ``conversations``, or message-list ``prompt``, else []."""
-    convs = row.get("messages")
-    if not (isinstance(convs, list) and convs):
-        convs = row.get("conversations")
-    if not (isinstance(convs, list) and convs):
-        convs = row.get("prompt")
-    return convs if isinstance(convs, list) else []
-
-
-def extract_conversation(
-    row: dict[str, Any], prompt_field: str | None
-) -> tuple[list[dict[str, Any]], TurnResults]:
-    """Read user/system turns and their source-matched tool results."""
-    turns, results = extract_turn_results(_conversation_messages(row))
-    if any(turn["role"] == "user" for turn in turns):
-        return turns, results
-
-    # no usable user turn: fall back to the prompt_field
-    prompt = row.get(prompt_field) if prompt_field else None
-    if isinstance(prompt, str) and prompt:
-        return [{"role": "user", "content": prompt}], {}
-    return [], {}
-
-
-def prepare_row(
-    row: dict[str, Any], config: DatasetConfig
-) -> tuple[dict[str, Any], list[dict[str, Any]], TurnResults] | None:
-    return prepare_regeneration_row(row, config, extract_conversation)
-
-
-# ---------------------------------------------------------------------------
-# Resume state & vLLM server IO
-# ---------------------------------------------------------------------------
 
 
 async def detect_model(endpoint: str) -> str:
@@ -124,42 +65,6 @@ def build_detokenizer(model: str) -> Callable[[list[int]], str]:
 # ---------------------------------------------------------------------------
 
 
-def _sample_from_response(
-    data: dict[str, Any],
-    *,
-    detokenize: Callable[[list[int]], str],
-    conv_id: str,
-    sample_index: int,
-    idx: int,
-    endpoint: str,
-    sampling_params: dict[str, Any],
-) -> tuple[dict[str, Any], dict[str, Any], list | None]:
-    input_ids, loss_mask, assistant_msg, tool_calls = read_generation(
-        data, sample_index
-    )
-    sample = {
-        "id": f"{conv_id}_gen{sample_index}",
-        # Conversation-level key for --resume; the row `id` is generation-suffixed
-        # and would never match a recomputed one.
-        "primary_id": conv_id,
-        "input_ids": input_ids,
-        "loss_mask": loss_mask,
-        # Review-only decode of input_ids; ignored by training. Faithful to the
-        # tokens by construction -- system/user context, the template's <think>
-        # priming, and history with prior-turn reasoning already stripped.
-        "text": detokenize(input_ids),
-        "metadata": {
-            "idx": idx,
-            "finish_reason": data["choices"][0].get("finish_reason"),
-            "is_tool_call": bool(tool_calls),
-            "usage": data.get("usage") or {},
-            "endpoint": endpoint,
-            "sampling_params": sampling_params,
-        },
-    }
-    return sample, assistant_msg, tool_calls
-
-
 async def regenerate_conversation(
     post_fn,
     item: dict[str, Any],
@@ -180,17 +85,6 @@ async def regenerate_conversation(
     if temperature is not None:
         recorded_params["temperature"] = temperature
 
-    def format_sample(data, _prefix, sample_index):
-        return _sample_from_response(
-            data,
-            detokenize=detokenize,
-            conv_id=item["primary_id"],
-            sample_index=sample_index,
-            idx=item["idx"],
-            endpoint=endpoint,
-            sampling_params=dict(recorded_params),
-        )
-
     return await regenerate_turns(
         post_fn,
         item,
@@ -198,14 +92,15 @@ async def regenerate_conversation(
         max_tokens=max_tokens,
         samples=samples,
         sampling_params=recorded_params,
-        format_sample=format_sample,
+        format_sample=partial(
+            _sample_from_response,
+            conv_id=item["primary_id"],
+            idx=item["idx"],
+            endpoint=endpoint,
+            sampling_params=recorded_params,
+            detokenize=detokenize,
+        ),
         max_context_tokens=max_tokens,
-    )
-
-
-def _log_summary(stats: dict[str, Any]) -> None:
-    log_regeneration_summary(
-        stats, time.perf_counter() - stats["start_time"], typer.echo
     )
 
 
@@ -240,23 +135,7 @@ async def _worker(
     stats: dict[str, Any],
     detokenize: Callable[[list[int]], str],
 ):
-    """Pull conversations off the queue and regenerate them into boundary rows.
-
-    Each target generation becomes one boundary sample; tool calls reuse the
-    source data's cached results (see ``regenerate_conversation``). Truncated
-    conversations still emit the rows completed before the cut.
-    """
-
-    async def post(payload: dict[str, Any]) -> dict[str, Any]:
-        t0 = time.perf_counter()
-        result = await _post_chat(session, endpoint, payload, max_retries=max_retries)
-        latency = time.perf_counter() - t0
-        stats["total_request_s"] += latency
-        stats["requests"] += 1
-        logger.debug("vLLM request completed in %.0f ms", latency * 1000)
-        return result
-
-    async def generate(item, samples):
+    async def generate(post, item, samples):
         truncated = await regenerate_conversation(
             post,
             item,
@@ -275,8 +154,12 @@ async def _worker(
         )
 
     await process_regeneration_queue(
+        session,
         queue,
         generate,
+        post_chat=_post_chat,
+        max_retries=max_retries,
+        logger=logger,
         out_fh=out_fh,
         err_fh=err_fh,
         endpoint=endpoint,
@@ -284,31 +167,6 @@ async def _worker(
         stats=stats,
         clock=time.perf_counter,
     )
-
-
-def load_input_dataset(
-    dataset_name: str, split: str | None, subset: str | None
-) -> tuple[DatasetConfig, Any, str]:
-    """Load either a registered Hugging Face preset or a local JSON/JSONL file."""
-    if dataset_name not in REGEN_DATASETS:
-        config = DatasetConfig(
-            name=Path(dataset_name).stem,
-            hf_path=dataset_name,
-            split="train",
-            prompt_field="prompt",
-        )
-        dataset = load_dataset(
-            "json", data_files=config.hf_path, split=config.split, streaming=True
-        )
-        return config, dataset, config.split
-
-    config = DATASET_CONFIGS[dataset_name]
-    resolved_split = split if split is not None else config.split
-    resolved_subset = subset if subset is not None else config.subset
-    dataset = load_dataset(
-        config.hf_path, name=resolved_subset, split=resolved_split, streaming=True
-    )
-    return config, dataset, resolved_split
 
 
 async def _run(
@@ -349,13 +207,10 @@ async def _run(
     detokenize = build_detokenizer(model)
 
     dataset_config, hf_dataset, split = load_input_dataset(dataset_name, split, subset)
-    dataset_id = dataset_config.hf_path
 
     # Generate output filename if not specified
     if outfile is None:
-        # Extract simple model name from full path
-        model_short = model.split("/")[-1] if "/" in model else model
-        model_short = sanitize_filename(model_short)
+        model_short = sanitize_filename(model.rsplit("/", 1)[-1])
         source_name = sanitize_filename(dataset_config.name)
         outfile = f"{source_name}_{model_short}.jsonl"
 
@@ -364,107 +219,46 @@ async def _run(
     suffix = outpath.suffix or ".jsonl"
     error_outfile = str(outpath.with_name(f"{outpath.stem}.errors{suffix}"))
 
-    typer.echo(f"Using dataset: {dataset_id}")
-    typer.echo(f"Split: {split}")
-    typer.echo(f"Prompt field: {dataset_config.prompt_field}")
-    typer.echo(f"Output file: {outfile}")
-    typer.echo(f"Error file: {error_outfile}")
-    typer.echo()
-
-    seen_ids = load_seen(outfile) if resume else set()
-
-    queue: asyncio.Queue = asyncio.Queue(maxsize=concurrency * 4)
-
     ensure_parent_dirs(outfile, error_outfile)
+    rng = random.Random(seed)
 
-    timeout = aiohttp.ClientTimeout(total=None, sock_connect=90, sock_read=None)
-    connector = aiohttp.TCPConnector(
-        limit=0, force_close=False, enable_cleanup_closed=True
-    )
-    headers = {
-        "Accept": "application/json",
-        "Content-Type": "application/json",
-    }
-
-    async with aiohttp.ClientSession(
-        timeout=timeout, connector=connector, headers=headers
-    ) as session:
-        with (
-            Path(outfile).open("a", encoding="utf-8") as output_file,  # noqa: ASYNC230
-            Path(error_outfile).open("a", encoding="utf-8") as error_file,  # noqa: ASYNC230
-            tqdm(
-                total=limit,
-                desc="Generating responses",
-                unit="sample",
-                dynamic_ncols=True,
-            ) as progress,
-        ):
-            stats = {
-                "ok": 0,
-                "errors": 0,
-                "truncated": 0,
-                "requests": 0,
-                "completion_tokens": 0,
-                "total_request_s": 0.0,
-                "start_time": time.perf_counter(),
-            }
-            workers = [
-                asyncio.create_task(
-                    _worker(
-                        session,
-                        queue,
-                        model=model,
-                        max_tokens=max_tokens,
-                        endpoint=endpoint,
-                        sampling_params=sampling_params,
-                        max_retries=max_retries,
-                        out_fh=output_file,
-                        err_fh=error_file,
-                        progress=progress,
-                        stats=stats,
-                        detokenize=detokenize,
-                    )
-                )
-                for _ in range(concurrency)
-            ]
-
-            rng = random.Random(seed)
-
-            items = iter_regeneration_items(
-                hf_dataset,
-                dataset_config,
-                prepare_row=prepare_row,
-                seen_ids=seen_ids,
-                language_filter=language_filter,
-                limit=limit,
-                error_file=error_file,
-                endpoint=endpoint,
-                logger=logger,
-                stats=stats,
-                progress=progress,
+    def configure_item(item):
+        if reasoning_effort_dist is not None:
+            item["reasoning_effort"] = rng.choices(
+                list(reasoning_effort_dist),
+                weights=list(reasoning_effort_dist.values()),
+            )[0]
+        if temperature_dist is not None:
+            item["temperature"] = float(
+                rng.choices(
+                    list(temperature_dist), weights=list(temperature_dist.values())
+                )[0]
             )
 
-            for queue_item in items:
-                if reasoning_effort_dist is not None:
-                    vals = list(reasoning_effort_dist)
-                    queue_item["reasoning_effort"] = rng.choices(
-                        vals, weights=list(reasoning_effort_dist.values())
-                    )[0]
-                if temperature_dist is not None:
-                    queue_item["temperature"] = float(
-                        rng.choices(
-                            list(temperature_dist),
-                            weights=list(temperature_dist.values()),
-                        )[0]
-                    )
-                await queue.put(queue_item)
-
-            # Signal workers to stop
-            for _ in range(len(workers)):
-                await queue.put(None)
-            await asyncio.gather(*workers)
-
-            _log_summary(stats)
+    await run_jsonl_regeneration(
+        hf_dataset,
+        dataset_config,
+        worker=partial(
+            _worker,
+            model=model,
+            max_tokens=max_tokens,
+            sampling_params=sampling_params,
+            max_retries=max_retries,
+            detokenize=detokenize,
+        ),
+        prepare_row=prepare_row,
+        outfile=outfile,
+        error_outfile=error_outfile,
+        endpoint=endpoint,
+        split=split,
+        concurrency=concurrency,
+        limit=limit,
+        resume=resume,
+        language_filter=language_filter,
+        logger=logger,
+        emit=typer.echo,
+        configure_item=configure_item,
+    )
 
 
 def _validate_dataset(value: str) -> str:

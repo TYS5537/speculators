@@ -24,9 +24,11 @@ def codec():
 def params(tmp_path):
     spool = tmp_path / "spool"
     spool.mkdir()
+    work = tmp_path / "stage"
+    work.mkdir()
     return {
         "spool": spool,
-        "work": tmp_path / "stage",
+        "work": work,
         "codec": None,
         "timeout": 5,
         "replay": AsyncMock(side_effect=AssertionError("Unexpected replay")),
@@ -84,7 +86,7 @@ def test_reject_misaligned_ids_before_replay(params, ids):
     with pytest.raises(ValueError):
         _run(path, params)
     assert not list(params["spool"].iterdir())
-    assert not params["work"].exists()
+    assert not list(params["work"].iterdir())
 
 
 @pytest.mark.parametrize("case", ["nan", "shape", "count", "dtype", "codec", "corrupt"])
@@ -110,7 +112,7 @@ def test_reject_damaged_prefix_before_replay(params, codec, case):
     with pytest.raises(ValueError):
         _run(path, params)
     assert not list(params["spool"].iterdir())
-    assert not params["work"].exists()
+    assert not list(params["work"].iterdir())
 
 
 @pytest.mark.parametrize("case", ["short", "ids", "metadata"])
@@ -128,7 +130,7 @@ def test_replay_requires_all_original_tokens(params, case):
         _run(path, params)
     params["replay"].assert_awaited_once_with(IDS)
     assert not list(params["spool"].iterdir())
-    assert not params["work"].exists()
+    assert not list(params["work"].iterdir())
 
 
 @pytest.mark.parametrize(

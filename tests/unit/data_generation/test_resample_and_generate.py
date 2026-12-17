@@ -14,6 +14,7 @@ from safetensors.torch import load_file, save_file
 from transformers import Qwen3Model
 
 from scripts import resample_and_generate as runner
+from scripts.launch_vllm import _save_checkpoint_sha256
 from tests.integration.conftest import TINY_QWEN3_CONFIG
 
 
@@ -30,7 +31,8 @@ def recipe(tmp_path, short_cache):
     model = tmp_path / "target"
     model.mkdir()
     (model / "config.json").write_text(TINY_QWEN3_CONFIG.to_json_string())
-    (model / "checkpoint_sha256.txt").write_text("fake_digest  model.safetensors\n")
+    (model / "model.safetensors").write_bytes(b"original weights")
+    _save_checkpoint_sha256(model, str(model))
     spool = tmp_path / "spool"
     spool.mkdir()
     records = [
@@ -158,6 +160,30 @@ def test_preserves_final_token_and_supervision(recipe, tmp_path, monkeypatch):
     assert len(expected) == len(cases)
     with pytest.raises(ValueError, match="Incompatible"):
         runner.main([*recipe, "--max-samples", "1"])
+
+
+def test_ready_check_needs_no_server_and_detects_weight_changes(
+    recipe, tmp_path, monkeypatch
+):
+    check = [*recipe, "--check-ready"]
+    with pytest.raises(FileNotFoundError, match="ready.json"):
+        runner.main(check)
+    assert not (tmp_path / "result").exists()
+
+    async def post(*_args):
+        return _response(tmp_path, [1, 2], [3, 0])
+
+    monkeypatch.setattr(runner, "_post_chat", post)
+    runner.main(recipe)
+    (tmp_path / "spool").rmdir()
+    (tmp_path / "target" / "checkpoint_sha256.txt").unlink()
+    monkeypatch.setattr(
+        runner, "_generate", lambda *_args: pytest.fail("Unexpected generation")
+    )
+    runner.main(check)
+    (tmp_path / "target" / "model.safetensors").write_bytes(b"new weights")
+    with pytest.raises(ValueError, match="Incompatible"):
+        runner.main(check)
 
 
 def test_replay_once_and_resume_after_mismatch(recipe, tmp_path, monkeypatch):

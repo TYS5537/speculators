@@ -97,6 +97,7 @@ def test_resampled_settings_survive_resume(tmp_path, method, backend):
     cache.mkdir(parents=True)
     if backend == "speczip":
         (cache / "speczip.safetensors").touch()
+    (root / "ready.json").write_text(json.dumps({"max_seq_len": 3100}))
     output = (tmp_path / "training").as_posix()
     _, config = _preview(method, RESAMPLED_DIR=root.as_posix(), OUTPUT_DIR=output)
     checkpoint = Path(output) / "checkpoints"
@@ -108,6 +109,11 @@ def test_resampled_settings_survive_resume(tmp_path, method, backend):
         assert flat["hidden_states_backend"] == backend
         assert flat["hidden_states_path"] == cache.as_posix()
         assert flat["data_path"] == (root / "data").as_posix()
+        if method == "leagle":
+            assert (
+                flat["token_freq_path"] == (root / "data" / "token_freq.pt").as_posix()
+            )
+        assert flat["total_seq_len"] == 3200
         assert flat["on_missing"] == "raise"
 
 
@@ -140,6 +146,11 @@ def test_require_complete_resampled_bundle(tmp_path):
     assert "1 train, 1 validation" in result.stdout
     log = next((tmp_path / "offline" / "logs").glob("*.log"))
     assert "--total-seq-len 3200" in log.read_text()
+    result = _script(
+        "dspark", preview=False, **{**env, "OUTPUT_DIR": "short"}, SEQ_LENGTH="2048"
+    )
+    assert result.returncode == 0, result.stderr
+    assert "SEQ_LENGTH=2048 truncates" in result.stderr
 
 
 @pytest.mark.parametrize("method", ["leagle", "dspark"])

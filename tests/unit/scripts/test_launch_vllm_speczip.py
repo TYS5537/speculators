@@ -82,6 +82,22 @@ def test_resample_recipe_uses_dedicated_sync_scheduler(packed):
         assert "--speczip-codec" not in client
 
 
+@pytest.mark.parametrize("status", [0, 7])
+def test_resample_recipe_checks_existing_run_without_launching(status):
+    result = run_offline_recipe(
+        f"""
+export RESAMPLED_DIR="finished data" CLIENT_RC={status}
+mkdir "$RESAMPLED_DIR"
+touch "$RESAMPLED_DIR/ready.json"
+""",
+        filename="resample_and_generate.sh",
+    )
+    assert result.returncode == status
+    assert "--check-ready" in result.stdout
+    assert "scripts/launch_vllm.py" not in result.stdout
+    assert "stopped " not in result.stdout
+
+
 def test_offline_recipe_calibrates_then_generates_on_eight_npus():
     result = run_offline_recipe()
     assert result.returncode == 0, result.stderr

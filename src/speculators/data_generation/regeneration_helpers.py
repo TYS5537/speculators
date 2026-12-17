@@ -1,16 +1,21 @@
 """Shared response-regeneration helpers; entry points keep their row policies."""
 
+import asyncio
 import hashlib
 import inspect
 import json
 import re
+import time
 from collections.abc import Callable, Iterator
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 import aiohttp
+from datasets import load_dataset
+from tqdm import tqdm
 
-from speculators.data_generation.configs import DatasetConfig
+from speculators.data_generation.configs import DATASET_CONFIGS, DatasetConfig
 from speculators.data_generation.vllm_client import InvalidResponseError, with_retries
 
 _TOOL_RESPONSE_RE = re.compile(r"<tool_response>\s*(.*?)\s*</tool_response>", re.DOTALL)
@@ -19,6 +24,37 @@ CachedResult = tuple[str, str, Any]  # source function name, canonical arguments
 TurnResults = dict[int, list[CachedResult]]
 SERVER_ERROR_STATUS = 500
 RETRYABLE_HTTP_STATUSES = {408, 409, 425, 429}
+
+
+# On-policy regeneration has no multimodal support yet; off-policy `prepare-data`
+# does, so these presets are gated here rather than dropped from the registry.
+MULTIMODAL_DATASETS = {"sharegpt4v_coco"}
+REGEN_DATASETS = [name for name in DATASET_CONFIGS if name not in MULTIMODAL_DATASETS]
+
+
+def load_input_dataset(
+    dataset_name: str, split: str | None, subset: str | None
+) -> tuple[DatasetConfig, Any, str]:
+    """Load either a registered Hugging Face preset or a local JSON/JSONL file."""
+    if dataset_name not in REGEN_DATASETS:
+        config = DatasetConfig(
+            name=Path(dataset_name).stem,
+            hf_path=dataset_name,
+            split="train",
+            prompt_field="prompt",
+        )
+        dataset = load_dataset(
+            "json", data_files=config.hf_path, split=config.split, streaming=True
+        )
+        return config, dataset, config.split
+
+    config = DATASET_CONFIGS[dataset_name]
+    resolved_split = split if split is not None else config.split
+    resolved_subset = subset if subset is not None else config.subset
+    dataset = load_dataset(
+        config.hf_path, name=resolved_subset, split=resolved_split, streaming=True
+    )
+    return config, dataset, resolved_split
 
 
 def _message_role_content(m: dict) -> tuple[str | None, Any]:
@@ -337,18 +373,53 @@ def read_generation(
         )
 
     input_ids, loss_mask = build_boundary_sample(prompt_token_ids, completion_token_ids)
+    assistant_msg = {"role": "assistant", "content": content or ""}
     if tool_calls:
         # History keeps the parsed call; any generated <think> is supervised in
         # this row's completion tokens, not re-rendered.
-        assistant_msg = {
-            "role": "assistant",
-            "content": content or "",
-            "tool_calls": tool_calls,
-        }
-    else:
-        assistant_msg = {"role": "assistant", "content": content or ""}
+        assistant_msg["tool_calls"] = tool_calls
 
     return input_ids, loss_mask, assistant_msg, tool_calls
+
+
+def _sample_from_response(
+    data: dict[str, Any],
+    prefix: list[dict[str, Any]] | None = None,
+    sample_index: int = 0,
+    *,
+    detokenize: Callable[[list[int]], str] | None = None,
+    conv_id: str,
+    idx: int,
+    endpoint: str,
+    sampling_params: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any], list | None]:
+    input_ids, loss_mask, assistant_msg, tool_calls = read_generation(
+        data, sample_index
+    )
+    # Only the review field differs between the two JSONL entry points.
+    review = (
+        {"text": detokenize(input_ids)}
+        if detokenize is not None
+        else {"conversations": [*(prefix or []), assistant_msg]}
+    )
+    sample = {
+        "id": f"{conv_id}_gen{sample_index}",
+        # Conversation-level key for --resume; the row `id` is generation-suffixed
+        # and would never match a recomputed one.
+        "primary_id": conv_id,
+        "input_ids": input_ids,
+        "loss_mask": loss_mask,
+        **review,
+        "metadata": {
+            "idx": idx,
+            "finish_reason": data["choices"][0].get("finish_reason"),
+            "is_tool_call": bool(tool_calls),
+            "usage": data.get("usage") or {},
+            "endpoint": endpoint,
+            "sampling_params": dict(sampling_params),
+        },
+    }
+    return sample, assistant_msg, tool_calls
 
 
 def _chat_completion_payload(
@@ -427,14 +498,39 @@ async def regenerate_turns(
     return False
 
 
-def prepare_regeneration_row(
-    row: dict[str, Any], config: DatasetConfig, extract_conversation: Callable
+def extract_conversation(
+    row: dict[str, Any], prompt_field: str | None, *, legacy_prompt: bool = False
+) -> tuple[list[dict[str, Any]], TurnResults]:
+    """Extract source turns, preserving the legacy script's bare-prompt policy."""
+    fields = (
+        ("messages", "conversations")
+        if legacy_prompt
+        else ("messages", "conversations", "prompt")
+    )
+    for field in fields:
+        messages = row.get(field)
+        if isinstance(messages, list) and messages:
+            turns, results = extract_turn_results(messages)
+            if any(turn["role"] == "user" for turn in turns):
+                return turns, results
+            break
+
+    prompt = row.get(prompt_field) if prompt_field else None
+    if (legacy_prompt or isinstance(prompt, str)) and prompt:
+        return [{"role": "user", "content": prompt}], {}
+    return [], {}
+
+
+def prepare_row(
+    row: dict[str, Any], config: DatasetConfig, *, legacy_prompt: bool = False
 ) -> tuple[dict[str, Any], list[dict[str, Any]], TurnResults] | None:
     """Apply the preset to the raw row and extract matched turns from the result."""
     if config.filter_fn is not None and not config.filter_fn(row):
         return None
     normalized = {**row, **config.normalize_fn(row)} if config.normalize_fn else row
-    turns, tool_results = extract_conversation(normalized, config.prompt_field)
+    turns, tool_results = extract_conversation(
+        normalized, config.prompt_field, legacy_prompt=legacy_prompt
+    )
     if not turns:
         return None
     return normalized, turns, tool_results
@@ -504,9 +600,31 @@ def iter_regeneration_items(
 
 
 async def process_regeneration_queue(
-    queue, generate, *, out_fh, err_fh, endpoint: str, progress, stats, clock
+    session,
+    queue,
+    generate,
+    *,
+    post_chat,
+    max_retries: int,
+    out_fh,
+    err_fh,
+    endpoint: str,
+    progress,
+    stats,
+    clock,
+    logger,
 ) -> None:
     """Regenerate one conversation at a time, keeping failed rows out of training."""
+
+    async def post(payload):
+        start = clock()
+        result = await post_chat(session, endpoint, payload, max_retries=max_retries)
+        elapsed = clock() - start
+        stats["total_request_s"] += elapsed
+        stats["requests"] += 1
+        logger.debug("vLLM request completed in %.0f ms", elapsed * 1000)
+        return result
+
     while True:
         item = await queue.get()
         if item is None:
@@ -518,7 +636,7 @@ async def process_regeneration_queue(
         # many rows had been completed.
         samples: list[dict[str, Any]] = []
         try:
-            truncated = await generate(item, samples)
+            truncated = await generate(post, item, samples)
             for sample in samples:
                 out_fh.write(json.dumps(sample, ensure_ascii=False) + "\n")
                 usage = sample.get("metadata", {}).get("usage", {})
@@ -546,3 +664,116 @@ async def process_regeneration_queue(
             progress.set_postfix(postfix, refresh=False)
             progress.update(1)
             queue.task_done()
+
+
+async def run_regeneration_workers(
+    items, session, worker, concurrency, configure_item=None
+):
+    """Keep one ordered reader and a bounded number of in-flight conversations."""
+    queue = asyncio.Queue(maxsize=concurrency)
+
+    async def feed():
+        while (item := await asyncio.to_thread(next, items, None)) is not None:
+            # Sample per-conversation settings before dispatch to preserve seed order.
+            if configure_item is not None:
+                configure_item(item)
+            await queue.put(item)
+        for _ in range(concurrency):
+            await queue.put(None)
+
+    tasks = [asyncio.create_task(worker(session, queue)) for _ in range(concurrency)]
+    tasks.append(asyncio.create_task(feed()))
+    try:
+        await asyncio.gather(*tasks)
+    except BaseException:
+        # A failed worker must also stop a reader blocked on a full queue.
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
+
+async def run_jsonl_regeneration(
+    rows,
+    config: DatasetConfig,
+    *,
+    worker,
+    prepare_row,
+    outfile: str,
+    error_outfile: str,
+    endpoint: str,
+    split: str,
+    concurrency: int,
+    limit: int | None,
+    resume: bool,
+    language_filter: str | None,
+    logger,
+    emit: Callable[[str], None],
+    configure_item: Callable[[dict], None] | None = None,
+) -> None:
+    """Queue inputs in source order and write completed conversations to JSONL."""
+    emit(f"Using dataset: {config.hf_path}")
+    emit(f"Split: {split}")
+    emit(f"Prompt field: {config.prompt_field}")
+    emit(f"Output file: {outfile}")
+    emit(f"Error file: {error_outfile}")
+    emit("")
+    seen_ids = load_seen(outfile) if resume else set()
+
+    timeout = aiohttp.ClientTimeout(total=None, sock_connect=90, sock_read=None)
+    connector = aiohttp.TCPConnector(limit=0, enable_cleanup_closed=True)
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+    }
+
+    async with aiohttp.ClientSession(
+        timeout=timeout, connector=connector, headers=headers
+    ) as session:
+        with (
+            Path(outfile).open("a", encoding="utf-8") as output_file,  # noqa: ASYNC230
+            Path(error_outfile).open("a", encoding="utf-8") as error_file,  # noqa: ASYNC230
+            tqdm(
+                total=limit,
+                desc="Generating responses",
+                unit="sample",
+                dynamic_ncols=True,
+            ) as progress,
+        ):
+            stats = {
+                "ok": 0,
+                "errors": 0,
+                "truncated": 0,
+                "requests": 0,
+                "completion_tokens": 0,
+                "total_request_s": 0.0,
+                "start_time": time.perf_counter(),
+            }
+            write_jsonl = partial(
+                worker,
+                out_fh=output_file,
+                err_fh=error_file,
+                endpoint=endpoint,
+                progress=progress,
+                stats=stats,
+            )
+            items = iter_regeneration_items(
+                rows,
+                config,
+                prepare_row=prepare_row,
+                seen_ids=seen_ids,
+                language_filter=language_filter,
+                limit=limit,
+                error_file=error_file,
+                endpoint=endpoint,
+                logger=logger,
+                stats=stats,
+                progress=progress,
+            )
+            await run_regeneration_workers(
+                items, session, write_jsonl, concurrency, configure_item
+            )
+
+            log_regeneration_summary(
+                stats, time.perf_counter() - stats["start_time"], emit
+            )

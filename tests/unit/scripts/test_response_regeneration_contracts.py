@@ -5,13 +5,15 @@ import copy
 import importlib.util
 import io
 import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
-from speculators.data_generation import vllm_client
+from speculators.data_generation import regeneration_helpers, vllm_client
+from speculators.data_generation.configs import DatasetConfig
 
 
 @pytest.fixture
@@ -43,6 +45,53 @@ def _response(index=0, *, tool_calls=None, content="answer"):
         ],
         "usage": {"completion_tokens": 2},
     }
+
+
+def test_legacy_main_keeps_bare_prompt_and_conversation_output(
+    regen, monkeypatch, tmp_path
+):
+    messages = [{"role": "user", "content": "question"}]
+    row = {"id": "one", "prompt": messages}
+    config = DatasetConfig(
+        name="test", hf_path="test", split="train", prompt_field="prompt"
+    )
+    assert regeneration_helpers.prepare_row(row, config)[1] == messages
+
+    outfile = tmp_path / "regen.jsonl"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "script.py",
+            "--model",
+            "test",
+            "--outfile",
+            str(outfile),
+            "--max-retries",
+            "0",
+            "--concurrency",
+            "1",
+            "--disable-thinking",
+        ],
+    )
+    monkeypatch.setattr(
+        regen, "load_input_dataset", lambda *_: (config, [row], config.split)
+    )
+
+    async def post(_session, _endpoint, payload, *, max_retries):
+        assert max_retries == 0
+        assert payload["chat_template_kwargs"] == {"enable_thinking": False}
+        return _response()
+
+    monkeypatch.setattr(regen, "_post_chat", post)
+    asyncio.run(regen.main())
+    assert (tmp_path / "regen.errors.jsonl").read_text() == ""
+    sample = json.loads(outfile.read_text())
+    assert "text" not in sample
+    assert sample["conversations"] == [
+        {"role": "user", "content": messages},
+        {"role": "assistant", "content": "answer"},
+    ]
 
 
 def _item(**overrides):

@@ -4,13 +4,9 @@ set -euo pipefail
 unset RESUME DRAFT_MODEL
 export PYTHONPATH="$PWD/src:$PWD/hs_connectors/src:$PWD${PYTHONPATH:+:$PYTHONPATH}"
 export VLLM_NPUS="${VLLM_NPUS:-0,1,2,3,4,5,6,7}"
-RESAMPLED_DIR="${RESAMPLED_DIR:-./resampled_hs/qwen3_4b_700k}"
+export RESAMPLED_DIR="${RESAMPLED_DIR:-./resampled_hs/qwen3_4b_700k}"
 export OUTPUT_DIR="${RESAMPLED_DIR%/}.generation"
-CONCURRENCY="${CONCURRENCY:-32}"
-MAX_TOKENS="${MAX_TOKENS:-8192}"
-if (( $# )) || [[ ! "$CONCURRENCY" =~ ^[1-9][0-9]*$ ||
-                  ! "$MAX_TOKENS" =~ ^[1-9][0-9]*$ ||
-                  ! "${MAX_SAMPLES:-1}" =~ ^[1-9][0-9]*$ ]]; then
+if (( $# )); then
     echo "Usage: [SOURCE_DATASET=chats.jsonl] [MAX_SAMPLES=64] [MAX_TOKENS=8192] [CONCURRENCY=32] bash $0" >&2
     exit 2
 fi
@@ -23,7 +19,12 @@ if [[ -n "${SPECZIP_CODEC:-}" ]]; then
 else
     echo "Saving full BF16 auxiliary and teacher hidden states."
 fi
-CLIENT=(--resample-and-generate --dataset "${SOURCE_DATASET:-open-perfectblend}"
-    --output-dir "$RESAMPLED_DIR" --concurrency "$CONCURRENCY" --max-tokens "$MAX_TOKENS")
-[[ -n "${MAX_SAMPLES:-}" ]] && CLIENT+=(--max-samples "$MAX_SAMPLES")
+CLIENT=(--resample-and-generate --output-dir "$RESAMPLED_DIR")
+[[ -n "${SOURCE_DATASET:-}" ]] && CLIENT+=(--dataset "$SOURCE_DATASET")
+for option in CONCURRENCY MAX_TOKENS MAX_SAMPLES; do
+    [[ -n "${!option:-}" ]] || continue
+    [[ "${!option}" =~ ^[1-9][0-9]*$ ]] || { echo "$option must be positive." >&2; exit 2; }
+    flag="${option,,}"
+    CLIENT+=("--${flag//_/-}" "${!option}")
+done
 exec bash "$(dirname "$0")/server.sh" "${CLIENT[@]}"

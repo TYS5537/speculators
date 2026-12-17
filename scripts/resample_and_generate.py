@@ -14,17 +14,27 @@ import aiohttp
 from filelock import FileLock
 from tqdm import tqdm
 
-from speculators.cli.regenerate_responses import load_input_dataset, prepare_row
 from speculators.data_generation.complete_hs import collect_complete_hs
 from speculators.data_generation.regeneration_helpers import (
     _post_chat,
     iter_regeneration_items,
+    load_input_dataset,
+    prepare_row,
     read_generation,
     regenerate_turns,
+    run_regeneration_workers,
 )
 from speculators.data_generation.resampled_cache import ResampledCache
+from speculators.provenance import checkpoint_manifest, sha256_file
 
 _LOG = logging.getLogger(__name__)
+_MODEL_FILES = (
+    "config.json",
+    "generation_config.json",
+    "tokenizer_config.json",
+    "tokenizer.json",
+    "chat_template.jinja",
+)
 
 
 def parse_args(argv=None):
@@ -41,13 +51,16 @@ def parse_args(argv=None):
     parser.add_argument("--max-tokens", type=int, default=8192)
     parser.add_argument("--concurrency", type=int, default=32)
     parser.add_argument("--timeout", type=int, default=1800)
+    parser.add_argument(
+        "--check-ready", action="store_true", help="Verify a completed run without vLLM"
+    )
     args = parser.parse_args(argv)
     for name in ("max_samples", "max_tokens", "concurrency", "timeout"):
         value = getattr(args, name)
         if value is not None and value < 1:
             parser.error(f"{name} must be positive")
     args.endpoint = args.endpoint.rstrip("/")
-    args.spool = args.spool.resolve(strict=True)
+    args.spool = args.spool.resolve(strict=not args.check_ready)
     args.output_dir = args.output_dir.resolve()
     if args.spool.is_relative_to(args.output_dir) or args.output_dir.is_relative_to(
         args.spool
@@ -56,36 +69,25 @@ def parse_args(argv=None):
     return args
 
 
-def _digest(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
 def _identity(args) -> dict:
     model = Path(args.model).resolve()
     source = Path(args.dataset)
     config = json.loads((model / "config.json").read_text(encoding="utf-8"))
+    # A normal launch already hashed the weights for its provenance record.
+    checkpoint = (
+        checkpoint_manifest(args.model).encode()
+        if args.check_ready
+        else (args.provenance_dir / "checkpoint_sha256.txt").read_bytes()
+    )
     return {
         "dataset": args.dataset,
-        "dataset_sha256": _digest(source) if source.is_file() else None,
+        "dataset_sha256": sha256_file(source) if source.is_file() else None,
         "model": str(model),
-        "checkpoint": _digest(args.provenance_dir / "checkpoint_sha256.txt"),
+        "checkpoint": hashlib.sha256(checkpoint).hexdigest(),
         "model_files": {
-            path.name: _digest(path)
-            for path in (
-                model / name
-                for name in (
-                    "config.json",
-                    "generation_config.json",
-                    "tokenizer_config.json",
-                    "tokenizer.json",
-                    "chat_template.jinja",
-                )
-            )
-            if path.is_file()
+            name: sha256_file(model / name)
+            for name in _MODEL_FILES
+            if (model / name).is_file()
         },
         "hidden_size": config["hidden_size"],
         "target_layer_ids": args.target_layer_ids,
@@ -185,16 +187,9 @@ async def _generate(args, cache, shape, progress) -> int:
         stats=stats,
         progress=progress,
     )
-    # Serialize advancement of the streaming dataset, keeping at most one
-    # conversation per worker resident while requests and disk IO overlap.
-    lock = asyncio.Lock()
 
-    async def worker(session):
-        while True:
-            async with lock:
-                item = await asyncio.to_thread(next, items, None)
-            if item is None:
-                return
+    async def worker(session, queue):
+        while (item := await queue.get()) is not None:
             if not cache.contains(item["idx"], item["primary_id"]):
                 replays = await _conversation(args, cache, session, item, shape)
                 stats["replayed"] += replays
@@ -206,15 +201,7 @@ async def _generate(args, cache, shape, progress) -> int:
         timeout=aiohttp.ClientTimeout(total=args.timeout),
         connector=aiohttp.TCPConnector(limit=args.concurrency),
     ) as session:
-        workers = [
-            asyncio.create_task(worker(session)) for _ in range(args.concurrency)
-        ]
-        try:
-            await asyncio.gather(*workers)
-        finally:
-            for task in workers:
-                task.cancel()
-            await asyncio.gather(*workers, return_exceptions=True)
+        await run_regeneration_workers(items, session, worker, args.concurrency)
     if stats["errors"]:
         raise ValueError("Invalid tool schemas in source data, refusing to publish")
     return stats["conversations"]
@@ -223,6 +210,8 @@ async def _generate(args, cache, shape, progress) -> int:
 def main(argv=None):
     args = parse_args(argv)
     root = args.output_dir
+    if args.check_ready and not (root / "ready.json").is_file():
+        raise FileNotFoundError(root / "ready.json")
     root.parent.mkdir(parents=True, exist_ok=True)
     with FileLock(str(root) + ".lock", timeout=0):
         identity = _identity(args)
@@ -230,11 +219,12 @@ def main(argv=None):
         cache = ResampledCache(root, identity=identity, codec_path=args.speczip_codec)
         if cache.codec is not None and cache.codec.layout != shape:
             raise ValueError(f"Expected codec layout {shape}, got {cache.codec.layout}")
-        count = None
-        if not (root / "ready.json").exists():
+        if args.check_ready or (root / "ready.json").exists():
+            rows = cache.verify_ready()
+        else:
             with tqdm(total=args.max_samples, unit="conversation") as progress:
                 count = asyncio.run(_generate(args, cache, shape, progress))
-        rows = cache.finish(expected_conversations=count)
+            rows = cache.finish(expected_conversations=count)
         print(f"Ready for offline training: {rows} rows in {root}")
 
 

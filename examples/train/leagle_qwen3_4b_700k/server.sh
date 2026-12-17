@@ -96,9 +96,24 @@ if [[ ! "$VLLM_NPUS" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
 fi
 IFS=',' read -r -a SERVER_DEVICES <<< "$VLLM_NPUS"
 VLLM_EXTRA_ARGS=(--data-parallel-size "${#SERVER_DEVICES[@]}")
-if [[ "${1:-}" == "--resample-and-generate" ]]; then
-    VLLM_EXTRA_ARGS+=(--host 127.0.0.1 --no-async-scheduling --no-enable-prefix-caching
-        --scheduler-cls hs_connectors.final_token_scheduler.FinalTokenScheduler)
+CLIENT=()
+if [[ "${1:-}" == "--generate-offline-data" || "${1:-}" == "--resample-and-generate" ]]; then
+    MODE="$1"
+    shift
+    CLIENT=(-m speculators generate-offline-data)
+    if [[ "$MODE" == "--resample-and-generate" ]]; then
+        VLLM_EXTRA_ARGS+=(--host 127.0.0.1 --no-async-scheduling --no-enable-prefix-caching
+            --scheduler-cls hs_connectors.final_token_scheduler.FinalTokenScheduler)
+        CLIENT=(scripts/resample_and_generate.py --model "$MODEL" --spool "$HIDDEN_STATES_PATH"
+            --provenance-dir "$SERVER_PROVENANCE_DIR" --target-layer-ids "${TARGET_LAYER_IDS[@]}")
+    fi
+    CLIENT+=(--endpoint "http://127.0.0.1:$VLLM_PORT/v1")
+    [[ -n "$SPECZIP_CODEC" ]] && CLIENT+=(--speczip-codec "$SPECZIP_CODEC")
+    CLIENT+=("$@")
+    if [[ "$MODE" == "--resample-and-generate" && -n "${RESAMPLED_DIR:-}" && -f "$RESAMPLED_DIR/ready.json" ]]; then
+        "$PYTHON" "${CLIENT[@]}" --check-ready
+        exit 0
+    fi
 fi
 if [[ ! "$SERVER_READY_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
     echo "SERVER_READY_TIMEOUT must be a positive number of seconds." >&2
@@ -147,20 +162,8 @@ done
 echo "LEAGLE Qwen3-4B target ready on port $VLLM_PORT, NPUs $VLLM_NPUS."
 echo "Hidden states: $HIDDEN_STATES_PATH"
 echo "Provenance: $SERVER_PROVENANCE_DIR"
-if [[ "${1:-}" == "--generate-offline-data" || "${1:-}" == "--resample-and-generate" ]]; then
-    MODE="$1"
-    shift
-    # Share the server's endpoint and codec. The EXIT trap stops this server
-    # after the client exits, including when validation or extraction fails.
-    CLIENT_ARGS=(--endpoint "http://127.0.0.1:$VLLM_PORT/v1")
-    [[ -n "$SPECZIP_CODEC" ]] && CLIENT_ARGS+=(--speczip-codec "$SPECZIP_CODEC")
-    if [[ "$MODE" == "--resample-and-generate" ]]; then
-        "$PYTHON" scripts/resample_and_generate.py --model "$MODEL" --spool "$HIDDEN_STATES_PATH" \
-            --provenance-dir "$SERVER_PROVENANCE_DIR" --target-layer-ids "${TARGET_LAYER_IDS[@]}" \
-            "${CLIENT_ARGS[@]}" "$@"
-    else
-        "$PYTHON" -m speculators generate-offline-data "${CLIENT_ARGS[@]}" "$@"
-    fi
+if (( ${#CLIENT[@]} )); then
+    "$PYTHON" "${CLIENT[@]}"
     exit 0
 fi
 echo "Keep this terminal running; Ctrl+C stops this server only."

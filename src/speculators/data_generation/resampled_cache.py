@@ -7,11 +7,12 @@ import os
 from collections import Counter
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from uuid import uuid4
 
 import torch
-from datasets import Dataset, Features, List, Value
+from datasets import Dataset, Features, List, Value, load_from_disk
 from datasets.arrow_writer import ArrowWriter
-from hs_connectors.cache_io import atomic_publish
+from hs_connectors.cache_io import atomic_publish, cache_indices
 from hs_connectors.speczip import SpecZipCodec
 
 _FEATURES = Features(
@@ -151,8 +152,14 @@ class ResampledCache:
         if self.codec is not None:
             self.codec.save(cache / "speczip.safetensors")
 
-        # The memory-mapped stream bounds the token buffer even on large runs.
-        stream = scratch / "rows.arrow"
+        # Let datasets write its own metadata and an empty shard. Give this run
+        # a fresh fingerprint, then stream rows directly into that shard once.
+        data = stage / "data"
+        template = Dataset(
+            _FEATURES.arrow_schema.empty_table(), fingerprint=uuid4().hex
+        )
+        template.with_format("torch").save_to_disk(str(data), num_shards=1)
+        (stream,) = data.glob("*.arrow")
         frequency: Counter[int] = Counter()
         count = 0
         max_seq_len = 0
@@ -182,8 +189,6 @@ class ResampledCache:
                     frequency.update(t for t, m in zip(ids, mask, strict=True) if m)
                     count += 1
             writer.finalize()
-        data = stage / "data"
-        Dataset.from_file(str(stream)).with_format("torch").save_to_disk(str(data))
         torch.save(dict(frequency), data / "token_freq.pt")
         _publish_json(
             stage / "ready.json",
@@ -224,3 +229,30 @@ class ResampledCache:
         elif not self._ready.samefile(complete):
             raise ValueError(f"Unexpected completion marker {self._ready}")
         return summary["rows"]
+
+    def verify_ready(self) -> int:
+        """Check a completed bundle without starting a server or loading HS rows."""
+        if not self._ready.samefile(self._prepared / "ready.json"):
+            raise ValueError(f"Unexpected completion marker {self._ready}")
+        summary = _read_json(self._ready)
+        count = summary["rows"]
+        data = self.root / "data"
+        cache = self.root / "hidden_states"
+        if summary["backend"] != self._backend or count < 1:
+            raise ValueError(f"Invalid completion summary {self._ready}")
+        if not (data / "token_freq.pt").is_file():
+            raise FileNotFoundError(data / "token_freq.pt")
+        if len(load_from_disk(str(data), keep_in_memory=False)) != count:
+            raise ValueError(f"Expected {count} Arrow rows in {data}")
+        indices = cache_indices(cache)
+        if len(indices) != count or max(indices) != count - 1:
+            raise ValueError(f"Expected {count} contiguous HS files in {cache}")
+        codebook = cache / "speczip.safetensors"
+        if self.codec is not None:
+            if not torch.equal(
+                SpecZipCodec.load(codebook).codec_id, self.codec.codec_id
+            ):
+                raise ValueError(f"Incompatible SpecZip codebook {codebook}")
+        elif codebook.exists():
+            raise ValueError(f"Unexpected SpecZip codebook {codebook}")
+        return count

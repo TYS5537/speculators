@@ -1,6 +1,5 @@
 import argparse
 import datetime
-import hashlib
 import json
 import math
 import os
@@ -361,14 +360,6 @@ def _find_vllm_repo() -> str | None:
     return None
 
 
-def _sha256_file(path: str) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        while chunk := f.read(1 << 20):
-            h.update(chunk)
-    return h.hexdigest()
-
-
 # ---------------------------------------------------------------------------
 # Individual provenance writers — each is self-contained and best-effort.
 # ---------------------------------------------------------------------------
@@ -418,31 +409,10 @@ def _save_checkpoint_sha256(
     skip_hash: bool = False,
     dest_name: str = "checkpoint_sha256.txt",
 ) -> None:
-    dest = prov_dir / dest_name
-    model_path = os.path.expanduser(model)
-    if not os.path.isdir(model_path):
-        atomic_write(dest, f"# model: {model} (not a local path)\n")
-        return
-    safetensors = sorted(
-        f for f in os.listdir(model_path) if f.endswith(".safetensors")
+    atomic_write(
+        prov_dir / dest_name,
+        _provenance.checkpoint_manifest(model, skip_hash=skip_hash),
     )
-    if not safetensors:
-        atomic_write(dest, f"# no .safetensors files in {model_path}\n")
-        return
-    if skip_hash:
-        lines = []
-        for name in safetensors:
-            fp = os.path.join(model_path, name)
-            st = os.stat(fp)
-            lines.append(f"size={st.st_size}  mtime={st.st_mtime}  {name}")
-        header = "# hashing skipped (--no-hash-checkpoints)\n"
-        atomic_write(dest, header + "\n".join(lines) + "\n")
-    else:
-        lines = [
-            f"{_sha256_file(os.path.join(model_path, name))}  {name}"
-            for name in safetensors
-        ]
-        atomic_write(dest, "\n".join(lines) + "\n")
 
 
 # ---------------------------------------------------------------------------

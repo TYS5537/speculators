@@ -104,7 +104,8 @@ def _consume(
     _require_regular(source)
     # Claim the finished response before validation. Cleanup can never unlink a
     # later response that reuses the same request ID.
-    claimed = source.rename(source.with_name(f".{uuid4().hex}.tmp"))
+    key = uuid4().hex
+    claimed = source.rename(source.with_name(f".{key}.tmp"))
     try:
         if replay_response is not None:
             choices = replay_response.get("choices")
@@ -118,12 +119,13 @@ def _consume(
             allow_missing_last=replay_response is None,
         ):
             return None
-        work.mkdir(parents=True, exist_ok=True)
-        target = work / f"{uuid4().hex}.safetensors"
+        target = work / f"{key}.safetensors"
         publish_packed(claimed, target)
+        claimed = None  # publish_packed consumes its source.
         return str(target)
     finally:
-        claimed.unlink(missing_ok=True)
+        if claimed is not None:
+            claimed.unlink(missing_ok=True)
 
 
 async def _stage(operation: Awaitable[str | None]) -> str | None:
@@ -152,6 +154,7 @@ async def collect_complete_hs(
 ) -> tuple[str, bool]:
     """Stage a full response, replaying once if decode omitted the final token.
 
+    The run creates the shared work directory once, before starting workers.
     A replay must supply every prompt row. Never splice rows across requests,
     crop the sample, or decode and re-encode an already packed response.
     """

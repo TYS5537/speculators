@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 import torch
 from datasets import load_from_disk
+from datasets.arrow_writer import ArrowWriter
 from hs_connectors.speczip import SpecZipCodec
 from hs_connectors.transfer import FileTransfer, SpecZipTransfer
 from safetensors.torch import save_file
@@ -83,6 +84,35 @@ def test_resume_and_publish_in_source_order(tmp_path):
         assert example["hidden_states"].size(0) == len(sample["input_ids"])
     frequency = torch.load(root / "data" / "token_freq.pt", weights_only=True)
     assert frequency == {1: 2, 3: 1, 4: 1}
+
+
+def test_streams_rows_once_across_arrow_batches(tmp_path, monkeypatch):
+    run = _open(tmp_path)
+    samples = [_sample(tmp_path, "x", i, [0, i], [0, 1]) for i in range(129)]
+    run.commit(0, "x", samples)
+    written = []
+    finalize = ArrowWriter.finalize
+
+    def record_rows(writer, *args, **kwargs):
+        result = finalize(writer, *args, **kwargs)
+        written.append(result[0])
+        return result
+
+    monkeypatch.setattr(ArrowWriter, "finalize", record_rows)
+    assert run.finish() == run.verify_ready() == sum(written) == len(samples)
+    data = load_from_disk(str(tmp_path / "data"))
+    assert data.format["type"] == "torch"
+    assert data[:]["input_ids"].tolist() == [s["input_ids"] for s in samples]
+
+
+def test_verify_ready_rejects_gaps_even_with_matching_file_count(tmp_path):
+    run = _open(tmp_path)
+    run.commit(0, "a", [_sample(tmp_path, "a", 0, [7, 1], [0, 1])])
+    run.finish()
+    cache = tmp_path / "hidden_states"
+    (cache / "hs_0.safetensors").rename(cache / "hs_1.safetensors")
+    with pytest.raises(ValueError, match="contiguous HS"):
+        run.verify_ready()
 
 
 def test_shorter_input_cannot_publish_stale_commits(tmp_path):
@@ -171,6 +201,7 @@ def test_speczip_codebook_is_bound_to_run(tmp_path):
     with pytest.raises(ValueError, match="codebook"):
         _open(root)
     assert _open(root, codebook).finish() == 1
+    assert run.verify_ready() == 1
     published = SpecZipCodec.load(root / "hidden_states" / "speczip.safetensors")
     assert torch.equal(published.codec_id, codec.codec_id)
     assert json.loads((root / "ready.json").read_text())["backend"] == "speczip"

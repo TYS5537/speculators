@@ -11,6 +11,7 @@ command lines, git state, and package versions.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.metadata
 import importlib.util
 import os
@@ -25,6 +26,31 @@ TRACKED_PACKAGES = (
     "torch",
     "compressed-tensors",
 )
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while block := stream.read(1 << 20):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def checkpoint_manifest(model: str, *, skip_hash: bool = False) -> str:
+    """Use the same checkpoint identity for vLLM launches and offline reuse."""
+    root = Path(model).expanduser()
+    if not root.is_dir():
+        return f"# model: {model} (not a local path)\n"
+    weights = sorted(p for p in root.iterdir() if p.name.endswith(".safetensors"))
+    if not weights:
+        return f"# no .safetensors files in {root}\n"
+    if not skip_hash:
+        return "".join(f"{sha256_file(p)}  {p.name}\n" for p in weights)
+    lines = ["# hashing skipped (--no-hash-checkpoints)\n"]
+    for path in weights:
+        stat = path.stat()
+        lines.append(f"size={stat.st_size}  mtime={stat.st_mtime}  {path.name}\n")
+    return "".join(lines)
 
 
 def atomic_write(path: Path, content: str) -> None:
