@@ -19,7 +19,7 @@ from tests.standalone.test_qwen4b_bestarch_scripts import run_shell
 def run_offline_recipe(settings="", filename="generate.sh"):
     """Run both Bash scripts in a temporary directory with mocked vLLM and CLI."""
     root = Path(__file__).resolve().parents[3]
-    script = root / "scripts/hs_compression" / filename
+    script = root / "examples/train/leagle_qwen3_4b_700k" / filename
     return run_shell(
         r"""
 unset VLLM_NPUS VLLM_PORT CONCURRENCY MAX_SAMPLES SPECZIP_CODEC SPECZIP_CACHE
@@ -38,7 +38,7 @@ curl() {
 kill() { echo "stopped $*"; }
 mock_python() {
     echo "python $*"
-    if [[ "$1" == scripts/hs_compression/speczip.py ]]; then
+    if [[ "$1" == scripts/speczip.py ]]; then
         mkdir -p "$SPECZIP_CACHE"
         touch "$SPECZIP_CACHE/speczip.safetensors"
     else
@@ -70,7 +70,7 @@ def test_resample_recipe_uses_dedicated_sync_scheduler(packed):
     assert "--provenance-dir" in server
     assert "--provenance-dir" in client
     assert "--target-layer-ids 1 9 17 25 33" in client
-    assert "scripts/hs_compression/resample_and_generate.py" in client
+    assert "scripts/resample_and_generate.py" in client
     assert "--dataset source.jsonl" in client
     assert "--max-samples 9" in client
     assert "--output-dir ./resampled_hs/qwen3_4b_700k" in client
@@ -117,7 +117,7 @@ def test_offline_recipe_calibrates_then_generates_on_eight_npus():
         assert "--concurrency 128 --validate-outputs --fail-on-error" in client
     assert "--speczip-codec" not in raw + first
     assert "--max-samples 256" in first
-    assert "scripts/hs_compression/speczip.py --fit-only" in fit
+    assert "scripts/speczip.py --fit-only" in fit
     assert "--ratio 16 --teacher-compression bf16" in fit
     assert "--max-samples" not in full
     for command in (packed, full):
@@ -132,7 +132,7 @@ mkdir "$SPECZIP_CACHE"
 touch "$SPECZIP_CACHE/speczip.safetensors"
 """)
     assert result.returncode == 7, result.stderr
-    assert "scripts/hs_compression/speczip.py" not in result.stdout
+    assert "scripts/speczip.py" not in result.stdout
     assert "ASCEND_RT_VISIBLE_DEVICES=2,5 " in result.stdout
     assert "--data-parallel-size 2" in result.stdout
     assert "--endpoint http://127.0.0.1:8080/v1" in result.stdout
@@ -146,7 +146,7 @@ def test_offline_recipe_does_not_refit_an_explicit_missing_codec():
     result = run_offline_recipe("export SPECZIP_CODEC=missing.safetensors")
     assert result.returncode == 2
     assert "Missing SpecZip codebook" in result.stderr
-    assert "scripts/hs_compression/speczip.py" not in result.stdout
+    assert "scripts/speczip.py" not in result.stdout
     assert "scripts/launch_vllm.py" not in result.stdout
 
 

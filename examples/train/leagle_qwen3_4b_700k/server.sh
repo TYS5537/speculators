@@ -3,7 +3,7 @@
 # Run from the repository root. Edit this file directly; no shared settings.
 # Run server.sh and train.sh on the same machine, with matching model, layers,
 # endpoint and hidden-state path. The file backend requires a shared filesystem.
-# For standalone 8-NPU extraction run bash scripts/hs_compression/generate.sh.
+# For standalone 8-NPU offline extraction run generate.sh instead.
 # These target NPUs overlap the older bestarch servers; the paired trainer's
 # NPUs 2-7 also overlap the older trainers. Run those jobs one at a time.
 set -euo pipefail
@@ -104,7 +104,7 @@ if [[ "${1:-}" == "--generate-offline-data" || "${1:-}" == "--resample-and-gener
     if [[ "$MODE" == "--resample-and-generate" ]]; then
         VLLM_EXTRA_ARGS+=(--host 127.0.0.1 --no-async-scheduling --no-enable-prefix-caching
             --scheduler-cls hs_connectors.final_token_scheduler.FinalTokenScheduler)
-        CLIENT=(scripts/hs_compression/resample_and_generate.py --model "$MODEL" --spool "$HIDDEN_STATES_PATH"
+        CLIENT=(scripts/resample_and_generate.py --model "$MODEL" --spool "$HIDDEN_STATES_PATH"
             --provenance-dir "$SERVER_PROVENANCE_DIR" --target-layer-ids "${TARGET_LAYER_IDS[@]}")
     fi
     CLIENT+=(--endpoint "http://127.0.0.1:$VLLM_PORT/v1")

@@ -27,4 +27,4 @@ for option in CONCURRENCY MAX_TOKENS MAX_SAMPLES; do
     flag="${option,,}"
     CLIENT+=("--${flag//_/-}" "${!option}")
 done
-exec bash "$(dirname "$0")/../../examples/train/leagle_qwen3_4b_700k/server.sh" "${CLIENT[@]}"
+exec bash "$(dirname "$0")/server.sh" "${CLIENT[@]}"

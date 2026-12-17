@@ -85,8 +85,7 @@ def _check_raw_output(directory: Path, existing: list[int] | None = None) -> Non
         raise _SpecZipError(
             f"Cannot generate raw hidden states into SpecZip cache {directory}. "
             "For a SpecZip producer pass --speczip-codec. Otherwise use a "
-            "separate raw output directory and compress with "
-            "scripts/hs_compression/speczip.py."
+            "separate raw output directory and compress with scripts/speczip.py."
         )
 
 

@@ -15,7 +15,7 @@ from tests.standalone.test_qwen4b_bestarch_scripts import BASH, training_argumen
 from tests.unit.train.config.test_eagle_train_scripts import launch_args
 
 ROOT = Path(__file__).resolve().parents[4]
-RECIPES = ROOT / "scripts/hs_compression"
+RECIPES = ROOT / "examples/train/qwen3_4b_700k_offline"
 pytestmark = pytest.mark.skipif(not BASH, reason="Bash required for the launchers")
 
 

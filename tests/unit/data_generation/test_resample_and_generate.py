@@ -13,7 +13,7 @@ from hs_connectors.speczip import SpecZipCodec
 from safetensors.torch import load_file, save_file
 from transformers import Qwen3Model
 
-from scripts.hs_compression import resample_and_generate as runner
+from scripts import resample_and_generate as runner
 from scripts.launch_vllm import _save_checkpoint_sha256
 from tests.integration.conftest import TINY_QWEN3_CONFIG
 

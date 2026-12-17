@@ -161,9 +161,7 @@ def test_generation_rejects_speczip_cache_before_resume(speczip_cache, legacy, m
         (speczip_cache / "speczip.safetensors").unlink()
     args = parse_args(["--output", str(speczip_cache)])
     args.validate_outputs = not missing
-    with pytest.raises(
-        ValueError, match=r"separate raw .*scripts/hs_compression/speczip\.py"
-    ):
+    with pytest.raises(ValueError, match=r"separate raw .*scripts/speczip\.py"):
         asyncio.run(offline_runner.run_generation(args, [{}] * 3, legacy=legacy))
     assert not list(speczip_cache.glob("*.invalid-*"))
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Shared launcher sourced only by the two Qwen3-4B offline recipes.
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 source "$REPO_ROOT/examples/train/common/ascend_training_env.sh"
 DATA_PATH="${DATA_PATH:-../../datasets/open_perfectblend_qwen3_4b_700k}"
 # LEAGLE expands its token frequency path before calling launch_offline.
