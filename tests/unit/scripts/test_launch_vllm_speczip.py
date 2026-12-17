@@ -19,7 +19,7 @@ from tests.standalone.test_qwen4b_bestarch_scripts import run_shell
 def run_offline_recipe(settings="", filename="generate.sh"):
     """Run both Bash scripts in a temporary directory with mocked vLLM and CLI."""
     root = Path(__file__).resolve().parents[3]
-    script = root / "examples/train/leagle_qwen3_4b_700k" / filename
+    script = root / "examples/train/hs_compression" / filename
     return run_shell(
         r"""
 unset VLLM_NPUS VLLM_PORT CONCURRENCY MAX_SAMPLES SPECZIP_CODEC SPECZIP_CACHE

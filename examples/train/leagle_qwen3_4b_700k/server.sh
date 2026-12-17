@@ -3,7 +3,7 @@
 # Run from the repository root. Edit this file directly; no shared settings.
 # Run server.sh and train.sh on the same machine, with matching model, layers,
 # endpoint and hidden-state path. The file backend requires a shared filesystem.
-# For standalone 8-NPU offline extraction run generate.sh instead.
+# For standalone 8-NPU extraction run bash examples/train/hs_compression/generate.sh.
 # These target NPUs overlap the older bestarch servers; the paired trainer's
 # NPUs 2-7 also overlap the older trainers. Run those jobs one at a time.
 set -euo pipefail
