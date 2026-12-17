@@ -2,7 +2,7 @@
 # Run from the repository root. LEAGLE and DSpark share this Qwen3-4B cache.
 set -euo pipefail
 
-SERVER="$(dirname "$0")/server.sh"
+SERVER="$(dirname "$0")/../../examples/train/leagle_qwen3_4b_700k/server.sh"
 # Training resume settings must not change the five taps of this shared cache.
 unset RESUME DRAFT_MODEL
 export VLLM_NPUS="${VLLM_NPUS:-0,1,2,3,4,5,6,7}"
@@ -45,7 +45,7 @@ CODEC="${SPECZIP_CODEC:-$SPECZIP_CACHE/speczip.safetensors}"
 if [[ -z "${SPECZIP_CODEC:-}" && ! -f "$CODEC" ]]; then
     echo "Calibrating SpecZip on the first 256 training samples."
     SPECZIP_CODEC="" bash "$SERVER" "${CLIENT[@]}" --output "$CALIBRATION_DIR" --max-samples 256
-    "${PYTHON:-python}" scripts/speczip.py --fit-only \
+    "${PYTHON:-python}" scripts/hs_compression/speczip.py --fit-only \
         --input-dir "$CALIBRATION_DIR" --output-dir "$SPECZIP_CACHE" \
         --ratio "${SPECZIP_RATIO:-16}" --teacher-compression "${TEACHER_COMPRESSION:-bf16}" \
         "${TEACHER_ARGS[@]}"

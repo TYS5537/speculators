@@ -30,7 +30,7 @@ python -m speculators.train --help
 2. [Generate a compressed SpecZip cache or convert existing BF16 files](docs/user_guide/hs_compression.md) for LEAGLE and DSpark. Set `SPECZIP_CODEC` on the target server and pass the same file to `generate-offline-data --speczip-codec`. The teacher defaults to BF16. To quantize it, add `--teacher-compression fp8` during calibration.
 3. [Evaluate acceptance length](docs/user_guide/tutorials/evaluating_performance.md). Use the offline evaluator for LEAGLE. For DSpark, see [serving with vLLM](docs/user_guide/tutorials/serve_vllm.md).
 
-For Qwen3-4B, [resample raw chats and save full BF16 hidden states](examples/train/leagle_qwen3_4b_700k/resample_and_generate.sh) or [generate a SpecZip cache from prepared data](examples/train/leagle_qwen3_4b_700k/generate.sh). Both [DSpark](examples/train/qwen3_4b_700k_offline/train_dspark.sh) and [LEAGLE](examples/train/qwen3_4b_700k_offline/train_leagle.sh) can train offline on either output. Set `RESAMPLED_DIR` when training on resampled chats.
+For Qwen3-4B, [resample raw chats and save full BF16 hidden states](scripts/hs_compression/resample_and_generate.sh) or [generate a SpecZip cache from prepared data](scripts/hs_compression/generate.sh). Both [DSpark](scripts/hs_compression/train_dspark.sh) and [LEAGLE](scripts/hs_compression/train_leagle.sh) can train offline on either output. Set `RESAMPLED_DIR` when training on resampled chats.
 
 For larger targets see the [DSpark DSV4 guide](docs/user_guide/tutorials/dspark_dsv4_bf16.md), [Kimi K3 example](examples/train/kimi_k3_dspark/README.md) and [multi-node training guide](docs/user_guide/tutorials/multi_node_training.md).
 

@@ -8,7 +8,7 @@ Choose the entry point for your desired output.
 | ---------------------------------- | -------------------------------------------------------------- |
 | `run_all.sh`                       | End-to-end pipeline: starts vLLM, regenerates responses, stops |
 | `speculators regenerate-responses` | Standalone response regeneration against a running vLLM server |
-| [`resample_and_generate.sh`](../../examples/train/leagle_qwen3_4b_700k/resample_and_generate.sh) | Regenerated Qwen3-4B conversations and complete offline HS for LEAGLE and DSpark |
+| [`resample_and_generate.sh`](../../scripts/hs_compression/resample_and_generate.sh) | Regenerated Qwen3-4B conversations and complete offline HS for LEAGLE and DSpark |
 
 The [joint extraction recipe](../user_guide/hs_compression.md#重采样时同步保存完整-hs) saves raw BF16 by default. It processes the last generated token using the existing KV cache and preserves the original answer and loss mask. Each turn becomes one Arrow row paired with a hidden-state file. Wait for `ready.json` before training.
 

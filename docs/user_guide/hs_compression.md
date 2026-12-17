@@ -4,17 +4,17 @@
 
 ## 重采样时同步保存完整 HS
 
-从原始对话开始时，可用 [resample_and_generate.sh](../../examples/train/leagle_qwen3_4b_700k/resample_and_generate.sh) 同时生成回答和离线训练数据。在仓库根目录执行，默认使用本地 `../../Qwen3-4B`、8 张 NPU、并发 32、每次回答最多 8192 个 token。输入是 `messages`、`conversations` 或 `prompt` 格式的 JSON/JSONL，省略 `SOURCE_DATASET` 时使用 `open-perfectblend`。已有预处理 Arrow 数据可继续使用下方的 `generate.sh`。
+从原始对话开始时，可用 [resample_and_generate.sh](../../scripts/hs_compression/resample_and_generate.sh) 同时生成回答和离线训练数据。在仓库根目录执行，默认使用本地 `../../Qwen3-4B`、8 张 NPU、并发 32、每次回答最多 8192 个 token。输入是 `messages`、`conversations` 或 `prompt` 格式的 JSON/JSONL，省略 `SOURCE_DATASET` 时使用 `open-perfectblend`。已有预处理 Arrow 数据可继续使用下方的 `generate.sh`。
 
 ```bash
 export RESAMPLED_DIR=./resampled_hs/qwen3_4b_smoke
 SOURCE_DATASET=./chats.jsonl MAX_SAMPLES=64 VLLM_NPUS=0 CONCURRENCY=4 \
-    bash examples/train/leagle_qwen3_4b_700k/resample_and_generate.sh
+    bash scripts/hs_compression/resample_and_generate.sh
 cat "$RESAMPLED_DIR/ready.json"
 
 # 以下两个训练任务分开运行
-bash examples/train/qwen3_4b_700k_offline/train_leagle.sh
-bash examples/train/qwen3_4b_700k_offline/train_dspark.sh
+bash scripts/hs_compression/train_leagle.sh
+bash scripts/hs_compression/train_dspark.sh
 ```
 
 生成时 `MAX_SAMPLES` 限制输入会话数，省略时处理全部可用会话。多轮对话每次使用之前重采样的回答，每轮单独生成一行，只有当轮回答的 Loss Mask 为 1。训练时 `MAX_SAMPLES` 仍按 Arrow 行数计算。默认输出目录为 `./resampled_hs/qwen3_4b_700k/`，服务启动记录和临时文件在相邻的 `.generation/` 目录。
@@ -35,10 +35,10 @@ bash examples/train/qwen3_4b_700k_offline/train_dspark.sh
 
 ### Qwen3-4B 700K 单终端生成
 
-在独占 8 张昇腾 NPU 的机器上运行 [generate.sh](../../examples/train/leagle_qwen3_4b_700k/generate.sh)。默认使用卡 0–7、8 个数据并行副本、总并发 128，服务端口为 8003。先确认前 256 条数据都是训练样本。
+在独占 8 张昇腾 NPU 的机器上运行 [generate.sh](../../scripts/hs_compression/generate.sh)。默认使用卡 0–7、8 个数据并行副本、总并发 128，服务端口为 8003。先确认前 256 条数据都是训练样本。
 
 ```bash
-bash examples/train/leagle_qwen3_4b_700k/generate.sh
+bash scripts/hs_compression/generate.sh
 ```
 
 脚本从 `../../Qwen3-4B` 加载权重，读取 `../../datasets/open_perfectblend_qwen3_4b_700k`。首次运行会提取前 256 条 BF16 样本，拟合辅助层 16×、Teacher BF16 的码本，随后重启服务，逐条压缩并写入 `./zipped_hs/qwen3_4b_700k/`。已有码本时会跳过校准，检查现有行并补齐缺失样本。每个阶段结束时自动停止对应服务。校准样本、暂存目录和服务启动记录保留在旁边的 `qwen3_4b_700k.generation/` 下。
@@ -47,7 +47,7 @@ bash examples/train/leagle_qwen3_4b_700k/generate.sh
 
 ```bash
 VLLM_NPUS=0,1,2,3 CONCURRENCY=64 MAX_SAMPLES=1024 \
-    bash examples/train/leagle_qwen3_4b_700k/generate.sh
+    bash scripts/hs_compression/generate.sh
 ```
 
 `SPECZIP_RATIO`、`TEACHER_COMPRESSION` 和 `TEACHER_THRESHOLD` 在首次拟合时写入码本。也可指定 `SPECZIP_CODEC` 复用外部码本。若显式指定的 Teacher 模式或阈值与码本冲突，生成脚本会报错。直接运行 `server.sh` 仍默认使用卡 0、1，供在线训练或下面的分步流程使用。
@@ -65,7 +65,7 @@ speculators generate-offline-data --endpoint http://127.0.0.1:8003/v1 \
     --preprocessed-data ../../datasets/open_perfectblend_qwen3_4b_700k \
     --max-samples 256 --output ./cache/calibration_train --validate-outputs --fail-on-error
 
-python scripts/speczip.py --input-dir ./cache/calibration_train --output-dir ./zipped_hs/qwen3_4b_700k \
+python scripts/hs_compression/speczip.py --input-dir ./cache/calibration_train --output-dir ./zipped_hs/qwen3_4b_700k \
     --fit-only --ratio 16 --calibration-tokens 131072
 ```
 
@@ -110,21 +110,21 @@ speculators generate-offline-data --endpoint http://127.0.0.1:8003/v1 \
 使用仓库根目录的训练环境，安装本地 `hs_connectors` 和 `speculators`。按[训练教程](tutorials/train.md)提取包含最后一层的原始 BF16 文件，每个 `hs_<index>.safetensors` 包含 `token_ids[T]` 和 `hidden_states[T, 辅助层数 + 1, H]`。输入是未移位的逐 token HS。输出目录必须支持硬链接，并与原始缓存分开。
 
 ```bash
-python scripts/speczip.py --input-dir ./cache/bf16 --output-dir ./cache/speczip16 \
+python scripts/hs_compression/speczip.py --input-dir ./cache/bf16 --output-dir ./cache/speczip16 \
     --ratio 16 --calibration-tokens 131072 --escape-fraction 0.0012
 ```
 
-[转码脚本](../../scripts/speczip.py)按固定种子打乱文件顺序，最多取指定数量的 token 校准，然后按原文件名写出压缩结果。原始文件保持不变。输出目录包含共享码本 `speczip.safetensors` 和压缩后的 `hs_<index>.safetensors`。请一起复制或移动。参数 `--ratio` 指定辅助层目标倍率。输出 JSON 中，`auxiliary_ratio` 只计算辅助层编码、异常行和索引，`cache_ratio` 包含 Teacher、token ID 和文件头，`total_ratio` 还计入共享码本。
+[转码脚本](../../scripts/hs_compression/speczip.py)按固定种子打乱文件顺序，最多取指定数量的 token 校准，然后按原文件名写出压缩结果。原始文件保持不变。输出目录包含共享码本 `speczip.safetensors` 和压缩后的 `hs_<index>.safetensors`。请一起复制或移动。参数 `--ratio` 指定辅助层目标倍率。输出 JSON 中，`auxiliary_ratio` 只计算辅助层编码、异常行和索引，`cache_ratio` 包含 Teacher、token ID 和文件头，`total_ratio` 还计入共享码本。
 
 如果输入目录混有验证集，请用独立的训练子集拟合码本，再将同一码本用于完整数据。断点续跑时，脚本会用 SHA-256 校验已写入的文件及其来源。
 
 ```bash
-python scripts/speczip.py --input-dir ./cache/calibration_train --output-dir ./cache/fit16 \
+python scripts/hs_compression/speczip.py --input-dir ./cache/calibration_train --output-dir ./cache/fit16 \
     --fit-only --ratio 16
-python scripts/speczip.py --input-dir ./cache/bf16 --output-dir ./cache/all16 \
+python scripts/hs_compression/speczip.py --input-dir ./cache/bf16 --output-dir ./cache/all16 \
     --codec ./cache/fit16/speczip.safetensors
 # 仅在上述转码中断时运行
-python scripts/speczip.py --input-dir ./cache/bf16 --output-dir ./cache/all16 --resume
+python scripts/hs_compression/speczip.py --input-dir ./cache/bf16 --output-dir ./cache/all16 --resume
 ```
 
 ### 可选的 Teacher HS 压缩
@@ -132,7 +132,7 @@ python scripts/speczip.py --input-dir ./cache/bf16 --output-dir ./cache/all16 --
 在校准或转码时传入 `--teacher-compression fp8`。下面的命令复用上面生成的 PCA 码本，单独更改 Teacher 的存储格式。输入仍为原始 BF16 缓存。首次校准时也可以直接使用 `--ratio 16 --teacher-compression fp8`，省去 BF16 Teacher 对照组。
 
 ```bash
-python scripts/speczip.py --input-dir ./cache/bf16 --output-dir ./cache/speczip16_fp8 \
+python scripts/hs_compression/speczip.py --input-dir ./cache/bf16 --output-dir ./cache/speczip16_fp8 \
     --codec ./cache/speczip16/speczip.safetensors --teacher-compression fp8
 ```
 
@@ -149,13 +149,13 @@ python scripts/speczip.py --input-dir ./cache/bf16 --output-dir ./cache/speczip1
 ```bash
 SPECZIP_CACHE=./zipped_hs/qwen3_4b_700k_topk MAX_SAMPLES=256 \
 TEACHER_COMPRESSION=topk TEACHER_THRESHOLD=0.999 \
-    bash examples/train/leagle_qwen3_4b_700k/generate.sh
+    bash scripts/hs_compression/generate.sh
 ```
 
 已有原始 BF16 缓存时，也可以直接转码。若复用已有辅助层 PCA，将 `--ratio 16` 换为 `--codec <原码本路径>`。中断后用相同输入和输出目录、`--resume` 和 `--teacher-model` 续跑。手动校准可在首次转码命令中加 `--fit-only`。
 
 ```bash
-python scripts/speczip.py --input-dir ./cache/bf16 \
+python scripts/hs_compression/speczip.py --input-dir ./cache/bf16 \
     --output-dir ./zipped_hs/qwen3_4b_700k_topk --ratio 16 \
     --teacher-compression topk --teacher-threshold 0.999 --teacher-model ../../Qwen3-4B
 ```
@@ -166,23 +166,23 @@ python scripts/speczip.py --input-dir ./cache/bf16 \
 
 ### 离线训练
 
-独立入口 [train_leagle.sh](../../examples/train/qwen3_4b_700k_offline/train_leagle.sh) 和 [train_dspark.sh](../../examples/train/qwen3_4b_700k_offline/train_dspark.sh) 只读本地缓存，不启动或探测 vLLM。默认使用卡 0–7，两个任务请分开运行。模型和 Arrow 数据路径须与生成缓存时一致。原有的在线训练入口保持不变。
+独立入口 [train_leagle.sh](../../scripts/hs_compression/train_leagle.sh) 和 [train_dspark.sh](../../scripts/hs_compression/train_dspark.sh) 只读本地缓存，不启动或探测 vLLM。默认使用卡 0–7，两个任务请分开运行。模型和 Arrow 数据路径须与生成缓存时一致。原有的在线训练入口保持不变。
 
 完整缓存默认位于 `./zipped_hs/qwen3_4b_700k/`。从仓库根目录任选一个脚本运行。预览训练命令可在命令前加 `DRY_RUN=1`，此时不读取数据或创建输出目录。
 
 ```bash
-bash examples/train/qwen3_4b_700k_offline/train_leagle.sh
-bash examples/train/qwen3_4b_700k_offline/train_dspark.sh
+bash scripts/hs_compression/train_leagle.sh
+bash scripts/hs_compression/train_dspark.sh
 ```
 
 如果生成时只写了前 10 万条，训练时也设置 `MAX_SAMPLES=100000`。两个脚本先截取 Arrow 前缀，再按默认的 `TRAIN_DATA_RATIO=0.9` 划分，前 9 万条训练，后 1 万条验证。缓存行号保持不变。未设置上限时使用整个数据集。启动前会检查码本文件和所选范围内的缓存文件名，发现缺行立即报告首个缺失文件，读取时再校验具体内容。
 
 ```bash
 MAX_SAMPLES=100000 OUTPUT_DIR=./output/leagle_100k \
-    bash examples/train/qwen3_4b_700k_offline/train_leagle.sh
+    bash scripts/hs_compression/train_leagle.sh
 
 MAX_SAMPLES=100000 OUTPUT_DIR=./output/dspark_100k \
-    bash examples/train/qwen3_4b_700k_offline/train_dspark.sh
+    bash scripts/hs_compression/train_dspark.sh
 ```
 
 使用自定义缓存时设置 `SPECZIP_CACHE`，例如 `SPECZIP_CACHE=./zipped_hs/qwen3_4b_700k_topk`。训练端从码本识别 BF16、FP8 或 Top-K。通过 `TRAIN_NPUS=0,1,2,3` 选择设备，进程数自动匹配。每个训练进程默认使用 `NUM_WORKERS=4` 个数据加载进程，每个加载进程的 `PREFETCH_FACTOR=2`。宿主机内存紧张时可调低这两个值。
@@ -192,8 +192,8 @@ LEAGLE 默认训练 5 轮，输出到 `./output/qwen3_4b_700k_leagle_offline`。
 从已有训练状态续跑时，指定原输出目录和 `RESUME=1`。训练参数、样本上限和缓存路径由 `checkpoints/run.yaml` 恢复。以下命令对应上面的 10 万条示例。
 
 ```bash
-RESUME=1 OUTPUT_DIR=./output/leagle_100k bash examples/train/qwen3_4b_700k_offline/train_leagle.sh
-RESUME=1 OUTPUT_DIR=./output/dspark_100k bash examples/train/qwen3_4b_700k_offline/train_dspark.sh
+RESUME=1 OUTPUT_DIR=./output/leagle_100k bash scripts/hs_compression/train_leagle.sh
+RESUME=1 OUTPUT_DIR=./output/dspark_100k bash scripts/hs_compression/train_dspark.sh
 ```
 
 ### 训练完成后移除压缩适配器
@@ -228,7 +228,7 @@ LEAGLE 也能移除压缩适配器并直接读取原始 HS。其循环推理需�
 
 两个新训练示例都使用 Open-PerfectBlend 700K、序列长度 3,072、最多 512 个锚点、主损失 0.1 CE + 0.9 TV。两个服务提取的辅助层顺序都是 `1, 9, 17, 25, 33`，最后追加一层 Teacher。恢复训练时以实际配置为准。
 
-| 项目         | [LEAGLE](../../examples/train/qwen3_4b_700k_offline/train_leagle.sh)                                             | [DSpark](../../examples/train/qwen3_4b_700k_offline/train_dspark.sh)                                         |
+| 项目         | [LEAGLE](../../scripts/hs_compression/train_leagle.sh)                                             | [DSpark](../../scripts/hs_compression/train_dspark.sh)                                         |
 | ------------ | ---------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
 | 预测路径     | 新模型默认 TTT 7 步，每次预测 1 个 token，可改为块自回归                                                         | 每块 7 个 token，启用 Markov 和置信度头                                                                      |
 | 输入融合     | [FC 后归一化](../../src/speculators/models/leagle/core.py#L739)                                                  | [复用 DFlash 的 FC 和归一化](../../src/speculators/models/dflash/core.py#L282)                               |
@@ -259,7 +259,7 @@ LEAGLE 也能移除压缩适配器并直接读取原始 HS。其循环推理需�
 
 ## 3. 缓存接入
 
-启用[生成端连接器](../../hs_connectors/src/hs_connectors/speczip_hidden_states_connector.py)后，只有压缩文件经过共享目录。[离线生成入口](../../src/speculators/data_generation/offline_runner.py)直接归档结果，全程无需逆 PCA。已有完整原始缓存可使用[转码脚本](../../scripts/speczip.py)。在线训练由 [SpecZipTransfer](../../hs_connectors/src/hs_connectors/transfer.py) 接收压缩文件，BF16 和 FP8 模式也兼容原始 BF16 响应。
+启用[生成端连接器](../../hs_connectors/src/hs_connectors/speczip_hidden_states_connector.py)后，只有压缩文件经过共享目录。[离线生成入口](../../src/speculators/data_generation/offline_runner.py)直接归档结果，全程无需逆 PCA。已有完整原始缓存可使用[转码脚本](../../scripts/hs_compression/speczip.py)。在线训练由 [SpecZipTransfer](../../hs_connectors/src/hs_connectors/transfer.py) 接收压缩文件，BF16 和 FP8 模式也兼容原始 BF16 响应。
 
 ## 4. 实验与验收
 

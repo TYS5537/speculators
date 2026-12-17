@@ -8,7 +8,7 @@ from hs_connectors.speczip import SpecZipCodec
 from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 
-from scripts import speczip
+from scripts.hs_compression import speczip
 
 
 def _write_sample(path, idx, size=128):

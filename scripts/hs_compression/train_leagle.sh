@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Qwen3-4B LEAGLE on the SpecZip cache. Run from the repository root.
 set -euo pipefail
-source "$(dirname "${BASH_SOURCE[0]}")/../common/qwen3_4b_offline.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/qwen3_4b_offline.sh"
 
 NUM_LAYERS="${NUM_LAYERS:-1}"
 [[ "$NUM_LAYERS" =~ ^[1-9][0-9]*$ ]] || fail "NUM_LAYERS must be a positive integer."

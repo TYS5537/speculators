@@ -326,7 +326,8 @@ class SpecZipTransfer(FileTransfer):
         path = self.hidden_states_path / "speczip.safetensors"
         if not path.is_file():
             raise FileNotFoundError(
-                f"Missing SpecZip codec at {path}. Fit it with scripts/speczip.py "
+                f"Missing SpecZip codec at {path}. "
+                "Fit it with scripts/hs_compression/speczip.py "
                 "or select a calibrated --hidden-states-path."
             )
         return SpecZipCodec.load(path)
