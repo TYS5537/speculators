@@ -136,7 +136,9 @@ def validate_existing_hidden_states(
     for index in indices:
         path = output_path / f"hs_{index}.safetensors"
         item = dataset[index]
-        tokens = item["input_ids"].tolist()
+        tokens = item["input_ids"]
+        if not isinstance(tokens, list):
+            tokens = tokens.tolist()
         allow_prefix = any(
             isinstance(message.get("content"), list)
             for message in item.get("messages", [])

@@ -158,7 +158,8 @@ def build_client_item(
     Text-only EAGLE-3 models (e.g. Llama) use a plain tokenizer, so
     ``messages`` is never created and this guard is a no-op.
     """
-    out_dict: dict = {"input_ids": dataset_item["input_ids"].tolist()}
+    ids = dataset_item["input_ids"]
+    out_dict: dict = {"input_ids": ids if isinstance(ids, list) else ids.tolist()}
 
     if "messages" in dataset_item and _has_multimodal_content(dataset_item["messages"]):
         out_dict["messages"] = dataset_item["messages"]
@@ -382,6 +383,12 @@ class ArrowDataset(BaseDataset):
             # request too, without rewriting Arrow or changing sampler row IDs.
             item = {
                 key: item[key][: self.max_len] for key in ("input_ids", "loss_mask")
+            }
+        elif isinstance(item["input_ids"], list) or isinstance(item["loss_mask"], list):
+            # Arrow saved without a torch format returns lists. Keep all tokens
+            # and message fields, and leave the underlying dataset unchanged.
+            item = item | {
+                key: torch.as_tensor(item[key]) for key in ("input_ids", "loss_mask")
             }
         return item
 

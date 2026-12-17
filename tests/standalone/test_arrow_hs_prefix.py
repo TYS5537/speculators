@@ -154,6 +154,7 @@ class ArrowHSPrefixTests(unittest.TestCase):
                 "_ValidatedHiddenStates",
                 "build_client_item",
                 "_has_multimodal_content",
+                "_split_teacher",
             },
             self.namespace,
         )

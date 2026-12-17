@@ -7,11 +7,14 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 import torch
+from datasets import Dataset, load_from_disk
 from hs_connectors.speczip import SpecZipCodec
+from hs_connectors.transfer import FileTransfer, SpecZipTransfer
 from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 
 from speculators.data_generation import offline_runner as runner
+from speculators.train.data import ArrowDataset
 
 
 def _payload():
@@ -101,6 +104,44 @@ def _codec(tmp_path, teacher="bf16"):
     )
     codec.save(tmp_path / "producer.safetensors")
     return codec
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_plain_arrow_generation_resume_and_training(tmp_path, monkeypatch, packed):
+    data = tmp_path / "data"
+    row = {"input_ids": [1, 2], "loss_mask": [0, 1], "seq_len": 2}
+    Dataset.from_list([row]).save_to_disk(str(data))
+    dataset = load_from_disk(str(data))
+    assert isinstance(dataset[0]["input_ids"], list)
+
+    factory, _ = _service(monkeypatch)
+    args = _args(tmp_path, preprocessed_data=str(data))
+    sample = _payload()
+    if packed:
+        sample = _codec(tmp_path).encode(sample)
+        args.speczip_codec = str(tmp_path / "producer.safetensors")
+    source = tmp_path / "response.safetensors"
+    save_file(sample, source)
+    generate = AsyncMock(return_value=str(source))
+    monkeypatch.setattr(runner, "generate_hidden_states_async", generate)
+
+    asyncio.run(runner.run_generation(args, dataset))
+    assert generate.await_args.args[2] == {"idx": 0, "input_ids": [1, 2]}
+    asyncio.run(runner.run_generation(args, dataset))
+    factory.assert_called_once()
+    generate.assert_awaited_once()
+
+    transfer = SpecZipTransfer if packed else FileTransfer
+    training = ArrowDataset(
+        max_len=8,
+        datapath=str(data),
+        transfer=transfer(tmp_path / "cache"),
+        on_missing="raise",
+    )
+    batch = training[0]
+    assert batch["input_ids"].tolist() == row["input_ids"]
+    assert batch["loss_mask"].tolist() == row["loss_mask"]
+    assert training.data[0] == row
 
 
 @pytest.mark.parametrize("legacy", [True, False])
