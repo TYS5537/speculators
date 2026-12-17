@@ -7,6 +7,7 @@ Wired into `make style` (regenerate) and `make quality` (check).
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -19,7 +20,7 @@ BANNER = """\
 # ============================================================================
 # AUTO-GENERATED — do not edit directly.
 # Source of truth: src/speculators/provenance.py
-# Regenerate with: make style   (or: python scripts/sync_provenance.py)
+# Regenerate with: make style   (or: python tools/sync_provenance.py)
 # ============================================================================
 """
 
@@ -51,7 +52,7 @@ def main() -> None:
         if actual != expected:
             print(
                 f"ERROR: {DST} is out of sync with {SRC}.\n"
-                "Run `make style` (or: python scripts/sync_provenance.py) to update.",
+                "Run `make style` (or: python tools/sync_provenance.py) to update.",
                 file=sys.stderr,
             )
             sys.exit(1)
@@ -62,7 +63,7 @@ def main() -> None:
         )
         tmp_path = Path(tmp)
         try:
-            with open(fd, "w", encoding="utf-8") as f:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(expected)
             tmp_path.replace(DST)
         finally:

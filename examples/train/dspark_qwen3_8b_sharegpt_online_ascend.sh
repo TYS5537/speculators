@@ -3,7 +3,6 @@
 #
 # Runs the full online DSpark training pipeline on Ascend: data preparation,
 # vLLM server launch, and training with hidden states generated on-the-fly.
-# DSpark extends DFlash with a Markov head and a confidence head.
 #
 # Usage: Keep copies beside common/, modify the configuration variables, then run:
 #   bash examples/train/dspark_qwen3_8b_sharegpt_online_ascend.sh

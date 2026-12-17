@@ -18,7 +18,7 @@ test-drafters:
 
 # Lightweight gate: no training dependencies, no new or growing lint debt.
 lint:
-	$(PYTHON) scripts/quality/check_lint.py
+	$(PYTHON) tools/quality/check_lint.py
 	$(PYTHON) -m ruff format --check
 
 # Show every finding, including the documented C901 refactoring backlog.
@@ -31,7 +31,7 @@ quality: lint
 	@echo "Running quality checks"
 	python -m mdformat --check $(MDFILES)
 	mypy --check-untyped-defs
-	python scripts/sync_provenance.py --check
+	$(PYTHON) tools/sync_provenance.py --check
 
 # style the code according to accepted standards for the repo
 # Note: We run `ruff format` twice. Once to fix long lines before lint check
@@ -42,4 +42,4 @@ style:
 	ruff check --fix
 	ruff format --silent
 	python -m mdformat $(MDFILES)
-	python scripts/sync_provenance.py
+	$(PYTHON) tools/sync_provenance.py

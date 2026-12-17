@@ -1,17 +1,11 @@
 #!/bin/bash
 # Online DSpark Training Script
 #
-# Runs the full online DSpark training pipeline using the unified `speculators`
-# CLI end-to-end: vLLM server launch, data preparation, and training (with
-# hidden states generated on-the-fly from the live server). DSpark extends
-# DFlash with a Markov head (intra-block token dependency) and a confidence
-# head (per-position acceptance prediction); the pipeline is the DFlash one
-# plus a few DSpark-specific flags.
+# Launch vLLM, prepare data and train DSpark with live hidden states.
 #
 # For natural-language datasets (sharegpt/ultrachat), `prepare-data` derives
 # loss masks from vLLM's render boundaries, so it needs a live server via
-# `--render-endpoint`. The vLLM server is therefore launched FIRST; the same
-# server also streams hidden states during training.
+# `--render-endpoint`. The same server streams hidden states during training.
 #
 # Usage: Copy this script, modify the configuration variables below, then run:
 #   bash examples/train/dspark_qwen3_0_6b_sharegpt_online.sh
@@ -21,9 +15,7 @@
 
 ### Example E2E run for DSpark Qwen3-0.6B on 5k samples from ShareGPT ###
 
-# Note: With just 5k samples, performance will be low, but it is enough to verify
-# the pipeline works and DSpark is learning (the Markov head should lift
-# later-position accuracy over plain DFlash).
+# Use this small run to verify the pipeline and check that DSpark is learning.
 
 set -euo pipefail
 source ./examples/train/common/vllm_server.sh

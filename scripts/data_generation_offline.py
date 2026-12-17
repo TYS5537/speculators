@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
 """
-Offline Hidden States Generation Pipeline
-
-This script generates hidden states and saves them to disk for offline training.
+Generate hidden states for offline DSpark and LEAGLE training.
 
 Usage:
-    python data_generation_offline.py \
-        --model meta-llama/Llama-3.1-8B-Instruct \
-        --preprocessed-data sharegpt \
+    python scripts/data_generation_offline.py \
+        --model ../../Qwen3-4B --endpoint http://127.0.0.1:8003/v1 \
+        --preprocessed-data ../../datasets/open_perfectblend_qwen3_4b_700k \
         --output ./training_data \
         --max-samples 5000
 """
@@ -41,7 +39,7 @@ def main():
     args = parse_args()
     setup_root_logger()
 
-    logger.info("EAGLE Offline Data Generation")
+    logger.info("Generating offline hidden states for DSpark and LEAGLE")
 
     dataset = load_from_disk(args.preprocessed_data)
 

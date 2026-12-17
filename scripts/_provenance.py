@@ -1,7 +1,7 @@
 # ============================================================================
 # AUTO-GENERATED — do not edit directly.
 # Source of truth: src/speculators/provenance.py
-# Regenerate with: make style   (or: python scripts/sync_provenance.py)
+# Regenerate with: make style   (or: python tools/sync_provenance.py)
 # ============================================================================
 """Shared provenance helpers for reproducibility artifacts.
 

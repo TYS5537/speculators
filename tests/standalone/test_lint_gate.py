@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location(
-    "lint_gate", ROOT / "scripts/quality/check_lint.py"
+    "lint_gate", ROOT / "tools/quality/check_lint.py"
 )
 gate = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(gate)

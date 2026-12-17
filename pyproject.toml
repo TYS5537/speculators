@@ -284,6 +284,11 @@ select = [
     "PLR0915", # allow long parse_args functions
 ]
 
+"tools/**/*.py" = [
+    "INP001", # standalone repository maintenance commands
+    "T201", # print diagnostics to the terminal
+]
+
 "examples/**/*.py" = [
     "INP001",   # allow implicit namespace packages in examples
     "T201",     # print() is the UI in demos

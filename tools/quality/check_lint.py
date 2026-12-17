@@ -14,7 +14,7 @@ import sys
 from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[2]
-BASELINE = ROOT / "scripts/quality/lint_baseline.json"
+BASELINE = Path(__file__).with_name("lint_baseline.json")
 _MAX_COMPLEXITY = 10
 _COMPLEXITY_MESSAGE = re.compile(r"`([^`]+)` is too complex \((\d+) > (\d+)\)")
 _DEFINITIONS = (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)

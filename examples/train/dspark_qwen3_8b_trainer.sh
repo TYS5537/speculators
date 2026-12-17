@@ -16,9 +16,7 @@ configure_ascend_training_env
 export NO_PROXY=localhost,127.0.0.1,80.5.5.45,80.5.5.44,80.5.5.54 no_proxy=localhost,127.0.0.1,80.5.5.45,80.5.5.44,80.5.5.54
 # ============ Configuration ============
 MODEL="/mnt/pipeline-data/beta_lab/weights/Qwen3-8B"
-DATASET="sharegpt"                # sharegpt, ultrachat, or path to custom data
 VLLM_PORT=8000
-MAX_SAMPLES=5000
 SEQ_LENGTH=8192
 EPOCHS=10
 LR=6e-4
@@ -53,33 +51,16 @@ SSAL_CURRICULUM_START=0.1
 SSAL_CURRICULUM_END=0.6
 
 
-# Ascend NPU assignments (online training needs separate devices for vLLM/training)
-VLLM_NPUS="0,1,2,3"
+# Keep training devices separate from dspark_qwen3_8b_server.sh.
 TRAIN_NPUS="4,5,6,7"
 NUM_TRAIN_NPUS=4
 
-# Extra vLLM arguments for Ascend. Remove --enforce-eager if your stack supports
-# graph mode for this path.
-#VLLM_EXTRA_ARGS=(--enforce-eager --data-parallel-size 4)
-# =======================================
-
-# Step 1: Prepare data
-echo "=== Step 1: Preparing data ==="
-# python scripts/prepare_data.py \
-#     --model "$MODEL" \
-#     --data "$DATASET" \
-#     --output "$OUTPUT_DIR" \
-#     --max-samples "$MAX_SAMPLES" \
-#     --seq-length "$SEQ_LENGTH" \
-#     --disable-thinking
-
-# Step 3: Train the selected architecture against the live vLLM server
 LOG_DIR="$OUTPUT_DIR/logs"
 mkdir -p "$LOG_DIR"
 LOG_FILE="$LOG_DIR/train_$(date +%Y%m%d_%H%M%S).log"
 PID_FILE="$LOG_DIR/train.pid"
 
-echo "=== Step 3: Training on Ascend NPU(s): $TRAIN_NPUS ==="
+echo "Training DSpark on Ascend NPUs $TRAIN_NPUS"
 # The Arrow directory below must itself have been regenerated/prepared with
 # --disable-thinking; training consumes its token IDs without re-rendering.
 nohup env ASCEND_RT_VISIBLE_DEVICES="$TRAIN_NPUS" torchrun \
