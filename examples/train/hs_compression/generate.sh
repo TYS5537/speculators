@@ -2,7 +2,11 @@
 # Run from the repository root. LEAGLE and DSpark share this Qwen3-4B cache.
 set -euo pipefail
 
-SERVER="$(dirname "$0")/../leagle_qwen3_4b_700k/server.sh"
+# Use this checkout for both extraction passes and the SpecZip fit, even if
+# the Python environment contains an older installation.
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+export PYTHONPATH="$REPO_ROOT/src:$REPO_ROOT/hs_connectors/src:$REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}"
+SERVER="$REPO_ROOT/examples/train/leagle_qwen3_4b_700k/server.sh"
 # Training resume settings must not change the five taps of this shared cache.
 unset RESUME DRAFT_MODEL
 export VLLM_NPUS="${VLLM_NPUS:-0,1,2,3,4,5,6,7}"

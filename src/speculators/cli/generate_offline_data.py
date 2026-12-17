@@ -84,7 +84,7 @@ def generate_offline_data(
 
 def _run(args) -> None:
     setup_root_logger()
-    logger.info("EAGLE Offline Data Generation")
+    logger.info("Offline HS generation using %s", _offline_runner.__file__)
     try:
         dataset = load_from_disk(args.preprocessed_data)
         asyncio.run(_offline_runner.run_generation(args, dataset, log=logger))

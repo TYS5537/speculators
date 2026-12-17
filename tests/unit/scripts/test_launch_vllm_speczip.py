@@ -29,7 +29,7 @@ export DATA_PATH="prepared data" PYTHON=mock_python
 mkdir "$DATA_PATH"
 export BASH_ENV="$PWD/stubs"
 cat > "$BASH_ENV" <<'SH'
-env() { echo "server $*"; }
+env() { echo "server $*"; echo "imports ${PYTHONPATH:-}"; }
 curl() {
     # Only report readiness after the mock launch has been captured.
     [[ -n "${VLLM_PID:-}" ]] || return 1
@@ -38,6 +38,7 @@ curl() {
 kill() { echo "stopped $*"; }
 mock_python() {
     echo "python $*"
+    echo "imports ${PYTHONPATH:-}"
     if [[ "$1" == scripts/speczip.py ]]; then
         mkdir -p "$SPECZIP_CACHE"
         touch "$SPECZIP_CACHE/speczip.safetensors"
@@ -99,9 +100,20 @@ touch "$RESAMPLED_DIR/ready.json"
 
 
 def test_offline_recipe_calibrates_then_generates_on_eight_npus():
-    result = run_offline_recipe()
+    root = Path(__file__).resolve().parents[3]
+    result = run_offline_recipe(
+        "export PYTHONPATH=old-install\n"
+        f'(cd "{root.as_posix()}" && echo "checkout $PWD")'
+    )
     assert result.returncode == 0, result.stderr
     lines = result.stdout.splitlines()
+    checkout = next(
+        line.removeprefix("checkout ") for line in lines if line.startswith("checkout ")
+    )
+    # Both servers, both generation clients, and the codec fit use this checkout.
+    imports = [line for line in lines if line.startswith("imports ")]
+    path = f"{checkout}/src:{checkout}/hs_connectors/src:{checkout}:old-install"
+    assert imports == [f"imports {path}"] * 5
     raw, packed = [line for line in lines if line.startswith("server ")]
     first, fit, full = [line for line in lines if line.startswith("python ")]
     stops = [i for i, line in enumerate(lines) if line.startswith("stopped ")]
