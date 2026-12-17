@@ -2,6 +2,31 @@
 
 `speczip` 后端已经接入 [LEAGLE](algorithms/leagle.md) 和 [DSpark](algorithms/dspark.md)。辅助层使用 PCA–RWF，Teacher 默认保留 BF16 HS，也可选择 FP8 量化 HS 或[自适应 Top-K 概率分布](#topk-teacher)。三种模式均保留原始 token ID。两个模型可以共用缓存。真实训练的接受长度和吞吐仍需分别测量。
 
+## 重采样时同步保存完整 HS
+
+从原始对话开始时，可用 [resample_and_generate.sh](../../examples/train/leagle_qwen3_4b_700k/resample_and_generate.sh) 同时生成回答和离线训练数据。在仓库根目录执行，默认使用本地 `../../Qwen3-4B`、8 张 NPU、并发 32、每次回答最多 8192 个 token。输入是 `messages`、`conversations` 或 `prompt` 格式的 JSON/JSONL，省略 `SOURCE_DATASET` 时使用 `open-perfectblend`。已有预处理 Arrow 数据可继续使用下方的 `generate.sh`。
+
+```bash
+export RESAMPLED_DIR=./resampled_hs/qwen3_4b_smoke
+SOURCE_DATASET=./chats.jsonl MAX_SAMPLES=64 VLLM_NPUS=0 CONCURRENCY=4 \
+    bash examples/train/leagle_qwen3_4b_700k/resample_and_generate.sh
+cat "$RESAMPLED_DIR/ready.json"
+
+# 以下两个训练任务分开运行
+bash examples/train/qwen3_4b_700k_offline/train_leagle.sh
+bash examples/train/qwen3_4b_700k_offline/train_dspark.sh
+```
+
+生成时 `MAX_SAMPLES` 限制输入会话数，省略时处理全部可用会话。多轮对话每次使用之前重采样的回答，每轮单独生成一行，只有当轮回答的 Loss Mask 为 1。训练时 `MAX_SAMPLES` 仍按 Arrow 行数计算。默认输出目录为 `./resampled_hs/qwen3_4b_700k/`，服务启动记录和临时文件在相邻的 `.generation/` 目录。
+
+**默认无损范围**。五层辅助 HS 与最终 Teacher HS 均保留服务返回的原始 BF16，每个 token 约 30 KiB，另有 token ID、Arrow 和文件元数据。请预留足够磁盘空间。只有显式传入已有 `SPECZIP_CODEC` 才会启用有损压缩。生成端不裁剪、补零或替换末位 HS。解码与整段前向的浮点运算顺序可能不同，不能保证两个独立运行逐位相同。
+
+[专用调度器](../../hs_connectors/src/hs_connectors/final_token_scheduler.py) 面向 [vLLM 0.27.1 同步调度接口](https://github.com/vllm-project/vllm/blob/v0.27.1/vllm/v1/core/sched/scheduler.py#L1927-L1943)。请求遇到 EOS、停止 token 或生成长度上限时，保留 KV，额外处理一次最后的真实 token。额外预测不会进入回答、下一轮历史或训练数据。该路径用于单条非流式输出，不使用字符串停止、logprobs 或结构化解码。原始[连接器会排除最后一个采样结果](https://github.com/vllm-project/vllm/blob/v0.27.1/vllm/distributed/kv_transfer/kv_connector/v1/example_hidden_states_connector.py#L481-L484)。若文件恰好只缺最后一行且此前 token 全部正确，客户端用完整原始 token ID 回放一次。上下文不足以回放、长度仍不符或 token 错位时，任务报错并停止发布，需保证服务的上下文可容纳完整序列和额外一步。
+
+每个完整会话独立提交。中断后使用相同模型、数据和参数重跑可跳过已完成会话。更换输入、上限、权重或码本时请另选目录。工作目录和输出目录需要支持文件锁与硬链接。保留 `.work/` 以便断点恢复，最终 HS 文件通过硬链接共享同一份数据。
+
+完成后 `data/` 存放 Arrow 与 `token_freq.pt`，`hidden_states/` 存放按原始会话和轮次排列的 HS。检查 `ready.json` 的 `conversations`、`rows`、`replays` 和 `max_seq_len`。大量回放意味着需要检查后端是否使用了专用调度器。两套离线脚本在设置 `RESAMPLED_DIR` 后会校验数据和缓存，并默认把训练长度设为至少 3072、能容纳最长样本的 128 倍数。长样本可能显著增加显存占用。显式设置较小的 `SEQ_LENGTH` 会在训练时截断长样本，磁盘数据保持完整。
+
 ## 边生成边压缩，直接写离线缓存
 
 以下命令在仓库根目录执行，服务端和离线端都需要安装本仓库的 `hs_connectors` 和 `speculators`，并能访问支持文件锁和硬链接的共享目录。服务端依赖 [vLLM 的异步隐藏状态写入接口](https://github.com/vllm-project/vllm/blob/v0.27.1/vllm/distributed/kv_transfer/kv_connector/v1/example_hidden_states_connector.py)。
@@ -139,7 +164,7 @@ python scripts/speczip.py --input-dir ./cache/bf16 \
 
 ### 离线训练
 
-独立入口 [train_leagle.sh](../../examples/train/qwen3_4b_700k_offline/train_leagle.sh) 和 [train_dspark.sh](../../examples/train/qwen3_4b_700k_offline/train_dspark.sh) 只读本地 SpecZip 缓存，不启动或探测 vLLM。默认使用卡 0–7，两个任务请分开运行。模型和 Arrow 数据路径须与生成缓存时一致。原有的在线训练入口保持不变。
+独立入口 [train_leagle.sh](../../examples/train/qwen3_4b_700k_offline/train_leagle.sh) 和 [train_dspark.sh](../../examples/train/qwen3_4b_700k_offline/train_dspark.sh) 只读本地缓存，不启动或探测 vLLM。默认使用卡 0–7，两个任务请分开运行。模型和 Arrow 数据路径须与生成缓存时一致。原有的在线训练入口保持不变。
 
 完整缓存默认位于 `./zipped_hs/qwen3_4b_700k/`。从仓库根目录任选一个脚本运行。预览训练命令可在命令前加 `DRY_RUN=1`，此时不读取数据或创建输出目录。
 

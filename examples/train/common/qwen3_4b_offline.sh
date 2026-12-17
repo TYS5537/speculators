@@ -20,6 +20,7 @@ fi
 # from the number of files: a gap must not silently change the validation set.
 check_offline_data() {
     "$PYTHON" - "$@" <<'PY'
+import json
 import os
 import sys
 from pathlib import Path
@@ -32,15 +33,16 @@ algorithm, *args = sys.argv[1:]
 cfg = TrainConfig.resolve(args).flatten()
 if cfg["speculator_type"] != algorithm:
     sys.exit(f"Expected a {algorithm} checkpoint. Check OUTPUT_DIR.")
-if cfg["legacy_data"] or not cfg.get("hidden_states_path"):
-    sys.exit("Expected an Arrow dataset and a SpecZip cache.")
+backend = cfg["hidden_states_backend"]
+if cfg["legacy_data"] or not cfg.get("hidden_states_path") or backend not in ("file", "speczip"):
+    sys.exit("Expected an Arrow dataset and a local HS cache.")
 cache = Path(cfg["hidden_states_path"])
 if os.environ.get("SPECZIP_CACHE") and Path(os.environ["SPECZIP_CACHE"]).resolve() != cache.resolve():
     sys.exit("SPECZIP_CACHE conflicts with the saved run.")
 if os.environ.get("MAX_SAMPLES") and int(os.environ["MAX_SAMPLES"]) != cfg["max_samples"]:
     sys.exit("MAX_SAMPLES conflicts with the saved train/validation split.")
 data = Path(cfg["data_path"])
-if not (cache / "speczip.safetensors").is_file():
+if backend == "speczip" and not (cache / "speczip.safetensors").is_file():
     sys.exit(f"Missing SpecZip codebook in {cache}. Check SPECZIP_CACHE.")
 if not data.is_dir() or not Path(cfg["verifier_name_or_path"]).is_dir():
     sys.exit("Check MODEL and DATA_PATH. Run from the repository root.")
@@ -48,6 +50,23 @@ if algorithm == "leagle" and not (data / "token_freq.pt").is_file():
     if not all((data / f"{name}-151936.npy").is_file() for name in ("d2t", "t2d")):
         sys.exit(f"Missing token_freq.pt or paired full vocabulary mappings in {data}.")
 rows = len(load_from_disk(str(data)))
+root = cache.resolve().parent
+if os.environ.get("RESAMPLED_DIR") and Path(os.environ["RESAMPLED_DIR"]).resolve() != root:
+    sys.exit("RESAMPLED_DIR conflicts with the saved run.")
+if backend == "file" or os.environ.get("RESAMPLED_DIR") or (root / "identity.json").exists():
+    if not (root / "ready.json").is_file():
+        sys.exit("Resampling is incomplete. Finish generation before offline training.")
+    ready = json.loads((root / "ready.json").read_text(encoding="utf-8"))
+    if cfg["total_seq_len"] < ready["max_seq_len"]:
+        print(f"Warning: SEQ_LENGTH={cfg['total_seq_len']} truncates long rows. "
+              f"Full dataset maximum is {ready['max_seq_len']} tokens.", file=sys.stderr)
+    if (cache.resolve() != root / "hidden_states" or data.resolve() != root / "data"
+            or ready["backend"] != backend or ready["rows"] != rows):
+        sys.exit("Resampled data, backend and cache must match the same completed run.")
+    identity = json.loads((root / "identity.json").read_text(encoding="utf-8"))["identity"]
+    if (identity["target_layer_ids"] != list(cfg["target_layer_ids"])
+            or identity["model"] != str(Path(cfg["verifier_name_or_path"]).resolve())):
+        sys.exit("Model or target layers differ from the resampling run.")
 count = min(rows, cfg["max_samples"] or rows)
 split = int(count * cfg["train_data_ratio"])
 if not 0 < split < count:
@@ -57,7 +76,7 @@ gap = next((i for i in range(count) if i not in existing), None)
 if gap is not None:
     sys.exit(f"Missing {cache / f'hs_{gap}.safetensors'} among the first {count} rows. "
              "Finish generation or set MAX_SAMPLES to the generated prefix for a new run.")
-print(f"SpecZip cache {cache} covers {count} rows ({split} train, {count - split} validation).")
+print(f"{backend} cache {cache} covers {count} rows ({split} train, {count - split} validation).")
 PY
 }
 
@@ -79,10 +98,29 @@ launch_offline() {
         # Inherit the original cache, data prefix, and model hyperparameters.
         args=(--config "$checkpoints/run.yaml" --resume-from-checkpoint)
     else
+        local backend=speczip cache="${SPECZIP_CACHE:-./zipped_hs/qwen3_4b_700k}"
+        if [[ -n "${RESAMPLED_DIR:-}" ]]; then
+            [[ -z "${SPECZIP_CACHE:-}" ]] || fail "Set only one of RESAMPLED_DIR and SPECZIP_CACHE."
+            DATA_PATH="${RESAMPLED_DIR%/}/data"
+            cache="${RESAMPLED_DIR%/}/hidden_states"
+            [[ -f "$cache/speczip.safetensors" ]] || backend=file
+            # Keep final-token supervision when a regenerated chat exceeds 3072 tokens.
+            if [[ -z "${SEQ_LENGTH:-}" && -f "$RESAMPLED_DIR/ready.json" ]]; then
+                SEQ_LENGTH="$("$PYTHON" - "$RESAMPLED_DIR/ready.json" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as source:
+    longest = json.load(source)["max_seq_len"]
+print(max(3072, ((longest + 127) // 128) * 128))
+PY
+)"
+            fi
+        fi
         args=(
             --speculator-type "$method" --no-resume-from-checkpoint
             --verifier-name-or-path "${MODEL:-../../Qwen3-4B}" --data-path "$DATA_PATH"
-            --hidden-states-path "${SPECZIP_CACHE:-./zipped_hs/qwen3_4b_700k}"
+            --hidden-states-backend "$backend" --hidden-states-path "$cache"
             --target-layer-ids 1 9 17 25 33 --draft-attn-impl sdpa
             --epochs "${EPOCHS:-$epochs}" --seed "${SEED:-42}" --run-name "$run" --logger tensorboard
             --total-seq-len "${SEQ_LENGTH:-3072}" --train-data-ratio "${TRAIN_DATA_RATIO:-0.9}"
@@ -95,7 +133,7 @@ launch_offline() {
         )
         if [[ -n "${MAX_SAMPLES:-}" ]]; then args+=(--max-samples "$MAX_SAMPLES"); fi
     fi
-    args+=(--hidden-states-backend speczip --on-missing raise
+    args+=(--on-missing raise
            --save-path "$checkpoints" --log-dir "$out/tensorboard")
 
     configure_ascend_training_env

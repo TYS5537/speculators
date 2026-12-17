@@ -16,14 +16,15 @@ from scripts import launch_vllm
 from tests.standalone.test_qwen4b_bestarch_scripts import run_shell
 
 
-def run_offline_recipe(settings=""):
+def run_offline_recipe(settings="", filename="generate.sh"):
     """Run both Bash scripts in a temporary directory with mocked vLLM and CLI."""
     root = Path(__file__).resolve().parents[3]
-    script = root / "examples/train/leagle_qwen3_4b_700k/generate.sh"
+    script = root / "examples/train/leagle_qwen3_4b_700k" / filename
     return run_shell(
         r"""
 unset VLLM_NPUS VLLM_PORT CONCURRENCY MAX_SAMPLES SPECZIP_CODEC SPECZIP_CACHE
 unset SPECZIP_RATIO TEACHER_COMPRESSION TEACHER_THRESHOLD RESUME DRAFT_MODEL MODEL
+unset SOURCE_DATASET RESAMPLED_DIR MAX_TOKENS
 export DATA_PATH="prepared data" PYTHON=mock_python
 mkdir "$DATA_PATH"
 export BASH_ENV="$PWD/stubs"
@@ -49,6 +50,36 @@ SH
         + settings
         + f'\nbash "{script.as_posix()}"\n'
     )
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_resample_recipe_uses_dedicated_sync_scheduler(packed):
+    settings = "export MAX_SAMPLES=9 SOURCE_DATASET=source.jsonl"
+    if packed:
+        settings += "\nexport SPECZIP_CODEC=codec.safetensors\ntouch codec.safetensors"
+    result = run_offline_recipe(settings, filename="resample_and_generate.sh")
+    assert result.returncode == 0, result.stderr
+    (server,) = (s for s in result.stdout.splitlines() if s.startswith("server "))
+    (client,) = (s for s in result.stdout.splitlines() if s.startswith("python "))
+    assert (
+        "--scheduler-cls hs_connectors.final_token_scheduler.FinalTokenScheduler"
+        in server
+    )
+    assert "--no-async-scheduling --no-enable-prefix-caching" in server
+    assert "--data-parallel-size 8" in server
+    assert "--provenance-dir" in server
+    assert "--provenance-dir" in client
+    assert "--target-layer-ids 1 9 17 25 33" in client
+    assert "scripts/resample_and_generate.py" in client
+    assert "--dataset source.jsonl" in client
+    assert "--max-samples 9" in client
+    assert "--output-dir ./resampled_hs/qwen3_4b_700k" in client
+    if packed:
+        assert "--speczip-codec codec.safetensors" in server
+        assert "--speczip-codec codec.safetensors" in client
+    else:
+        assert "--hidden-states-backend file" in server
+        assert "--speczip-codec" not in client
 
 
 def test_offline_recipe_calibrates_then_generates_on_eight_npus():

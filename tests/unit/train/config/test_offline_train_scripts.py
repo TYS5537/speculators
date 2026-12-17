@@ -1,5 +1,6 @@
 """Offline launchers use the original training recipes and only local rows."""
 
+import json
 import os
 import shlex
 import subprocess
@@ -39,6 +40,8 @@ def _script(method, *, preview=True, cwd=ROOT, **env):
             "RESUME": "0",
             "TRAIN_NPUS": "",
             "SPECZIP_CACHE": "",
+            "RESAMPLED_DIR": "",
+            "SEQ_LENGTH": "",
             "MAX_SAMPLES": "",
             "OUTPUT_DIR": "",
             **env,
@@ -84,6 +87,59 @@ def test_offline_defaults_match_training_recipe(method):
         "num_workers",
         "prefetch_factor",
     }
+
+
+@pytest.mark.parametrize("method", ["leagle", "dspark"])
+@pytest.mark.parametrize("backend", ["file", "speczip"])
+def test_resampled_settings_survive_resume(tmp_path, method, backend):
+    root = tmp_path / "new chats"
+    cache = root / "hidden_states"
+    cache.mkdir(parents=True)
+    if backend == "speczip":
+        (cache / "speczip.safetensors").touch()
+    output = (tmp_path / "training").as_posix()
+    _, config = _preview(method, RESAMPLED_DIR=root.as_posix(), OUTPUT_DIR=output)
+    checkpoint = Path(output) / "checkpoints"
+    checkpoint.mkdir(parents=True)
+    (checkpoint / "run.yaml").write_text(config.dump_yaml(), encoding="utf-8")
+    _, resumed = _preview(method, OUTPUT_DIR=output, RESUME="1")
+    for run in [config, resumed]:
+        flat = run.flatten()
+        assert flat["hidden_states_backend"] == backend
+        assert flat["hidden_states_path"] == cache.as_posix()
+        assert flat["data_path"] == (root / "data").as_posix()
+        assert flat["on_missing"] == "raise"
+
+
+def test_require_complete_resampled_bundle(tmp_path):
+    root = tmp_path / "bundle"
+    cache = root / "hidden_states"
+    cache.mkdir(parents=True)
+    Dataset.from_dict({"seq_len": [10, 3100]}).save_to_disk(str(root / "data"))
+    for i in range(2):
+        (cache / f"hs_{i}.safetensors").touch()
+    env = {
+        "cwd": tmp_path,
+        "MODEL": tmp_path.as_posix(),
+        "RESAMPLED_DIR": "bundle",
+        "OUTPUT_DIR": "offline",
+    }
+    result = _script("dspark", preview=False, **env)
+    assert result.returncode != 0
+    assert "incomplete" in result.stderr
+    identity = {
+        "model": str(tmp_path.resolve()),
+        "target_layer_ids": [1, 9, 17, 25, 33],
+    }
+    (root / "identity.json").write_text(json.dumps({"identity": identity}))
+    (root / "ready.json").write_text(
+        json.dumps({"backend": "file", "rows": 2, "max_seq_len": 3100})
+    )
+    result = _script("dspark", preview=False, **env)
+    assert result.returncode == 0, result.stderr
+    assert "1 train, 1 validation" in result.stdout
+    log = next((tmp_path / "offline" / "logs").glob("*.log"))
+    assert "--total-seq-len 3200" in log.read_text()
 
 
 @pytest.mark.parametrize("method", ["leagle", "dspark"])

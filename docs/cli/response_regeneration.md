@@ -2,12 +2,15 @@
 
 Regenerates assistant responses in existing datasets using a vLLM-served model. Given a dataset containing conversations (e.g., Magpie, UltraChat, GSM8K), this pipeline extracts conversation turns, regenerates each assistant response turn-by-turn against the model's own prior outputs, and produces speculator-format training samples. For multi-turn conversations, each turn conditions on the regenerated history, producing on-policy training data.
 
-The pipeline consists of two entry points:
+Choose the entry point for your desired output.
 
 | Entry point                        | Purpose                                                        |
 | ---------------------------------- | -------------------------------------------------------------- |
 | `run_all.sh`                       | End-to-end pipeline: starts vLLM, regenerates responses, stops |
 | `speculators regenerate-responses` | Standalone response regeneration against a running vLLM server |
+| [`resample_and_generate.sh`](../../examples/train/leagle_qwen3_4b_700k/resample_and_generate.sh) | Regenerated Qwen3-4B conversations and complete offline HS for LEAGLE and DSpark |
+
+The [joint extraction recipe](../user_guide/hs_compression.md#重采样时同步保存完整-hs) saves raw BF16 by default. It processes the last generated token using the existing KV cache and preserves the original answer and loss mask. Each turn becomes one Arrow row paired with a hidden-state file. Wait for `ready.json` before training.
 
 ## run_all.sh
 

@@ -1,6 +1,7 @@
 """Shared response-regeneration helpers; entry points keep their row policies."""
 
 import hashlib
+import inspect
 import json
 import re
 from collections.abc import Callable, Iterator
@@ -315,7 +316,7 @@ def log_regeneration_summary(
 
 
 def read_generation(
-    data: dict[str, Any], sample_index: int
+    data: dict[str, Any], sample_index: int, *, allow_empty_text: bool = False
 ) -> tuple[list[int], list[int], dict[str, Any], list | None]:
     """Validate a chat completion and build its token boundary and history message."""
     choice = data["choices"][0]
@@ -325,7 +326,7 @@ def read_generation(
 
     # A tool call legitimately has empty content; only a wholly empty generation
     # corrupts the next prefix and must fail the conversation.
-    if not content and not tool_calls:
+    if not content and not tool_calls and not allow_empty_text:
         raise ValueError(f"empty assistant generation (sample {sample_index})")
 
     prompt_token_ids = data.get("prompt_token_ids")
@@ -345,7 +346,7 @@ def read_generation(
             "tool_calls": tool_calls,
         }
     else:
-        assistant_msg = {"role": "assistant", "content": content}
+        assistant_msg = {"role": "assistant", "content": content or ""}
 
     return input_ids, loss_mask, assistant_msg, tool_calls
 
@@ -387,7 +388,7 @@ async def regenerate_turns(
     """Append each generation, then replay its matching tool reply if available.
 
     The formatter receives the response, current history, and generation index.
-    It returns the output row, the assistant history message, and the tool calls.
+    It can await HS transfer before returning the row, history message and calls.
     """
     prefix = []
     results_by_turn = item.get("tool_results") or {}
@@ -406,7 +407,10 @@ async def regenerate_turns(
                 sampling_params=sampling_params,
             )
             data = await post_fn(payload)
-            sample, assistant, calls = format_sample(data, prefix, len(samples))
+            formatted = format_sample(data, prefix, len(samples))
+            if inspect.isawaitable(formatted):
+                formatted = await formatted
+            sample, assistant, calls = formatted
             samples.append(sample)
             prefix.append(assistant)
             if max_context_tokens is not None:
