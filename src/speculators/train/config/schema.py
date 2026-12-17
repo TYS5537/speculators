@@ -288,6 +288,12 @@ class DataArgs(_Group):
     total_seq_len: int = Field(
         default=8192, description="Maximum training sequence length, in tokens."
     )
+    max_samples: int | None = Field(
+        default=None,
+        ge=2,
+        description="Use only the first N Arrow rows before the train/validation "
+        "split. Matches generate-offline-data --max-samples.",
+    )
     train_data_ratio: float = Field(
         default=0.9,
         description="Fraction of the dataset used for training; the remainder is held "

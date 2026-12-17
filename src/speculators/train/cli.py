@@ -507,6 +507,7 @@ def main(cfg: TrainConfig):  # noqa: C901
         num_workers=args.num_workers,
         prefetch_factor=args.prefetch_factor,
         preprocess=preprocess,
+        max_samples=cfg.data.max_samples,
         train_data_ratio=args.train_data_ratio,
     )
 

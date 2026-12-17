@@ -254,6 +254,7 @@ class ArrowDataset(BaseDataset):
         pretokenized_text_only: bool = False,
         *,
         split: Literal["train", "validation", "val"] | None = None,
+        max_samples: int | None = None,
         train_ratio: float | None = None,
         generation_validation_retries: int | None = None,
         max_consecutive_generation_failures: int = 20,
@@ -281,6 +282,10 @@ class ArrowDataset(BaseDataset):
         if pretokenized_text_only and max_len < 1:
             raise ValueError("External Arrow requires a positive training max_len")
         self.data = load_from_disk(datapath)
+        # Generation numbers the original Arrow prefix. Split this view only
+        # afterwards so validation still reads hs_<original row>.safetensors.
+        if max_samples is not None and max_samples < len(self.data):
+            self.data = self.data.select(range(max_samples))
         if pretokenized_text_only:
             # External text Arrow may have no saved torch format. Select an
             # in-memory view without changing token values, masks, or row order.

@@ -61,6 +61,7 @@ def data_api():
             "BaseDataset",
             "ArrowDataset",
             "_has_multimodal_content",
+            "_split_teacher",
             "_ValidatedHiddenStates",
         )
     ]
@@ -146,7 +147,13 @@ def test_valid_native_cache_keeps_mask_and_hidden_alignment(data_api):
     assert row["lengths"].tolist() == [2]
 
 
-def test_loader_factory_uses_identical_positive_split_ratio(data_api):
+@pytest.mark.parametrize(
+    ("limit", "ratio", "boundary", "end"),
+    [(None, 0.1, 1, 10), (7, 0.9, 6, 7), (50, 0.9, 9, 10)],
+)
+def test_loader_factory_uses_identical_positive_split_ratio(
+    data_api, limit, ratio, boundary, end
+):
     namespace, _ = data_api
     path = ROOT / "src/speculators/train/dataloader.py"
     method = next(
@@ -181,7 +188,10 @@ def test_loader_factory_uses_identical_positive_split_ratio(data_api):
         num_workers=0,
         prefetch_factor=1,
         preprocess=None,
-        train_data_ratio=0.1,
+        train_data_ratio=ratio,
+        max_samples=limit,
     )
-    assert train.data["row_id"] == [0]
-    assert valid.data["row_id"] == list(range(1, 10))
+    assert train.data["row_id"] == list(range(boundary))
+    assert valid.data["row_id"] == list(range(boundary, end))
+    assert valid._map_to_file_idx(0) == boundary
+    assert valid._map_to_file_idx(len(valid) - 1) == end - 1

@@ -38,7 +38,7 @@ python -m speculators.train --speculator-type dspark \
 
 ### Data Arguments
 
-- **`--hidden-states-backend`** selects the transfer implementation. Use `file` for ordinary safetensors, `fp8` for FP8 files, `speczip` for [PCA–RWF caches](../user_guide/hs_compression.md), or `http` or `mooncake` for a remote service. SpecZip reads the teacher format from `speczip.safetensors` in the cache directory. Use `--teacher-compression fp8` with `scripts/speczip.py` to opt into lossy per-token FP8. Both modes deliver BF16 tensors to the trainer. Set `--on-missing raise` for a complete offline cache.
+- **`--hidden-states-backend`** selects the transfer implementation. Use `file` for ordinary safetensors, `fp8` for FP8 files, `speczip` for [PCA–RWF caches](../user_guide/hs_compression.md), or `http` or `mooncake` for a remote service. SpecZip reads the teacher format from `speczip.safetensors`. BF16 and FP8 caches supply dense teacher states. [Adaptive Top-K](../user_guide/hs_compression.md#topk-teacher) supplies sparse probabilities. The [offline launchers](../user_guide/hs_compression.md#离线训练) select `speczip` and set `--on-missing raise` to prevent online generation.
 
 - **`--data-path`** (str, default: `"./data"`) Path to the processed training data directory.
 
@@ -94,6 +94,7 @@ python -m speculators.train --speculator-type dspark \
 
 - **`--lr`** (float, default: `1e-3`) Learning rate.
 
+- **`--max-samples`** limits Arrow data to its first N rows before splitting. Use the same value as `generate-offline-data --max-samples` for a partial cache. Omit it to use all rows. Requires at least two rows and is incompatible with `--legacy-data`.
 - **`--train-data-ratio`** (float, default: `0.9`) Ratio of data to use for training, the rest of the provided data will be used for validation.
 
 - **`--no-resume-from-checkpoint`** (flag) Disable automatic checkpoint resumption. Without this flag, this script will automatically load the latest checkpoint in `{save-path}` if one exists.

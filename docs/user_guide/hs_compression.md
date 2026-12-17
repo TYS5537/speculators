@@ -137,22 +137,36 @@ python scripts/speczip.py --input-dir ./cache/bf16 \
 - **存储**。每个 token 取累计概率达到阈值的最小 K，保留原始概率、词表 ID 和剩余概率总和。阈值范围为 `(0, 1]`，默认 `0.999`，设为 `1` 时保留全词表。此模式无法恢复 Teacher HS。每条记录用 FP32 概率和 int32 ID，另有 FP32 尾部概率和 int64 偏移。Teacher 约占 `12 + 8 × mean_k` B/token，另加每个文件 8 B 和文件头。Qwen3-4B 的 BF16 Teacher 为 5,120 B/token，平均 K 达到 639 时 Top-K 已更大。观察生成进度的 `mean_k` 和结束日志中的 `mean_tail_mass` 与每 token 字节数。续跑统计只计新增行。
 - **训练**。[稀疏监督](../../src/speculators/models/sparse_teacher.py)支持全词表 CE 和 TV，包括示例的 0.1 CE + 0.9 TV。CE 保留投影后的原始 argmax。TV 对保留项逐项计算，把其余词合成一项，draft 仍按全词表归一化。合并尾部低估的单位置 TV 至多为该位置的 Teacher 尾部概率，忽略舍入时阈值 0.999 对应上限 0.001。这个界限不约束最终接受长度的变化。需要 Loop HS Loss、KL 或裁剪词表时请选择 BF16 或 FP8。训练得到的 checkpoint 不依赖 Top-K 文件。
 
-### 用完整缓存训练
+### 离线训练
 
-两套 Qwen3-4B 示例使用相同的 NPU，分开运行。模型和 Arrow 数据路径须与生成缓存时一致。对 LEAGLE 续训也要传入相同的 `SPECZIP_CACHE`。 如果使用上文离线转码的结果，将 `SPECZIP_CACHE` 改为对应的转码输出目录。
+独立入口 [train_leagle.sh](../../examples/train/qwen3_4b_700k_offline/train_leagle.sh) 和 [train_dspark.sh](../../examples/train/qwen3_4b_700k_offline/train_dspark.sh) 只读本地 SpecZip 缓存，不启动或探测 vLLM。默认使用卡 0–7，两个任务请分开运行。模型和 Arrow 数据路径须与生成缓存时一致。原有的在线训练入口保持不变。
+
+完整缓存默认位于 `./zipped_hs/qwen3_4b_700k/`。从仓库根目录任选一个脚本运行。预览训练命令可在命令前加 `DRY_RUN=1`，此时不读取数据或创建输出目录。
 
 ```bash
-SPECZIP_CACHE=./zipped_hs/qwen3_4b_700k OUTPUT_DIR=./output/leagle_sz16 \
-    bash examples/train/leagle_qwen3_4b_700k/train.sh
-
-SPECZIP_CACHE=./zipped_hs/qwen3_4b_700k OUTPUT_DIR=./output/dspark_sz16 \
-    bash examples/train/qwen3_4b_bestarch/train_dspark.sh
+bash examples/train/qwen3_4b_700k_offline/train_leagle.sh
+bash examples/train/qwen3_4b_700k_offline/train_dspark.sh
 ```
 
-设置 `SPECZIP_CACHE` 后，示例跳过在线服务探测，等价于为训练命令添加以下参数。缺失行会报错。未设置时保持原有的在线流程。
+如果生成时只写了前 10 万条，训练时也设置 `MAX_SAMPLES=100000`。两个脚本先截取 Arrow 前缀，再按默认的 `TRAIN_DATA_RATIO=0.9` 划分，前 9 万条训练，后 1 万条验证。缓存行号保持不变。未设置上限时使用整个数据集。启动前会检查码本文件和所选范围内的缓存文件名，发现缺行立即报告首个缺失文件，读取时再校验具体内容。
 
 ```bash
---hidden-states-backend speczip --hidden-states-path ./zipped_hs/qwen3_4b_700k --on-missing raise
+MAX_SAMPLES=100000 OUTPUT_DIR=./output/leagle_100k \
+    bash examples/train/qwen3_4b_700k_offline/train_leagle.sh
+
+MAX_SAMPLES=100000 OUTPUT_DIR=./output/dspark_100k \
+    bash examples/train/qwen3_4b_700k_offline/train_dspark.sh
+```
+
+使用自定义缓存时设置 `SPECZIP_CACHE`，例如 `SPECZIP_CACHE=./zipped_hs/qwen3_4b_700k_topk`。训练端从码本识别 BF16、FP8 或 Top-K。通过 `TRAIN_NPUS=0,1,2,3` 选择设备，进程数自动匹配。每个训练进程默认使用 `NUM_WORKERS=4` 个数据加载进程，每个加载进程的 `PREFETCH_FACTOR=2`。宿主机内存紧张时可调低这两个值。
+
+LEAGLE 默认训练 5 轮，输出到 `./output/qwen3_4b_700k_leagle_offline`。DSpark 默认训练 10 轮，输出到 `./output/qwen3_4b_700k_dspark_offline`。脚本在后台启动并打印 PID 和日志路径，日志位于 `$OUTPUT_DIR/logs/`，权重位于 `$OUTPUT_DIR/checkpoints/`。首次运行请选择未使用过的输出目录。
+
+从已有训练状态续跑时，指定原输出目录和 `RESUME=1`。训练参数、样本上限和缓存路径由 `checkpoints/run.yaml` 恢复。以下命令对应上面的 10 万条示例。
+
+```bash
+RESUME=1 OUTPUT_DIR=./output/leagle_100k bash examples/train/qwen3_4b_700k_offline/train_leagle.sh
+RESUME=1 OUTPUT_DIR=./output/dspark_100k bash examples/train/qwen3_4b_700k_offline/train_dspark.sh
 ```
 
 ### 训练完成后移除压缩适配器
@@ -163,8 +177,8 @@ SPECZIP_CACHE=./zipped_hs/qwen3_4b_700k OUTPUT_DIR=./output/dspark_sz16 \
 
 ```bash
 python scripts/launch_vllm.py eval ../../Qwen3-4B \
-    --spec-model ./output/dspark_sz16/checkpoints/checkpoint_best \
-    --provenance-dir ./output/dspark_sz16/serve
+    --spec-model ./output/qwen3_4b_700k_dspark_offline/checkpoints/checkpoint_best \
+    --provenance-dir ./output/qwen3_4b_700k_dspark_offline/serve
 ```
 
 LEAGLE 也能移除压缩适配器并直接读取原始 HS。其循环推理需要独立的运行时支持，当前分支提供 [LEAGLE 离线评测](algorithms/leagle.md#offline-acceptance-length-evaluation)。不要将 LEAGLE 的方法名改为 `dspark` 或 `eagle3`。
@@ -187,7 +201,7 @@ LEAGLE 也能移除压缩适配器并直接读取原始 HS。其循环推理需�
 
 两个新训练示例都使用 Open-PerfectBlend 700K、序列长度 3,072、最多 512 个锚点、主损失 0.1 CE + 0.9 TV。两个服务提取的辅助层顺序都是 `1, 9, 17, 25, 33`，最后追加一层 Teacher。恢复训练时以实际配置为准。
 
-| 项目         | [LEAGLE](../../examples/train/leagle_qwen3_4b_700k/train.sh)                                                     | [DSpark](../../examples/train/qwen3_4b_bestarch/train_dspark.sh)                                             |
+| 项目         | [LEAGLE](../../examples/train/qwen3_4b_700k_offline/train_leagle.sh)                                             | [DSpark](../../examples/train/qwen3_4b_700k_offline/train_dspark.sh)                                         |
 | ------------ | ---------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
 | 预测路径     | 新模型默认 TTT 7 步，每次预测 1 个 token，可改为块自回归                                                         | 每块 7 个 token，启用 Markov 和置信度头                                                                      |
 | 输入融合     | [FC 后归一化](../../src/speculators/models/leagle/core.py#L739)                                                  | [复用 DFlash 的 FC 和归一化](../../src/speculators/models/dflash/core.py#L282)                               |
@@ -222,7 +236,7 @@ LEAGLE 也能移除压缩适配器并直接读取原始 HS。其循环推理需�
 
 ## 4. 实验与验收
 
-1. **先验证文件缓存。** [LEAGLE](../../examples/train/leagle_qwen3_4b_700k/train.sh#L67) 和 [DSpark](../../examples/train/qwen3_4b_bestarch/train_dspark.sh#L43) 的训练脚本默认生成后删除。离线实验用独立目录，显式统一 `--hidden-states-path`。首轮 `--on-missing generate --on-generate cache`，缓存覆盖全部评测行后，复用轮改为 `--on-missing raise`。计入一次性生成成本，避免把重新提取混入读取吞吐。
+1. **先验证文件缓存。** [离线训练](#离线训练)固定使用 `--on-missing raise`。两个架构共用相同的 `SPECZIP_CACHE` 和 `MAX_SAMPLES`，分别保存训练输出。计入一次性生成成本，避免把重新提取混入读取吞吐。
 2. **先测数据正确性。** 校准集与评估集分离，记录模型与校准参数哈希。比对新生成和缓存命中两条路径、token ID、层序、Teacher 还原值、样本裁剪、文档边界和两种时间对齐。压缩缓存复用[离线校验](../../src/speculators/data_generation/offline.py)和[缓存读取](../../hs_connectors/src/hs_connectors/transfer.py#L303)。
 3. **再测训练质量。** 每个架构单独固定初始化、数据顺序、训练 token 预算、噪声、锚点和推理设置。用压缩缓存训练后，用完整目标 HS 推理。主指标为同架构平均接受长度相对 BF16 的比值，同时报告各步或各块位置结果和多种子的波动。不能用 DFlash 或 EAGLE-3 的数字代替。
 4. **最后测系统收益。** 记录磁盘总字节、每 token 字节、命中率、读取及解码耗时、NPU 峰值显存、训练 tokens/s 和多轮总时间。启动 vLLM 时传入 `--provenance-dir`，保留命令、补丁、模型哈希及校准配置。

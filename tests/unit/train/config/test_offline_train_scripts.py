@@ -1,0 +1,154 @@
+"""Offline launchers use the original training recipes and only local rows."""
+
+import os
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from datasets import Dataset
+
+from speculators.train.config import TrainConfig
+from tests.standalone.test_qwen4b_bestarch_scripts import BASH, training_arguments
+from tests.unit.train.config.test_eagle_train_scripts import launch_args
+
+ROOT = Path(__file__).resolve().parents[4]
+RECIPES = ROOT / "examples/train/qwen3_4b_700k_offline"
+pytestmark = pytest.mark.skipif(not BASH, reason="Bash required for the launchers")
+
+
+def _script(method, *, preview=True, cwd=ROOT, **env):
+    # Source the actual recipe with inert process launch and networking.
+    shell = """
+    nohup() { printf '%q ' "$@"; }
+    curl() { echo 'unexpected network probe' >&2; exit 99; }
+    source "$0"
+    wait
+    """
+    return subprocess.run(  # noqa: S603 -- Fixed recipes, no distributed jobs.
+        [BASH, "-c", shell, str(RECIPES / f"train_{method}.sh")],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+        env={
+            **os.environ,
+            "PYTHON": Path(sys.executable).as_posix(),
+            "DRY_RUN": str(int(preview)),
+            "RESUME": "0",
+            "TRAIN_NPUS": "",
+            "SPECZIP_CACHE": "",
+            "MAX_SAMPLES": "",
+            "OUTPUT_DIR": "",
+            **env,
+        },
+    )
+
+
+def _preview(method, **env):
+    result = _script(method, **env)
+    assert result.returncode == 0, result.stderr
+    command = shlex.split(result.stdout)
+    args = command[command.index("speculators.train") + 1 :]
+    assert "--vllm-endpoint" not in args
+    assert "--on-generate" not in args
+    return command, TrainConfig.resolve(args)
+
+
+@pytest.mark.parametrize("method", ["leagle", "dspark"])
+def test_offline_defaults_match_training_recipe(method):
+    command, config = _preview(method)
+    assert "ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7" in command
+    assert command[command.index("--nproc_per_node") + 1] == "8"
+    flat = config.flatten()
+    assert flat["hidden_states_backend"] == "speczip"
+    assert flat["hidden_states_path"] == "./zipped_hs/qwen3_4b_700k"
+    assert flat["on_missing"] == "raise"
+    assert flat["max_samples"] is None
+    assert flat["save_path"] == f"./output/qwen3_4b_700k_{method}_offline/checkpoints"
+    original = TrainConfig.resolve(
+        launch_args("leagle")
+        if method == "leagle"
+        else training_arguments("train_dspark.sh")
+    ).flatten()
+    changed = {key for key, value in original.items() if flat.get(key) != value}
+    assert changed <= {
+        "hidden_states_path",
+        "hidden_states_backend",
+        "on_missing",
+        "vllm_endpoint",
+        "run_name",
+        "save_path",
+        "log_dir",
+        "num_workers",
+        "prefetch_factor",
+    }
+
+
+@pytest.mark.parametrize("method", ["leagle", "dspark"])
+def test_prefix_and_custom_cache_survive_resume(method, tmp_path):
+    output = (tmp_path / "training run").as_posix()
+    command, config = _preview(
+        method,
+        OUTPUT_DIR=output,
+        MAX_SAMPLES="100000",
+        TRAIN_NPUS="1,3",
+        SPECZIP_CACHE="custom cache",
+        DATA_PATH="custom data",
+    )
+    assert "ASCEND_RT_VISIBLE_DEVICES=1,3" in command
+    assert command[command.index("--nproc_per_node") + 1] == "2"
+    assert config.data.max_samples == 100000
+    checkpoint = Path(output) / "checkpoints"
+    checkpoint.mkdir(parents=True)
+    (checkpoint / "run.yaml").write_text(config.dump_yaml(), encoding="utf-8")
+    _, resumed = _preview(method, OUTPUT_DIR=output, RESUME="1")
+    assert not resumed.trainer.no_resume_from_checkpoint
+    assert resumed.data.max_samples == 100000
+    assert resumed.data.data_path == "custom data"
+    assert resumed.flatten()["hidden_states_path"] == "custom cache"
+    assert resumed.generation.on_missing == "raise"
+
+
+@pytest.mark.parametrize(
+    "settings", [{"MAX_SAMPLES": "1"}, {"TRAIN_NPUS": "1,,3"}, {"TRAIN_NPUS": "3,3"}]
+)
+def test_invalid_offline_settings(settings):
+    result = _script("leagle", **settings)
+    assert result.returncode != 0
+    assert next(iter(settings)) in result.stderr
+
+
+def test_preflight_requires_contiguous_prefix_before_launch(tmp_path):
+    data, cache, output = (tmp_path / name for name in ("data", "cache", "offline run"))
+    Dataset.from_dict({"seq_len": [10] * 20}).save_to_disk(str(data))
+    cache.mkdir()
+    (cache / "speczip.safetensors").touch()
+    for i in (*range(8), 9, 10):
+        (cache / f"hs_{i}.safetensors").touch()
+    env = {
+        "cwd": tmp_path,
+        "MODEL": tmp_path.as_posix(),
+        "DATA_PATH": data.as_posix(),
+        "SPECZIP_CACHE": cache.as_posix(),
+        "OUTPUT_DIR": output.name,
+        "MAX_SAMPLES": "10",
+    }
+    missing = _script("dspark", preview=False, **env)
+    assert missing.returncode != 0
+    assert "hs_8.safetensors" in missing.stderr
+    assert not output.exists()
+    (cache / "hs_8.safetensors").touch()
+    launched = _script("dspark", preview=False, **env)
+    assert launched.returncode == 0, launched.stderr
+    assert "9 train, 1 validation" in launched.stdout
+    log = next((output / "logs").glob("*.log"))
+    assert "--on-missing raise" in log.read_text()
+
+
+def test_max_samples_requires_an_arrow_split(capsys):
+    args = ["--verifier-name-or-path", "model", "--max-samples", "10"]
+    with pytest.raises(SystemExit):
+        TrainConfig.resolve([*args, "--legacy-data"])
+    assert "--max-samples requires Arrow data" in capsys.readouterr().err

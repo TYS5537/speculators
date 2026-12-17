@@ -350,6 +350,8 @@ def build_from_sources(
     _warn_mismatched_algorithm_blocks(cfg, provided)
     _validate_draft_init(cfg, provided)
     _validate_required(cfg)
+    if cfg.data.max_samples is not None and cfg.data.legacy_data:
+        raise ConfigError("--max-samples requires Arrow data")
     if cfg.data.dsv4_external_arrow and (
         cfg.data.legacy_data
         or cfg.speculator_type != "dspark"
