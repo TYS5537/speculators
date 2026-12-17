@@ -5,10 +5,13 @@ from __future__ import annotations
 import argparse
 import json
 import random
+import sys
+from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
 from itertools import chain
 from pathlib import Path
+from threading import Event, Thread
 from typing import TYPE_CHECKING
 
 import torch
@@ -20,7 +23,7 @@ from safetensors.torch import load_file, save_file
 from tqdm import tqdm
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -107,6 +110,58 @@ def _calibration_batches(
             break
 
 
+def _calibration_size(directory: Path, indices: list[int], limit: int) -> int:
+    """Count the shuffled prefix from headers without loading the HS payloads."""
+    total = 0
+    for idx in indices:
+        path = directory / f"hs_{idx}.safetensors"
+        with safe_open(path, framework="pt") as f:
+            if not {"hidden_states", "token_ids"}.issubset(f.keys()):
+                raise ValueError(f"{path} must contain hidden_states and token_ids")
+            shape = f.get_slice("hidden_states").get_shape()
+            if not shape:
+                raise ValueError(f"Invalid token alignment in {path}")
+            total += shape[0]
+        if total >= limit:
+            return limit
+    return total
+
+
+@contextmanager
+def _fit_progress(
+    total: int, stage: str, by_token: bool
+) -> Iterator[Callable[[int], None] | None]:
+    """Keep stdout reserved for the JSON summary, including in --fit-only mode."""
+    interactive = sys.stderr.isatty()
+    if by_token:
+        with tqdm(
+            desc=stage,
+            total=total,
+            unit="tok",
+            mininterval=0.25 if interactive else 10,
+        ) as bar:
+            yield bar.update
+        return
+
+    # PyTorch exposes no fractional progress for eigh or SVD. Refresh elapsed
+    # time in place on a terminal, with fewer updates in redirected logs.
+    with tqdm(desc=stage, bar_format="{desc} [{elapsed} elapsed]") as bar:
+        stop = Event()
+
+        def refresh():
+            while not stop.wait(1 if interactive else 30):
+                bar.refresh()
+
+        timer = Thread(target=refresh, name="speczip-fit-timer", daemon=True)
+        timer.start()
+        try:
+            yield None
+            bar.set_description_str(f"{stage} done", refresh=False)
+        finally:
+            stop.set()
+            timer.join()
+
+
 def _teacher_options(args, base=None):
     mode = args.teacher_compression or (base.teacher_compression if base else "bf16")
     if mode != "topk":
@@ -170,14 +225,12 @@ def _prepare_codec(
     if codec is None:
         order = sorted(indices)
         random.Random(0).shuffle(order)
-        batches = partial(
-            _calibration_batches,
-            args.input_dir,
-            order,
-            args.calibration_tokens or 131072,
-        )
+        limit = args.calibration_tokens or 131072
+        total = _calibration_size(args.input_dir, order, limit)
+        batches = partial(_calibration_batches, args.input_dir, order, limit)
         codec = SpecZipCodec.fit(
             batches,
+            progress=partial(_fit_progress, total),
             ratio=16.0 if args.ratio is None else args.ratio,
             **options,
             escape_fraction=0.0012
@@ -186,6 +239,7 @@ def _prepare_codec(
         )
     else:
         codec = replace(codec, **options)
+    print(f"Saving SpecZip codebook to {path}", file=sys.stderr, flush=True)
     with atomic_publish(path) as temporary:
         codec.save(temporary)
     return codec

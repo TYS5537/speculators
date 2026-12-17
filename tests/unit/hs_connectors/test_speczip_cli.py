@@ -1,6 +1,7 @@
 """Exercise the offline SpecZip workflow on a sparse, indexed BF16 cache."""
 
 import json
+import threading
 
 import pytest
 import torch
@@ -173,19 +174,85 @@ def test_calibration_stream_restarts_and_caps_tokens(source):
     assert torch.equal(first[-1], expected[:50])
 
 
+@pytest.mark.parametrize(
+    ("cap", "total", "escape", "solver"),
+    [
+        (155, 155, 0.01, "eigendecomposition"),
+        (1000, 256, 0.0, "eigendecomposition"),
+        (4, 4, 0.0, "SVD"),
+    ],
+)
+def test_fit_progress_counts_real_tokens_and_preserves_codec(
+    source, tmp_path, capsys, cap, total, escape, solver
+):
+    # The seeded shuffle keeps these two rows in order. Library calls stay quiet.
+    reference = SpecZipCodec.fit(
+        lambda: speczip._calibration_batches(source, [3, 41], cap),
+        escape_fraction=escape,
+    )
+    assert not capsys.readouterr().err
+    _run(
+        source,
+        tmp_path / "cache",
+        "--fit-only",
+        "--calibration-tokens",
+        str(cap),
+        "--escape-fraction",
+        str(escape),
+    )
+    out, err = capsys.readouterr()
+    assert json.loads(out)["codec_id"] == bytes(reference.codec_id.tolist()).hex()
+    stages = ["PCA covariance"]
+    if escape:
+        stages += ["PCA outlier dimensions", "PCA outlier threshold"]
+    else:
+        assert "PCA outlier" not in err
+    for stage in stages:
+        assert any(
+            stage in line and f"{total}/{total}" in line for line in err.splitlines()
+        )
+    assert f"PCA {solver}" in err
+    assert "done [" in err
+    assert "SpecZip bit allocation" in err
+    assert "Saving SpecZip codebook" in err
+
+
+def test_failed_decomposition_stops_progress_without_publishing(
+    source, tmp_path, monkeypatch, capsys
+):
+    timers = []
+
+    def fail(_matrix):
+        timers.extend(t for t in threading.enumerate() if t.name == "speczip-fit-timer")
+        raise RuntimeError("decomposition failed")
+
+    monkeypatch.setattr(torch.linalg, "eigh", fail)
+    dest = tmp_path / "cache"
+    with pytest.raises(RuntimeError, match="decomposition failed"):
+        _run(source, dest, "--fit-only")
+    assert timers
+    assert not any(t.is_alive() for t in timers)
+    out, err = capsys.readouterr()
+    assert not out
+    assert "PCA eigendecomposition" in err
+    assert "done" not in err
+    assert not (dest / "speczip.safetensors").exists()
+
+
 def test_fit_only_reuse_and_resume(source, tmp_path, capsys):
     dest = tmp_path / "train"
     codec = dest / "speczip.safetensors"
     _run(source, dest, "--fit-only", "--calibration-tokens", "155")
     assert list(dest.iterdir()) == [codec]
     original = codec.read_bytes()
+    capsys.readouterr()
     _run(source, dest, "--resume")
     reuse = tmp_path / "eval"
     _run(source, reuse, "--codec", str(codec))
+    assert "PCA" not in capsys.readouterr().err
     encoded = load_file(dest / "hs_3.safetensors")
     copy = load_file(reuse / "hs_3.safetensors")
     assert all(torch.equal(value, copy[key]) for key, value in encoded.items())
-    capsys.readouterr()
     _write_sample(source, 4)
     _run(source, dest, "--resume")
     assert codec.read_bytes() == original

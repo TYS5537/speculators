@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import math
 from bisect import bisect_right
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -21,9 +22,13 @@ from hs_connectors.speczip_bits import CodeLayout, allocate_bits
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator
+    from contextlib import AbstractContextManager
     from pathlib import Path
 
     BatchSource = Callable[[], Iterable[torch.Tensor]]
+    FitProgress = Callable[
+        [str, bool], AbstractContextManager[Callable[[int], None] | None]
+    ]
     TeacherProjector = Callable[[torch.Tensor, float], dict[str, torch.Tensor]]
 
 # Keep the original BF16 and FP8 codebooks and SHA-256 fingerprints unchanged.
@@ -81,14 +86,24 @@ def _check_hs(hs: torch.Tensor, layout: tuple[int, int] | None) -> None:
         )
 
 
-def _chunks(batches: BatchSource, layout: tuple[int, int]) -> Iterator[torch.Tensor]:
-    for hs in batches():
-        _check_hs(hs, layout)
-        for chunk in hs.split(_ROWS):
-            if chunk.size(0):
+def _silent_progress(_stage: str, _by_token: bool):
+    return nullcontext()
+
+
+def _chunks(
+    batches: BatchSource, layout: tuple[int, int], progress: FitProgress, stage: str
+) -> Iterator[torch.Tensor]:
+    with progress(stage, True) as advance:
+        for hs in batches():
+            _check_hs(hs, layout)
+            for chunk in hs.split(_ROWS):
+                if not chunk.size(0):
+                    continue
                 if not torch.isfinite(chunk).all():
                     raise ValueError("Non-finite hidden states during calibration")
                 yield chunk[:, :-1].flatten(1).cpu()
+                if advance is not None:
+                    advance(chunk.size(0))
 
 
 def _sink_norm(x: torch.Tensor, coords: torch.Tensor) -> torch.Tensor:
@@ -98,16 +113,17 @@ def _sink_norm(x: torch.Tensor, coords: torch.Tensor) -> torch.Tensor:
 
 
 def _escape_rule(
-    source: BatchSource, layout: tuple[int, int], fraction: float
+    source: BatchSource, layout: tuple[int, int], fraction: float, progress: FitProgress
 ) -> tuple[torch.Tensor, float]:
     """Learn sink coordinates and the cutoff from this target's calibration data."""
     if not fraction:
         return torch.empty(0, dtype=torch.long), 0.0
     peaks = torch.zeros((layout[0] - 1) * layout[1])
-    for x in _chunks(source, layout):
+    for x in _chunks(source, layout, progress, "PCA outlier dimensions"):
         peaks = torch.maximum(peaks, x.abs().amax(0))
     coords = peaks.argsort(descending=True, stable=True)[:_SINK_COORDS].contiguous()
-    norms = torch.cat([_sink_norm(x, coords) for x in _chunks(source, layout)])
+    chunks = _chunks(source, layout, progress, "PCA outlier threshold")
+    norms = torch.cat([_sink_norm(x, coords) for x in chunks])
     # Escape at most floor(fraction * N) calibration rows, including ties only
     # when the whole tied group fits. The cutoff also applies to future rows.
     rank = norms.numel() - math.floor(fraction * norms.numel())
@@ -119,6 +135,7 @@ def _pca(
     layout: tuple[int, int],
     coords: torch.Tensor,
     threshold: float,
+    progress: FitProgress,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int]:
     """Return FP64 means, ascending variances and corresponding basis columns."""
     width = (layout[0] - 1) * layout[1]
@@ -129,7 +146,7 @@ def _pca(
     buffered = []
     gram = None
     kept = escaped = 0
-    for chunk in _chunks(batches, layout):
+    for chunk in _chunks(batches, layout, progress, "PCA covariance"):
         if coords.numel():
             normal = _sink_norm(chunk, coords) <= threshold
             escaped += chunk.size(0) - int(normal.sum())
@@ -152,10 +169,12 @@ def _pca(
     mean = total / kept
     if gram is None:
         matrix = torch.cat(buffered).sub_(mean)
-        _, singular, vh = torch.linalg.svd(matrix, full_matrices=False)
+        with progress(f"PCA SVD ({kept} x {width})", False):
+            _, singular, vh = torch.linalg.svd(matrix, full_matrices=False)
         return mean, singular.flip(0).square() / kept, vh.flip(0).T, kept, escaped
     gram.div_(kept).addr_(mean, mean, alpha=-1)
-    values, vectors = torch.linalg.eigh(gram)
+    with progress(f"PCA eigendecomposition ({width} x {width})", False):
+        values, vectors = torch.linalg.eigh(gram)
     return mean, values, vectors, kept, escaped
 
 
@@ -308,8 +327,13 @@ class SpecZipCodec:
         teacher_compression: str = "bf16",
         teacher_threshold: float = 0.999,
         teacher_vocab_size: int = 0,
+        progress: FitProgress = _silent_progress,
     ) -> SpecZipCodec:
-        """Fit on a repeatable source of BF16 [T, taps + teacher, H] batches."""
+        """Fit on a repeatable source of BF16 [T, taps + teacher, H] batches.
+
+        Optional progress(stage, by_token) contexts can yield a token counter
+        for streaming passes. Dense linear algebra only reports stage boundaries.
+        """
         _check_teacher_options(
             teacher_compression, teacher_threshold, teacher_vocab_size
         )
@@ -323,8 +347,10 @@ class SpecZipCodec:
         _check_hs(first, None)
         layout = (first.size(1), first.size(2))
         del first
-        coords, threshold = _escape_rule(batches, layout, escape_fraction)
-        mean, values, vectors, kept, escaped = _pca(batches, layout, coords, threshold)
+        coords, threshold = _escape_rule(batches, layout, escape_fraction, progress)
+        mean, values, vectors, kept, escaped = _pca(
+            batches, layout, coords, threshold, progress
+        )
 
         # Charge the BF16 escape rows and their int64 token indices to the
         # auxiliary budget. Teacher and token IDs are accounted for separately.
@@ -340,7 +366,8 @@ class SpecZipCodec:
         # Null-space roundoff must not consume the remaining budget on low-rank
         # data, e.g. when the calibration sample is smaller than the tap width.
         values[values <= values[0] * torch.finfo(values.dtype).eps * values.numel()] = 0
-        bits = allocate_bits(values, budget)
+        with progress("SpecZip bit allocation", False):
+            bits = allocate_bits(values, budget)
         keep = bits > 0
         retained = keep.nonzero().flatten()
         basis = vectors.index_select(1, values.numel() - 1 - retained)

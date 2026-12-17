@@ -43,6 +43,8 @@ bash examples/train/hs_compression/generate.sh
 
 脚本从 `../../Qwen3-4B` 加载权重，读取 `../../datasets/open_perfectblend_qwen3_4b_700k`。首次运行会提取前 256 条 BF16 样本，拟合辅助层 16×、Teacher BF16 的码本，随后重启服务，逐条压缩并写入 `./zipped_hs/qwen3_4b_700k/`。已有码本时会跳过校准，检查现有行并补齐缺失样本。每个阶段结束时自动停止对应服务。校准样本、暂存目录和服务启动记录保留在旁边的 `qwen3_4b_700k.generation/` 下。
 
+首次拟合时，异常维度检测、阈值估计和协方差计算各有一条进度条，按实际参与校准的 token 计数，默认最多 131,072 个。特征分解或 SVD 期间显示矩阵大小和已用时间，终端每秒刷新，重定向到日志时每 30 秒刷新。进度写入标准错误，`scripts/speczip.py` 的标准输出仍为 JSON。复用已有的码本时跳过拟合。
+
 可用 `MODEL`、`DATA_PATH`、`SPECZIP_CACHE` 和 `VLLM_PORT` 覆盖默认路径和端口。更换模型或数据行顺序时请使用新的缓存目录。下面的示例用 4 张卡，限制压缩输出为前 1,024 条。去掉 `MAX_SAMPLES` 后再次运行即可续跑全量。
 
 ```bash
