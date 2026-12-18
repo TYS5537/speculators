@@ -3,7 +3,7 @@
 import argparse
 import pickle
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -22,6 +22,7 @@ from speculators.train import data as data_module
 from speculators.train.config.schema import TrainConfig
 from speculators.train.dataloader import create_train_val_loaders
 from speculators.train.legacy_cli import parse_train_args
+from speculators.train.noise_transforms import AddGaussianNoise, AddUniformNoise
 
 
 @pytest.fixture(params=["bf16", "fp8"])
@@ -136,7 +137,7 @@ def _online_dataset(tmp_path, sample, monkeypatch, on_generate="cache"):
         transfer=SpecZipTransfer(tmp_path),
         on_generate=on_generate,
     )
-    training.client = object()
+    training.client = Mock()
     return training, handle
 
 
@@ -201,6 +202,42 @@ def test_prefix_training_matches_full_decode_and_rng(
         assert torch.equal(torch.get_rng_state(), after)
     assert path.read_bytes() == original
     assert torch.equal(loaders[0].dataset[0]["input_ids"], sample["token_ids"])
+
+
+@pytest.mark.parametrize(
+    "transform",
+    [
+        AddGaussianNoise(),
+        AddUniformNoise(tensors=("hidden_states", "verifier_last_hidden_states")),
+    ],
+)
+def test_prefix_falls_back_for_other_transforms(
+    tmp_path, sample, monkeypatch, transform
+):
+    train, _ = _cached_loaders(tmp_path, sample, monkeypatch, None)
+    dataset = train.dataset
+    dataset.transform = transform
+    state = torch.get_rng_state()
+    actual = dataset[0]
+    assert "_noise_tail_rows" not in actual
+    after = torch.get_rng_state()
+    torch.set_rng_state(state)
+    dataset.cache_max_tokens = None
+    expected = dataset[0]
+    assert torch.equal(after, torch.get_rng_state())
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    train.collate_fn([actual])
+
+
+def test_prefix_miss_with_null_messages(tmp_path, sample, monkeypatch):
+    dataset, _ = _online_dataset(tmp_path, sample, monkeypatch)
+    dataset.data = dataset.data.add_column("messages", [None])
+    dataset.cache_max_tokens = 3
+    dataset.on_missing = "skip"
+    assert dataset[0] is None
+    dataset.on_missing = "warn"
+    with pytest.warns(UserWarning, match="Skipping"):
+        assert dataset[0] is None
 
 
 def test_prefix_cache_keeps_full_token_validation(tmp_path, sample, monkeypatch):
@@ -384,5 +421,7 @@ def test_overlapping_workers_cannot_replace_a_conflicting_row(
     with pytest.raises(ValueError, match="Conflicting"):
         transfers[2].cache(handles[2], 1)
     assert Path(handles[2]).exists()
-    assert torch.equal(transfers[0].get_cached(1)["token_ids"], torch.arange(8))
+    cached = transfers[0].get_cached(1)
+    assert cached is not None
+    assert torch.equal(cached["token_ids"], torch.arange(8))
     assert not list(tmp_path.glob("*.tmp"))

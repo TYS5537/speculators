@@ -24,7 +24,7 @@ from speculators.data_generation.vllm_client import (
     generate_hidden_states,
 )
 from speculators.models.sparse_teacher import SparseTeacher
-from speculators.train.noise_transforms import TransformTensors
+from speculators.train.noise_transforms import AddUniformNoise, TransformTensors
 from speculators.train.recovery import (
     RECOVERY_METADATA_KEY,
     GenerationRecoveryGuard,
@@ -124,14 +124,14 @@ def standardize_data_v1(data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _has_multimodal_content(messages: list[dict]) -> bool:
+def _has_multimodal_content(messages: list[dict] | None) -> bool:
     """True when any turn carries non-text content (images, video, audio).
 
     Text-only turns store ``content`` as a plain string.  Multimodal turns
     (produced by ``_adapt_conv_for_vllm``) store it as a list of typed parts,
     e.g. ``[{"type": "text", ...}, {"type": "image_url", ...}]``.
     """
-    return any(isinstance(m.get("content"), list) for m in messages)
+    return any(isinstance(m.get("content"), list) for m in messages or ())
 
 
 def build_client_item(
@@ -191,41 +191,16 @@ class BaseDataset(Dataset):
     def _get_raw_data(self, index):
         raise NotImplementedError
 
-    def __getitem__(self, index) -> BatchType | None:
+    def __getitem__(self, index) -> BatchType | SampleUnavailable | None:
         data = self._get_raw_data(index)
 
         if data is None or isinstance(data, SampleUnavailable):
             return data
 
-        # data structure: {
-        #  "hidden_states": [seq_len, 3 * hidden_size],
-        #  "input_ids": [seq_len],
-        #  "verifier_last_hidden_states": [seq_len, hidden_size],
-        #  "loss_mask": [seq_len],
-        # }
-
-        # Add lengths tensor
         seq_len = data["input_ids"].shape[0]
         data["lengths"] = torch.tensor([seq_len], dtype=torch.long)
-        # shape: [1]
-
         data["position_ids"] = torch.arange(seq_len, dtype=torch.long)
-        # shape: [seq_len]
-
-        # data structure: {
-        #     "hidden_states": [seq_len, 3 * hidden_size],
-        #     "input_ids": [seq_len],
-        #     "verifier_last_hidden_states": [seq_len, hidden_size],
-        #     "loss_mask": [seq_len],
-        #     "lengths": [1],
-        #     "position_ids": [seq_len],
-        # }
-
-        # Apply transform
-        if self.transform:
-            data = self.transform(data)
-
-        return data
+        return self.transform(data) if self.transform else data
 
 
 def _split_teacher(loaded_hs):
@@ -515,18 +490,20 @@ class ArrowDataset(BaseDataset):
                     )
             raise
 
-    def _generate_recoverable_hs(self, index):
+    def _generate_recoverable_hs(self, index, recovery: GenerationRecoveryGuard):
         dataset_item = self._get_dataset_item(index)
         client_item = build_client_item(dataset_item)
         # Token/shape errors on retokenized multimodal inputs remain fatal.
         if "messages" in client_item:
             return self._generate_hidden_states_once(index, dataset_item, client_item)
-        return self.generation_recovery.run(
+        return recovery.run(
             lambda: self._generate_hidden_states_once(index, dataset_item, client_item),
             description=f"Hidden-state round trip failed for dataset index {index}",
         )
 
-    def _maybe_generate_hs(self, index: int) -> dict[str, torch.Tensor] | None:
+    def _maybe_generate_hs(
+        self, index: int
+    ) -> dict[str, torch.Tensor] | SampleUnavailable | None:
         if getattr(self.transfer, "strict_errors", False):
             # Strict remote transports must never turn timeout/corruption into a
             # dropped training row or regenerate a sample behind the user's back.
@@ -535,9 +512,11 @@ class ArrowDataset(BaseDataset):
             return self._generate_hidden_states_once(index, dataset_item, client_item)
         return self._maybe_generate_legacy_hs(index)
 
-    def _maybe_generate_legacy_hs(self, index: int) -> dict[str, torch.Tensor] | None:
+    def _maybe_generate_legacy_hs(
+        self, index: int
+    ) -> dict[str, torch.Tensor] | SampleUnavailable | None:
         if self.generation_recovery is not None and not self.pretokenized_text_only:
-            return self._generate_recoverable_hs(index)
+            return self._generate_recoverable_hs(index, self.generation_recovery)
         if not self.client:
             self._setup_client()
 
@@ -593,6 +572,16 @@ class ArrowDataset(BaseDataset):
 
     def _read_cache(self, index, file_idx):
         limit = self.cache_max_tokens
+        # Only the default noise transform can advance the RNG for omitted rows.
+        if (
+            limit is not None
+            and self.transform is not None
+            and (
+                type(self.transform) is not AddUniformNoise
+                or self.transform.tensors != ("hidden_states",)
+            )
+        ):
+            limit = None
         if limit is None or not isinstance(self.transfer, SpecZipTransfer):
             with profile_stage("cache_read_ms"):
                 return self.transfer.get_cached(file_idx), None, 0
@@ -605,7 +594,7 @@ class ArrowDataset(BaseDataset):
                 ids,
                 max_tokens=limit,
                 allow_prefix=self.pretokenized_text_only
-                or _has_multimodal_content(item.get("messages", [])),
+                or _has_multimodal_content(item.get("messages")),
             )
         if cached is None or len(ids) <= limit:
             return cached, item, 0
@@ -639,37 +628,28 @@ class ArrowDataset(BaseDataset):
 
         if dataset_item is None:
             dataset_item = self._get_dataset_item(index)
+        # Never trust a private validation marker returned by a cache backend.
         if cached and self.pretokenized_text_only:
             with profile_stage("validate_ms"):
                 loaded_hs = self._align_text_hs(
                     loaded_hs, dataset_item["input_ids"], file_idx, allow_prefix=True
                 )
-
-        # loaded_hs structure: {
-        #   "hidden_states": [seq_len, num_layers, hidden_size]
-        #   "token_ids": [seq_len]
-        # }
-
-        try:
-            # Generated results and external cached prefixes were just checked.
-            # Never trust a marker returned by a native cache/third-party loader.
-            if (cached and not self.pretokenized_text_only) or not isinstance(
-                loaded_hs, _ValidatedHiddenStates
-            ):
+        elif cached or not isinstance(loaded_hs, _ValidatedHiddenStates):
+            try:
                 with profile_stage("validate_ms"):
                     loaded_hs = align_hidden_states(
                         loaded_hs,
                         dataset_item["input_ids"].tolist(),
                         allow_prefix=_has_multimodal_content(
-                            dataset_item.get("messages", [])
+                            dataset_item.get("messages")
                         ),
                     )
-        except (KeyError, ValueError) as exc:
-            raise ValueError(
-                f"Invalid hidden states for row {file_idx}: {exc}. "
-                "Regenerate with data_generation_offline.py --validate-outputs "
-                "to preserve invalid caches separately and retry them."
-            ) from exc
+            except (KeyError, ValueError) as exc:
+                raise ValueError(
+                    f"Invalid hidden states for row {file_idx}: {exc}. "
+                    "Regenerate with data_generation_offline.py --validate-outputs "
+                    "to preserve invalid caches separately and retry them."
+                ) from exc
 
         profile_tensors(loaded_hs)
         hidden, teacher = _split_teacher(loaded_hs)
@@ -758,14 +738,12 @@ class SampleFileDataset(BaseDataset):
                 pass
 
         # Fallback: approximate lengths from file sizes
-        item_0 = self.__getitem__(0)
-        if item_0 is None:
+        item_0 = self[0]
+        if item_0 is None or isinstance(item_0, SampleUnavailable):
             raise ValueError(
                 "Failed to load first element of datasets for length approximation"
             )
-        lengths_0 = item_0["lengths"]
-        # this is a single sample so there is only one length
-        lengths_0 = lengths_0[0].item()
+        lengths_0 = item_0["lengths"][0].item()
         size_0 = Path(self.data[0]).stat().st_size
 
         return [

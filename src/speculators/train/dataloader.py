@@ -122,66 +122,44 @@ def create_train_val_loaders(
             hidden_states_dtype=hidden_states_dtype,
         )
     else:
-        train_dataset = ArrowDataset(
-            datapath=data_path,
-            max_len=total_seq_len,
-            transfer=transfer,
-            vllm_endpoint=vllm_endpoint,
-            on_missing=on_missing,
-            on_generate=on_generate,
-            transform=noise_transform,
-            max_samples=max_samples,
-            split_ratio=train_data_ratio,
-            split="train",
-            model=verifier_name_or_path,
-            hidden_states_dtype=hidden_states_dtype,
-            request_timeout=request_timeout,
-            max_retries=max_retries,
-            pretokenized_text_only=pretokenized_text_only,
-            generation_validation_retries=generation_validation_retries,
-            max_consecutive_generation_failures=max_consecutive_generation_failures,
-        )
-        val_dataset = ArrowDataset(
-            datapath=data_path,
-            max_len=total_seq_len,
-            transfer=transfer,
-            vllm_endpoint=vllm_endpoint,
-            on_missing=on_missing,
-            on_generate=on_generate,
-            max_samples=max_samples,
-            split_ratio=train_data_ratio,
-            split="validation",
-            model=verifier_name_or_path,
-            hidden_states_dtype=hidden_states_dtype,
-            request_timeout=request_timeout,
-            max_retries=max_retries,
-            pretokenized_text_only=pretokenized_text_only,
-            generation_validation_retries=generation_validation_retries,
-            max_consecutive_generation_failures=max_consecutive_generation_failures,
-        )
+
+        def arrow_dataset(split: Literal["train", "validation"]) -> ArrowDataset:
+            return ArrowDataset(
+                datapath=data_path,
+                max_len=total_seq_len,
+                transfer=transfer,
+                vllm_endpoint=vllm_endpoint,
+                on_missing=on_missing,
+                on_generate=on_generate,
+                transform=noise_transform if split == "train" else None,
+                max_samples=max_samples,
+                split_ratio=train_data_ratio,
+                split=split,
+                model=verifier_name_or_path,
+                hidden_states_dtype=hidden_states_dtype,
+                request_timeout=request_timeout,
+                max_retries=max_retries,
+                pretokenized_text_only=pretokenized_text_only,
+                generation_validation_retries=generation_validation_retries,
+                max_consecutive_generation_failures=max_consecutive_generation_failures,
+            )
+
+        train_dataset, val_dataset = arrow_dataset("train"), arrow_dataset("validation")
         # LEAGLE pairs auxiliary row i with token and teacher row i+1.
         # An unknown preprocessor may need the entire sequence.
         if preprocess is None or preprocess is shift_batch:
             limit = total_seq_len + int(preprocess is not None)
             train_dataset.cache_max_tokens = val_dataset.cache_max_tokens = limit
 
-    train_loader = _setup_dataloader(
-        train_dataset,
-        total_seq_len,
-        hidden_size,
-        num_target_layers=num_target_layers,
-        num_workers=num_workers,
-        prefetch_factor=prefetch_factor,
-        preprocess=preprocess,
-    )
-    val_loader = _setup_dataloader(
-        val_dataset,
-        total_seq_len,
-        hidden_size,
-        num_target_layers=num_target_layers,
-        num_workers=num_workers,
-        prefetch_factor=prefetch_factor,
-        preprocess=preprocess,
-    )
+    def loader(dataset: BaseDataset) -> DataLoader:
+        return _setup_dataloader(
+            dataset,
+            total_seq_len,
+            hidden_size,
+            num_target_layers=num_target_layers,
+            num_workers=num_workers,
+            prefetch_factor=prefetch_factor,
+            preprocess=preprocess,
+        )
 
-    return train_loader, val_loader
+    return loader(train_dataset), loader(val_dataset)
