@@ -191,7 +191,21 @@ MAX_SAMPLES=100000 OUTPUT_DIR=./output/dspark_100k \
 
 使用自定义缓存时设置 `SPECZIP_CACHE`，例如 `SPECZIP_CACHE=./zipped_hs/qwen3_4b_700k_topk`。训练端从码本识别 BF16、FP8 或 Top-K。通过 `TRAIN_NPUS=0,1,2,3` 选择设备，进程数自动匹配。每个训练进程默认使用 `NUM_WORKERS=4` 个数据加载进程，每个加载进程的 `PREFETCH_FACTOR=2`。宿主机内存紧张时可调低这两个值。
 
-在兼容的 Ascend A2/A3 上，LEAGLE 可选用 [Ascend C 融合 CE + TV 算子](../../src/speculators/models/leagle/ascend/README.md)。先加载 CANN 环境，再运行以下命令。开关默认关闭，续训时需再次设置。
+**LEAGLE 离线训练优化** 可在 [train_leagle.sh](../../examples/train/hs_compression/train_leagle.sh) 顶部修改，也可以通过同名环境变量覆盖。
+
+- 新训练默认使用 `LEAGLE_SAFE_OPTIMIZATIONS=1` 和 `LEAGLE_NUMERICAL_OPTIMIZATIONS=1`。两个总开关取 `0` 或 `1` 时都优先于组内单项。关闭数值优化还会关闭依赖分块和稀疏注意力的缓存。
+- 新训练需要逐项控制时，将对应总开关设为 `""`。该组未指定的单项回到训练器默认值。以下预览只显式开启训练 KV 复用和分块 Loss。
+
+```bash
+DRY_RUN=1 LEAGLE_SAFE_OPTIMIZATIONS="" LEAGLE_NUMERICAL_OPTIMIZATIONS="" \
+    LEAGLE_REUSE_TRAINING_KV=1 LEAGLE_CHUNKED_LOSS=1 \
+    bash examples/train/hs_compression/train_leagle.sh
+```
+
+- `FSDP_SHARD`、`ACTIVATION_CHECKPOINTING` 和候选头 `CANDIDATE_HEAD` 默认关闭，续训沿用原配置。注意力和 Loss 分块重计算由 `LEAGLE_CHECKPOINT_ATTN_CHUNKS`、`LEAGLE_CHECKPOINT_LOSS_CHUNKS` 独立控制。可用 `PROFILE_FREQ=20` 每 20 步同步采样计时，默认关闭。
+- 续训时不传优化参数即可继承 `run.yaml`。可以显式覆盖总开关、分块策略和缓存大小。空字符串不会清除已保存的总开关。最终生效的配置可在 `checkpoints/run.yaml` 中查看。
+
+在兼容的 Ascend A2/A3 上，LEAGLE 可选用 [Ascend C 融合 CE + TV 算子](../../src/speculators/models/leagle/ascend/README.md)。先加载 CANN 环境，再运行以下命令。该开关通过环境变量传给训练进程，默认关闭，续训时需再次设置。
 
 ```bash
 LEAGLE_ASCEND_VECTOR_LOSS=1 OUTPUT_DIR=./output/leagle_ascend \

@@ -30,14 +30,69 @@ NUM_LAYERS="${NUM_LAYERS:-1}"
 NUM_LOOPS="${NUM_LOOPS:-1}"
 LOOP_MODE="${LOOP_MODE:-full}"
 TTT_STEPS="${TTT_STEPS:-7}"
-LEAGLE_ATTN_CHUNK_SIZE="${LEAGLE_ATTN_CHUNK_SIZE:-2048}"
-LEAGLE_LOSS_CHUNK_SIZE="${LEAGLE_LOSS_CHUNK_SIZE:-2048}"
-LEAGLE_ATTENTION_MASK_CACHE_MB="${LEAGLE_ATTENTION_MASK_CACHE_MB:-2048}"
-LEAGLE_TEACHER_CACHE_MB="${LEAGLE_TEACHER_CACHE_MB:-4096}"
+LEAGLE_LOOP_HS_LOSS="${LEAGLE_LOOP_HS_LOSS:-0}"
+LEAGLE_LOOP_HS_LOSS_WEIGHT="${LEAGLE_LOOP_HS_LOSS_WEIGHT:-0.1}"
+
+# New runs only. Resume keeps the saved sharding and activation policy.
+FSDP_SHARD="${FSDP_SHARD:-0}"
+ACTIVATION_CHECKPOINTING="${ACTIVATION_CHECKPOINTING:-0}"
+
+# The Ascend C kernel is an environment setting, including on resume.
+LEAGLE_ASCEND_VECTOR_LOSS="${LEAGLE_ASCEND_VECTOR_LOSS:-0}"
+PROFILE_FREQ="${PROFILE_FREQ:-}"    # Steps between timing samples (0 disables).
+
+# Group switches override individual flags. Explicitly set a group to an empty
+# string for manual control on a new run. On resume, omit settings to inherit.
+if [[ "$RESUME" == 0 ]]; then
+    LEAGLE_SAFE_OPTIMIZATIONS="${LEAGLE_SAFE_OPTIMIZATIONS-1}"
+    LEAGLE_NUMERICAL_OPTIMIZATIONS="${LEAGLE_NUMERICAL_OPTIMIZATIONS-1}"
+    LEAGLE_ATTN_CHUNK_SIZE="${LEAGLE_ATTN_CHUNK_SIZE:-2048}"
+    LEAGLE_LOSS_CHUNK_SIZE="${LEAGLE_LOSS_CHUNK_SIZE:-2048}"
+    LEAGLE_ATTENTION_MASK_CACHE_MB="${LEAGLE_ATTENTION_MASK_CACHE_MB:-2048}"
+    LEAGLE_TEACHER_CACHE_MB="${LEAGLE_TEACHER_CACHE_MB:-4096}"
+fi
+
+# Independent recomputation switches and DDP bucket size.
+LEAGLE_CHECKPOINT_ATTN_CHUNKS="${LEAGLE_CHECKPOINT_ATTN_CHUNKS:-}"
+LEAGLE_CHECKPOINT_LOSS_CHUNKS="${LEAGLE_CHECKPOINT_LOSS_CHUNKS:-}"
+LEAGLE_DDP_BUCKET_CAP_MB="${LEAGLE_DDP_BUCKET_CAP_MB:-}"
+
+# Safe group. Blank inherits, 0 disables, 1 enables.
+LEAGLE_TEACHER_CACHE="${LEAGLE_TEACHER_CACHE:-}"
+LEAGLE_TEACHER_CACHE_SUPERVISED="${LEAGLE_TEACHER_CACHE_SUPERVISED:-}"
+LEAGLE_CACHE_FROZEN_HEAD_WEIGHTS="${LEAGLE_CACHE_FROZEN_HEAD_WEIGHTS:-}"
+LEAGLE_CACHE_TEACHER_INDICES="${LEAGLE_CACHE_TEACHER_INDICES:-}"
+LEAGLE_SELECTIVE_CHECKPOINT="${LEAGLE_SELECTIVE_CHECKPOINT:-}"
+LEAGLE_CACHE_ATTENTION_MASKS="${LEAGLE_CACHE_ATTENTION_MASKS:-}"
+LEAGLE_FSDP_KEEP_FORWARD_PARAMS="${LEAGLE_FSDP_KEEP_FORWARD_PARAMS:-}"
+LEAGLE_SHARE_OUTPUT_HEAD="${LEAGLE_SHARE_OUTPUT_HEAD:-}"
+LEAGLE_DDP_GRADIENT_AS_BUCKET_VIEW="${LEAGLE_DDP_GRADIENT_AS_BUCKET_VIEW:-}"
+
+# Numerical group.
+LEAGLE_REUSE_TRAINING_KV="${LEAGLE_REUSE_TRAINING_KV:-}"
+LEAGLE_CHUNKED_LOSS="${LEAGLE_CHUNKED_LOSS:-}"
+LEAGLE_SPARSE_ATTENTION="${LEAGLE_SPARSE_ATTENTION:-}"
+LEAGLE_MASKED_HEAD="${LEAGLE_MASKED_HEAD:-}"
+LEAGLE_SHARED_LOSS_NORMALIZATION="${LEAGLE_SHARED_LOSS_NORMALIZATION:-}"
+LEAGLE_STREAM_MAIN_LOSS="${LEAGLE_STREAM_MAIN_LOSS:-}"
+LEAGLE_DDP_BATCHED_GRAD_COPY="${LEAGLE_DDP_BATCHED_GRAD_COPY:-}"
+
+# Optional candidate head. The last three switches belong to the numerical group.
+CANDIDATE_HEAD="${CANDIDATE_HEAD:-0}"
+CANDIDATE_RERANK="${CANDIDATE_RERANK:-1}"
+CANDIDATE_HEAD_RANK="${CANDIDATE_HEAD_RANK:-256}"
+CANDIDATE_TOP_K="${CANDIDATE_TOP_K:-128}"
+CANDIDATE_HEAD_LOSS_WEIGHT="${CANDIDATE_HEAD_LOSS_WEIGHT:-1.0}"
+CANDIDATE_HEAD_CHUNK_SIZE="${CANDIDATE_HEAD_CHUNK_SIZE:-32}"
+CANDIDATE_HEAD_TRAIN_STRIDE="${CANDIDATE_HEAD_TRAIN_STRIDE:-}"
+LEAGLE_CANDIDATE_GRAD_ADDMM="${LEAGLE_CANDIDATE_GRAD_ADDMM:-}"
+LEAGLE_CANDIDATE_BACKWARD_RECOMPUTE="${LEAGLE_CANDIDATE_BACKWARD_RECOMPUTE:-}"
+LEAGLE_ALIGN_CANDIDATE_CHUNKS="${LEAGLE_ALIGN_CANDIDATE_CHUNKS:-}"
 
 fail() { echo "$*" >&2; exit 2; }
 (( $# == 0 )) || fail "Use environment variables, e.g. SEQ_LENGTH=8192 bash $0"
 [[ "$RESUME" =~ ^[01]$ && "$DRY_RUN" =~ ^[01]$ ]] || fail "RESUME and DRY_RUN must be 0 or 1."
+[[ "$LEAGLE_ASCEND_VECTOR_LOSS" =~ ^[01]$ ]] || fail "LEAGLE_ASCEND_VECTOR_LOSS must be 0 or 1."
 [[ "$TRAIN_NPUS" =~ ^[0-9]+(,[0-9]+)*$ ]] || fail "TRAIN_NPUS must list device IDs."
 if [[ -n "$MAX_SAMPLES" && ! "$MAX_SAMPLES" =~ ^([2-9]|[1-9][0-9]+)$ ]]; then
     fail "MAX_SAMPLES must be an integer >= 2 for a train/validation split."
@@ -85,16 +140,61 @@ else
         --full-attention-indices "${FULL_ATTENTION_INDICES[@]}" --draft-arch qwen3
         --draft-vocab-size 151936 --token-freq-path "$DATA_PATH/token_freq.pt"
         --no-norm-before-fc --norm-output --no-embed-requires-grad
-        --ttt-steps "$TTT_STEPS" --ttt-step-loss-decay 1.0 --no-leagle-loop-hs-loss
-        --leagle-safe-optimizations --leagle-numerical-optimizations
-        --leagle-attn-chunk-size "$LEAGLE_ATTN_CHUNK_SIZE"
-        --leagle-loss-chunk-size "$LEAGLE_LOSS_CHUNK_SIZE"
-        --leagle-attention-mask-cache-mb "$LEAGLE_ATTENTION_MASK_CACHE_MB"
-        --leagle-teacher-cache-mb "$LEAGLE_TEACHER_CACHE_MB"
+        --ttt-steps "$TTT_STEPS" --ttt-step-loss-decay 1.0
+        --leagle-loop-hs-loss-weight "$LEAGLE_LOOP_HS_LOSS_WEIGHT"
     )
     if [[ -n "$MAX_SAMPLES" ]]; then args+=(--max-samples "$MAX_SAMPLES"); fi
     if [[ "$SEQ_LENGTH" != auto ]]; then args+=(--total-seq-len "$SEQ_LENGTH"); fi
 fi
+
+add_switches() {
+    local group="$1" setting flag
+    shift
+    for setting in "$@"; do
+        [[ -n "${!setting:-}" ]] || continue
+        flag="${setting,,}"
+        flag="${flag//_/-}"
+        case "${!setting}" in
+            0) args+=("--no-$flag") ;;
+            1) args+=("--$flag") ;;
+            *) fail "$setting must be empty, 0 or 1." ;;
+        esac
+        if [[ -n "$group" && -n "${!group:-}" ]]; then
+            echo "Warning: $group takes precedence over $setting." >&2
+        fi
+    done
+}
+
+if [[ "$RESUME" == 0 ]]; then
+    add_switches "" FSDP_SHARD ACTIVATION_CHECKPOINTING LEAGLE_LOOP_HS_LOSS CANDIDATE_HEAD
+    if [[ "$CANDIDATE_HEAD" == 1 ]]; then
+        add_switches "" CANDIDATE_RERANK
+        args+=(--candidate-head-rank "$CANDIDATE_HEAD_RANK" --candidate-head-top-k "$CANDIDATE_TOP_K"
+               --candidate-head-loss-weight "$CANDIDATE_HEAD_LOSS_WEIGHT"
+               --candidate-head-chunk-size "$CANDIDATE_HEAD_CHUNK_SIZE")
+    fi
+fi
+add_switches "" LEAGLE_SAFE_OPTIMIZATIONS LEAGLE_NUMERICAL_OPTIMIZATIONS \
+    LEAGLE_CHECKPOINT_ATTN_CHUNKS LEAGLE_CHECKPOINT_LOSS_CHUNKS
+add_switches LEAGLE_SAFE_OPTIMIZATIONS \
+    LEAGLE_TEACHER_CACHE LEAGLE_TEACHER_CACHE_SUPERVISED LEAGLE_CACHE_FROZEN_HEAD_WEIGHTS \
+    LEAGLE_CACHE_TEACHER_INDICES LEAGLE_SELECTIVE_CHECKPOINT LEAGLE_CACHE_ATTENTION_MASKS \
+    LEAGLE_FSDP_KEEP_FORWARD_PARAMS LEAGLE_SHARE_OUTPUT_HEAD LEAGLE_DDP_GRADIENT_AS_BUCKET_VIEW
+add_switches LEAGLE_NUMERICAL_OPTIMIZATIONS \
+    LEAGLE_REUSE_TRAINING_KV LEAGLE_CHUNKED_LOSS LEAGLE_SPARSE_ATTENTION \
+    LEAGLE_MASKED_HEAD LEAGLE_SHARED_LOSS_NORMALIZATION LEAGLE_STREAM_MAIN_LOSS \
+    LEAGLE_DDP_BATCHED_GRAD_COPY LEAGLE_CANDIDATE_GRAD_ADDMM \
+    LEAGLE_CANDIDATE_BACKWARD_RECOMPUTE LEAGLE_ALIGN_CANDIDATE_CHUNKS
+for setting in LEAGLE_ATTN_CHUNK_SIZE LEAGLE_LOSS_CHUNK_SIZE LEAGLE_ATTENTION_MASK_CACHE_MB \
+    LEAGLE_TEACHER_CACHE_MB LEAGLE_DDP_BUCKET_CAP_MB CANDIDATE_HEAD_TRAIN_STRIDE PROFILE_FREQ; do
+    value="${!setting:-}"
+    [[ -n "$value" ]] || continue
+    if [[ "$setting" != PROFILE_FREQ || "$value" != 0 ]]; then
+        [[ "$value" =~ ^[1-9][0-9]*$ ]] || fail "$setting must be a positive integer."
+    fi
+    flag="${setting,,}"
+    args+=("--${flag//_/-}" "$value")
+done
 args+=(--on-missing raise --save-path "$checkpoints" --log-dir "$OUTPUT_DIR/tensorboard")
 
 # Ascend training environment
@@ -165,7 +265,8 @@ if [[ "$RESUME" == 0 && "$SEQ_LENGTH" == auto ]]; then
     args+=(--total-seq-len "$SEQ_LENGTH")
 fi
 
-cmd=(env ASCEND_RT_VISIBLE_DEVICES="$TRAIN_NPUS" "$PYTHON" -m torch.distributed.run
+cmd=(env ASCEND_RT_VISIBLE_DEVICES="$TRAIN_NPUS" LEAGLE_ASCEND_VECTOR_LOSS="$LEAGLE_ASCEND_VECTOR_LOSS"
+     "$PYTHON" -m torch.distributed.run
      --standalone --nproc_per_node "${#devices[@]}" -m speculators.train "${args[@]}")
 if [[ "$DRY_RUN" == 1 ]]; then
     printf '%q ' "${cmd[@]}"

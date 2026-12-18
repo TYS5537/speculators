@@ -34,4 +34,6 @@ bash examples/train/hs_compression/train_leagle.sh
 DRY_RUN=1 MAX_SAMPLES=100000 SEQ_LENGTH=8192 bash examples/train/hs_compression/train_leagle.sh
 ```
 
-压缩参数、抽样和断点续训见 [HS 压缩指南](../../../docs/user_guide/hs_compression.md)。
+[LEAGLE](train_leagle.sh) 脚本顶部可调两个优化总开关、分块重计算、缓存、FSDP 和 Ascend C 融合损失。新训练默认开启两个优化组，关闭 FSDP、全局激活重计算及 Ascend C 算子。要手动选择组内单项，请把对应总开关显式设为空字符串。
+
+压缩参数、优化开关示例及断点续训见 [HS 压缩指南](../../../docs/user_guide/hs_compression.md)。

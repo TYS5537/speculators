@@ -11,6 +11,7 @@ import pytest
 from datasets import Dataset
 
 from speculators.train.config import TrainConfig
+from speculators.train.leagle_optimizations import NUMERICAL_OPTIONS, SAFE_OPTIONS
 from tests.standalone.test_qwen4b_bestarch_scripts import BASH, training_arguments
 from tests.unit.train.config.test_eagle_train_scripts import launch_args
 
@@ -104,6 +105,126 @@ def test_recipe_runs_alone_with_editable_sequence_length(method, tmp_path):
         assert command.count("--total-seq-len") == 1
         assert config.speculator_type == method
         assert config.flatten()["total_seq_len"] == expected
+
+
+def test_leagle_offline_ascend_and_memory_options():
+    command, config = _preview(
+        "leagle",
+        LEAGLE_ASCEND_VECTOR_LOSS="1",
+        FSDP_SHARD="1",
+        ACTIVATION_CHECKPOINTING="1",
+        LEAGLE_CHECKPOINT_ATTN_CHUNKS="0",
+        LEAGLE_CHECKPOINT_LOSS_CHUNKS="1",
+        PROFILE_FREQ="20",
+    )
+    assert (
+        "LEAGLE_ASCEND_VECTOR_LOSS=1" in command[: command.index("speculators.train")]
+    )
+    trainer = config.trainer
+    assert trainer.fsdp_shard
+    assert trainer.activation_checkpointing
+    assert trainer.leagle_fsdp_keep_forward_params
+    assert trainer.leagle_selective_checkpoint
+    assert not trainer.leagle_ddp_gradient_as_bucket_view
+    assert not trainer.leagle_checkpoint_attn_chunks
+    assert trainer.leagle_checkpoint_loss_chunks
+    assert trainer.profile_freq == 20
+
+
+def test_leagle_offline_manual_switches_and_group_precedence():
+    members = (*SAFE_OPTIONS, *NUMERICAL_OPTIONS, "leagle_candidate_backward_recompute")
+    manual = dict.fromkeys((name.upper() for name in members), "0")
+    manual.update(
+        LEAGLE_SAFE_OPTIMIZATIONS="",
+        LEAGLE_NUMERICAL_OPTIMIZATIONS="",
+        LEAGLE_REUSE_TRAINING_KV="1",
+        LEAGLE_SPARSE_ATTENTION="1",
+        LEAGLE_CACHE_ATTENTION_MASKS="1",
+        LEAGLE_DDP_BUCKET_CAP_MB="64",
+    )
+    command, config = _preview("leagle", **manual)
+    flat = config.flatten()
+    assert flat["leagle_safe_optimizations"] is None
+    assert flat["leagle_numerical_optimizations"] is None
+    assert flat["leagle_ddp_bucket_cap_mb"] == 64
+    for name in members:
+        enabled = manual[name.upper()] == "1"
+        flag = ("--" if enabled else "--no-") + name.replace("_", "-")
+        assert command.count(flag) == 1
+        assert flat[name] is enabled
+
+    env = {"LEAGLE_NUMERICAL_OPTIMIZATIONS": "0", "LEAGLE_SPARSE_ATTENTION": "1"}
+    assert "takes precedence" in _script("leagle", **env).stderr
+    _, off = _preview("leagle", **env)
+    assert not off.trainer.leagle_sparse_attention
+    assert not off.trainer.leagle_teacher_cache
+
+
+def test_leagle_offline_resume_inherits_optimization_policy(tmp_path):
+    output = tmp_path.as_posix()
+    _, initial = _preview(
+        "leagle",
+        OUTPUT_DIR=output,
+        LEAGLE_ASCEND_VECTOR_LOSS="1",
+        LEAGLE_SAFE_OPTIMIZATIONS="0",
+        LEAGLE_NUMERICAL_OPTIMIZATIONS="0",
+        LEAGLE_ATTN_CHUNK_SIZE="256",
+        LEAGLE_TEACHER_CACHE_MB="512",
+        LEAGLE_CHECKPOINT_LOSS_CHUNKS="0",
+        ACTIVATION_CHECKPOINTING="1",
+    )
+    checkpoint = tmp_path / "checkpoints"
+    checkpoint.mkdir()
+    (checkpoint / "run.yaml").write_text(initial.dump_yaml(), encoding="utf-8")
+    command, resumed = _preview("leagle", OUTPUT_DIR=output, RESUME="1")
+    assert "LEAGLE_ASCEND_VECTOR_LOSS=0" in command
+    for key, value in initial.trainer.model_dump().items():
+        if key.startswith("leagle_") or key == "activation_checkpointing":
+            assert getattr(resumed.trainer, key) == value
+    command, override = _preview(
+        "leagle",
+        OUTPUT_DIR=output,
+        RESUME="1",
+        LEAGLE_ASCEND_VECTOR_LOSS="1",
+        LEAGLE_NUMERICAL_OPTIMIZATIONS="1",
+        LEAGLE_CHECKPOINT_LOSS_CHUNKS="1",
+        LEAGLE_ATTN_CHUNK_SIZE="1024",
+    )
+    assert "LEAGLE_ASCEND_VECTOR_LOSS=1" in command
+    assert override.trainer.leagle_sparse_attention
+    assert override.trainer.leagle_checkpoint_loss_chunks
+    assert override.trainer.leagle_attn_chunk_size == 1024
+    assert override.trainer.leagle_teacher_cache_mb == 512
+
+
+def test_leagle_offline_candidate_optimizations_are_opt_in():
+    _, config = _preview(
+        "leagle",
+        CANDIDATE_HEAD="1",
+        CANDIDATE_HEAD_TRAIN_STRIDE="4",
+        CANDIDATE_HEAD_CHUNK_SIZE="16",
+    )
+    assert config.draft.candidate_head
+    assert config.draft.candidate_head_train_stride == 4
+    assert config.draft.candidate_head_chunk_size == 16
+    assert config.trainer.leagle_candidate_grad_addmm
+    assert config.trainer.leagle_align_candidate_chunks
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "LEAGLE_ASCEND_VECTOR_LOSS",
+        "LEAGLE_SAFE_OPTIMIZATIONS",
+        "ACTIVATION_CHECKPOINTING",
+        "LEAGLE_CHECKPOINT_ATTN_CHUNKS",
+        "LEAGLE_DDP_BUCKET_CAP_MB",
+    ],
+)
+def test_invalid_leagle_offline_options_fail_before_launch(name):
+    result = _script("leagle", **{name: "invalid"})
+    assert result.returncode == 2
+    assert name in result.stderr
 
 
 @pytest.mark.parametrize("method", ["leagle", "dspark"])
