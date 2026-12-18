@@ -189,6 +189,10 @@ MAX_SAMPLES=100000 OUTPUT_DIR=./output/dspark_100k \
 
 使用自定义缓存时设置 `SPECZIP_CACHE`，例如 `SPECZIP_CACHE=./zipped_hs/qwen3_4b_700k_topk`。训练端从码本识别 BF16、FP8 或 Top-K。通过 `TRAIN_NPUS=0,1,2,3` 选择设备，进程数自动匹配。每个训练进程默认使用 `NUM_WORKERS=4` 个数据加载进程，每个加载进程的 `PREFETCH_FACTOR=2`。宿主机内存紧张时可调低这两个值。
 
+训练和验证读取 SpecZip 缓存时自动按训练长度解压。设每批的 token 上限为 N，DSpark 最多还原前 N 个位置，LEAGLE 为配对下一位置的 token 和 Teacher 最多保留 N+1 个位置。不会改写磁盘缓存、改变样本划分或缩短原有训练窗口。调大 `SEQ_LENGTH` 后可以继续使用同一份完整缓存。
+
+长样本主要节省辅助层逆 PCA 计算和稠密 HS 内存。为了保持矩阵乘法分块一致，末块可能额外计算至多 255 个普通位置。加载器仍校验完整压缩包和请求的 token 序列，训练时还会分块消耗原本用于截断部分的噪声随机数，保持后续样本的随机序列。实际读盘量和耗时不会按截断比例等量下降。
+
 LEAGLE 默认训练 5 轮，输出到 `./output/qwen3_4b_700k_leagle_offline`。DSpark 默认训练 10 轮，输出到 `./output/qwen3_4b_700k_dspark_offline`。脚本在后台启动并打印 PID 和日志路径，日志位于 `$OUTPUT_DIR/logs/`，权重位于 `$OUTPUT_DIR/checkpoints/`。首次运行请选择未使用过的输出目录。
 
 从已有训练状态续跑时，指定原输出目录和 `RESUME=1`。训练参数、样本上限和缓存路径由 `checkpoints/run.yaml` 恢复。以下命令对应上面的 10 万条示例。

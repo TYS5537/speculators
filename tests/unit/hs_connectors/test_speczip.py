@@ -148,6 +148,46 @@ def test_escape_mixed_and_all_rows():
         assert torch.equal(codec.decode(exact)["hidden_states"], subset)
 
 
+@pytest.mark.parametrize("teacher", ["bf16", "fp8"])
+def test_prefix_decode_only_projects_required_blocks(teacher, monkeypatch):
+    hs = _data(1024)
+    hs[[0, 256, 511, 1023], 3, 4] = 5000
+    codec = _fit(hs, ratio=8, escape_fraction=4 / 1024, teacher_compression=teacher)
+    packed = codec.encode(_sample(hs))
+    assert packed["speczip_indices"].tolist() == [0, 256, 511, 1023]
+    reference = codec.decode(packed)
+    blocks = []
+    addmm = torch.addmm
+
+    def record(mean, coeffs, basis):
+        blocks.append(len(coeffs))
+        return addmm(mean, coeffs, basis)
+
+    monkeypatch.setattr(torch, "addmm", record)
+    for n in (0, 1, 2, 256, 257, 258, 259, 511, 512, 800, 1024, 2048):
+        blocks.clear()
+        actual = codec.decode(packed, max_tokens=n)
+        for key, tensor in reference.items():
+            assert torch.equal(actual[key], tensor[:n])
+        ordinary = min(n, len(hs)) - int((packed["speczip_indices"] < n).sum())
+        assert blocks == [256, 256, 256, 252][: (ordinary + 255) // 256]
+
+    packed["speczip_rows"][-1, 0] = torch.nan
+    with pytest.raises(ValueError, match="escape rows"):
+        codec.decode(packed, max_tokens=2)
+    packed["speczip_rows"][-1, 0] = 0
+    packed["speczip_teacher"][-1, 0] = torch.nan
+    with pytest.raises(ValueError, match="teacher"):
+        codec.decode(packed, max_tokens=2)
+
+
+@pytest.mark.parametrize("limit", [-1, 1.5, True])
+def test_invalid_decode_limit(limit):
+    codec = _fit(_data())
+    with pytest.raises(ValueError, match="max_tokens"):
+        codec.decode({}, max_tokens=limit)
+
+
 def test_constant_calibration_no_retained_components(tmp_path):
     hs = torch.ones(64, 3, 4, dtype=torch.bfloat16)
     codec = _fit(hs)
@@ -157,6 +197,7 @@ def test_constant_calibration_no_retained_components(tmp_path):
     path = tmp_path / "zero.safetensors"
     codec.save(path)
     assert torch.equal(SpecZipCodec.load(path).decode(packed)["hidden_states"], hs)
+    assert torch.equal(codec.decode(packed, max_tokens=2)["hidden_states"], hs[:2])
 
 
 def test_short_calibration_with_five_qwen_width_taps():

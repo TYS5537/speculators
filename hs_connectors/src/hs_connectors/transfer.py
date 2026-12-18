@@ -337,6 +337,29 @@ class SpecZipTransfer(FileTransfer):
         packed = super().get_cached(file_idx)
         return None if packed is None else codec.decode(packed)
 
+    def get_cached_prefix(
+        self,
+        file_idx: int,
+        token_ids: torch.Tensor,
+        *,
+        max_tokens: int,
+        allow_prefix: bool = False,
+    ) -> dict[str, torch.Tensor] | None:
+        """Check the entire requested sequence before limiting reconstruction."""
+        codec = self._codec
+        packed = super().get_cached(file_idx)
+        if packed is None:
+            return None
+        actual = packed.get("token_ids")
+        if (
+            actual is None
+            or actual.ndim != 1
+            or (not allow_prefix and len(actual) != len(token_ids))
+            or not torch.equal(actual[: len(token_ids)], token_ids)
+        ):
+            raise ValueError(f"SpecZip token IDs do not match Arrow row {file_idx}")
+        return codec.decode(packed, max_tokens=min(max_tokens, len(token_ids)))
+
     def get_generated(self, handle: str) -> dict[str, torch.Tensor]:
         # Compression may be queued behind other writes on the producer.
         sample = _load_hs_file(Path(handle), lock_timeout=300.0)

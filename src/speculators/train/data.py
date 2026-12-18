@@ -14,7 +14,7 @@ import torch
 from datasets import load_from_disk
 from torch.utils.data import Dataset
 
-from hs_connectors import FileTransfer, HiddenStatesTransfer
+from hs_connectors import FileTransfer, HiddenStatesTransfer, SpecZipTransfer
 from speculators.data_generation.offline import align_hidden_states, check_hidden_states
 from speculators.data_generation.vllm_client import (
     DEFAULT_MAX_RETRIES,
@@ -238,6 +238,9 @@ def _split_teacher(loaded_hs):
 
 
 class ArrowDataset(BaseDataset):
+    # Set by the training loader once the collator's alignment is known.
+    cache_max_tokens: int | None = None
+
     def __init__(
         self,
         max_len: int,
@@ -588,34 +591,54 @@ class ArrowDataset(BaseDataset):
 
         return loaded_hs
 
+    def _read_cache(self, index, file_idx):
+        limit = self.cache_max_tokens
+        if limit is None or not isinstance(self.transfer, SpecZipTransfer):
+            with profile_stage("cache_read_ms"):
+                return self.transfer.get_cached(file_idx), None, 0
+
+        item = self._get_dataset_item(index)
+        ids = item["input_ids"]
+        with profile_stage("cache_read_ms"):
+            cached = self.transfer.get_cached_prefix(
+                file_idx,
+                ids,
+                max_tokens=limit,
+                allow_prefix=self.pretokenized_text_only
+                or _has_multimodal_content(item.get("messages", [])),
+            )
+        if cached is None or len(ids) <= limit:
+            return cached, item, 0
+        # Only shorten the local view on a cache hit. Generation needs all tokens.
+        prefix = item | {key: item[key][:limit] for key in ("input_ids", "loss_mask")}
+        return cached, prefix, len(ids) - limit
+
+    def _on_cache_miss(self, index):
+        match self.on_missing:
+            case "generate":
+                return self._maybe_generate_hs(index)
+            case "warn":
+                warnings.warn(
+                    f"Failed to load hidden states for sample {index}. Skipping...",
+                    stacklevel=2,
+                )
+            case "raise":
+                raise RuntimeError(f"Failed to load hidden states for sample {index}.")
+        return None
+
     @profile_sample
     def _get_raw_data(self, index):
         file_idx = self._map_to_file_idx(index)
-        with profile_stage("cache_read_ms"):
-            loaded_hs = self.transfer.get_cached(file_idx)
+        loaded_hs, dataset_item, skipped_rows = self._read_cache(index, file_idx)
         cached = loaded_hs is not None
 
-        if loaded_hs is None:
-            match self.on_missing:
-                case "generate":
-                    loaded_hs = self._maybe_generate_hs(index)
-                case "skip":
-                    return None
-                case "warn":
-                    warnings.warn(
-                        f"Failed to load hidden states for sample {index}. Skipping...",
-                        stacklevel=1,
-                    )
-                    return None
-                case "raise":
-                    raise RuntimeError(
-                        f"Failed to load hidden states for sample {index}."
-                    )
-
+        if not cached:
+            loaded_hs = self._on_cache_miss(index)
         if loaded_hs is None or isinstance(loaded_hs, SampleUnavailable):
             return loaded_hs
 
-        dataset_item = self._get_dataset_item(index)
+        if dataset_item is None:
+            dataset_item = self._get_dataset_item(index)
         if cached and self.pretokenized_text_only:
             with profile_stage("validate_ms"):
                 loaded_hs = self._align_text_hs(
@@ -650,12 +673,15 @@ class ArrowDataset(BaseDataset):
 
         profile_tensors(loaded_hs)
         hidden, teacher = _split_teacher(loaded_hs)
-        return {
+        data = {
             "hidden_states": hidden.flatten(1),
             "input_ids": loaded_hs["token_ids"],  # [seq_len]
             "verifier_last_hidden_states": teacher,
             "loss_mask": dataset_item["loss_mask"],  # [seq_len]
         }
+        if skipped_rows and self.transform is not None:
+            data["_noise_tail_rows"] = skipped_rows
+        return data
 
 
 class SampleFileDataset(BaseDataset):

@@ -675,12 +675,22 @@ class SpecZipCodec:
         n = len(tokens)
         if (not allow_prefix and len(ids) != n) or ids[:n].tolist() != tokens:
             raise ValueError("SpecZip token IDs do not match the requested tokens")
+        prefix = self._checked_prefix(sample, ids, n)
+        if prefix is sample:
+            return sample
+        # Persist independent tensors, never views of the full response.
+        return {key: value.clone() for key, value in prefix.items()}
+
+    def _checked_prefix(
+        self, sample: dict[str, torch.Tensor], ids: torch.Tensor, n: int
+    ) -> dict[str, torch.Tensor]:
+        """Check the full packed payload and return views for the first n tokens."""
         self._check_payload(sample, len(ids))
         indices = sample["speczip_indices"]
         rows = sample["speczip_rows"]
         codes = sample["speczip_codes"]
         self._codes.check_padding(codes)
-        if not torch.isfinite(rows).all():
+        if not all(torch.isfinite(chunk).all() for chunk in rows.split(_ROWS)):
             raise ValueError("Non-finite SpecZip escape rows")
         for _, block in _teacher_chunks(sample):
             if not torch.isfinite(block.bfloat16()).all():
@@ -690,38 +700,47 @@ class SpecZipCodec:
 
         escaped = int((indices < n).sum())
         prefix = {
-            "token_ids": ids[:n].clone(),
-            "speczip_id": self.codec_id.clone(),
-            "speczip_indices": indices[:escaped].clone(),
-            "speczip_rows": rows[:escaped].clone(),
-            "speczip_codes": codes[: n - escaped].clone(),
+            "token_ids": ids[:n],
+            "speczip_id": self.codec_id,
+            "speczip_indices": indices[:escaped],
+            "speczip_rows": rows[:escaped],
+            "speczip_codes": codes[: n - escaped],
         }
         if self.teacher_compression == "topk":
             offsets = sample["speczip_teacher_offsets"][: n + 1]
             entries = int(offsets[-1])
-            prefix["speczip_teacher_offsets"] = offsets.clone()
-            prefix["speczip_teacher_tail"] = sample["speczip_teacher_tail"][:n].clone()
+            prefix["speczip_teacher_offsets"] = offsets
+            prefix["speczip_teacher_tail"] = sample["speczip_teacher_tail"][:n]
             for key in ("speczip_teacher_ids", "speczip_teacher_probs"):
-                prefix[key] = sample[key][:entries].clone()
+                prefix[key] = sample[key][:entries]
             return prefix
-        prefix["speczip_teacher"] = sample["speczip_teacher"][:n].clone()
+        prefix["speczip_teacher"] = sample["speczip_teacher"][:n]
         if _TEACHER_SCALES in sample:
-            prefix[_TEACHER_SCALES] = sample[_TEACHER_SCALES][:n].clone()
+            prefix[_TEACHER_SCALES] = sample[_TEACHER_SCALES][:n]
         return prefix
 
     @torch.no_grad()
-    def decode(self, sample: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-        """Restore auxiliary taps and either dense teacher HS or sparse supervision."""
+    def decode(
+        self, sample: dict[str, torch.Tensor], *, max_tokens: int | None = None
+    ) -> dict[str, torch.Tensor]:
+        """Restore auxiliary taps and their teacher for at most max_tokens rows."""
+        if max_tokens is not None and (type(max_tokens) is not int or max_tokens < 0):
+            raise ValueError("max_tokens must be a non-negative integer or None")
         tokens = _tokens(sample)
-        self._check_payload(sample, len(tokens))
-        indices = sample["speczip_indices"]
+        if max_tokens is not None and max_tokens < len(tokens):
+            prefix = self._checked_prefix(sample, tokens, max_tokens)
+            tokens = prefix["token_ids"]
+        else:
+            self._check_payload(sample, len(tokens))
+            prefix = sample
+        indices = prefix["speczip_indices"]
         slots, width = self.layout
         sparse = self.teacher_compression == "topk"
         out = torch.empty(len(tokens), slots - int(sparse), width, dtype=torch.bfloat16)
-        for part, block in _teacher_chunks(sample):
+        for part, block in _teacher_chunks(prefix):
             out[part, -1] = block
         aux = out[:, : slots - 1].flatten(1)
-        aux[indices] = sample["speczip_rows"]
+        aux[indices] = prefix["speczip_rows"]
         ordinary = torch.ones(len(tokens), dtype=torch.bool)
         ordinary[indices] = False
         positions = ordinary.nonzero().flatten()
@@ -731,18 +750,20 @@ class SpecZipCodec:
             positions = positions[:0]
         for start in range(0, len(positions), _ROWS):
             selected = positions[start : start + _ROWS]
+            # Keep the full decode's GEMM shape even at a prefix boundary.
+            # Only the last block can include extra ordinary rows.
             packed = sample["speczip_codes"][start : start + _ROWS]
             codes = self._codes.unpack(packed)
             codes = codes.to(self.mean.device, non_blocking=True)
             with torch.autocast(device_type=self.mean.device.type, enabled=False):
                 coeffs = (codes.float() - center) * self.step
                 restored = torch.addmm(self.mean, coeffs, self.basis.T)
-            aux[selected] = restored.bfloat16().cpu()
+            aux[selected] = restored[: len(selected)].bfloat16().cpu()
         if not all(torch.isfinite(chunk).all() for chunk in out.split(_ROWS)):
             raise ValueError("Non-finite decoded SpecZip hidden states")
         decoded = {"token_ids": tokens, "hidden_states": out}
         if sparse:
-            decoded.update({key: sample[key] for key in _TOPK_FIELDS})
+            decoded.update({key: prefix[key] for key in _TOPK_FIELDS})
             decoded["speczip_teacher_vocab_size"] = torch.tensor(
                 self.teacher_vocab_size, dtype=torch.long
             )

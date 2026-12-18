@@ -17,8 +17,10 @@ from hs_connectors import (
     SpecZipBackend,
     SpecZipTransfer,
 )
+from speculators.models.eagle3.data import shift_batch
 from speculators.train import data as data_module
 from speculators.train.config.schema import TrainConfig
+from speculators.train.dataloader import create_train_val_loaders
 from speculators.train.legacy_cli import parse_train_args
 
 
@@ -136,6 +138,95 @@ def _online_dataset(tmp_path, sample, monkeypatch, on_generate="cache"):
     )
     training.client = object()
     return training, handle
+
+
+def _cached_loaders(tmp_path, sample, monkeypatch, preprocess):
+    codec = SpecZipCodec.load(tmp_path / "speczip.safetensors")
+    packed = codec.encode(sample)
+    for i in range(3):
+        save_file(packed, tmp_path / f"hs_{i}.safetensors")
+    dataset = Dataset.from_dict(
+        {
+            "input_ids": [list(range(8))] * 3,
+            "loss_mask": [[0, 0, 1, 0, 1, 1, 1, 1]] * 3,
+            "seq_len": [8] * 3,
+        }
+    )
+    monkeypatch.setattr(data_module, "load_from_disk", lambda _: dataset)
+    return create_train_val_loaders(
+        data_path=str(tmp_path),
+        total_seq_len=5,
+        hidden_states_dtype=torch.bfloat16,
+        noise_std=0.05,
+        transfer=SpecZipTransfer(tmp_path),
+        vllm_endpoint="unused",
+        on_missing="raise",
+        on_generate="cache",
+        verifier_name_or_path="unused",
+        request_timeout=10,
+        max_retries=0,
+        hidden_size=8,
+        num_target_layers=2,
+        num_workers=0,
+        prefetch_factor=1,
+        preprocess=preprocess,
+        train_data_ratio=2 / 3,
+    )
+
+
+@pytest.mark.parametrize(("preprocess", "needed"), [(None, 5), (shift_batch, 6)])
+def test_prefix_training_matches_full_decode_and_rng(
+    tmp_path, sample, monkeypatch, preprocess, needed
+):
+    loaders = _cached_loaders(tmp_path, sample, monkeypatch, preprocess)
+    path = tmp_path / "hs_0.safetensors"
+    original = path.read_bytes()
+    for loader in loaders:
+        dataset = loader.dataset
+        assert dataset.approx_lengths == [8] * len(dataset)
+        assert dataset.cache_max_tokens == needed
+        state = torch.get_rng_state()
+        rows = [dataset[i] for i in range(len(dataset))]
+        assert all(len(row["input_ids"]) == needed for row in rows)
+        actual = [loader.collate_fn([row]) for row in rows]
+        after = torch.get_rng_state()
+
+        torch.set_rng_state(state)
+        dataset.cache_max_tokens = None
+        for index, batch in enumerate(actual):
+            expected = loader.collate_fn([dataset[index]])
+            assert batch.keys() == expected.keys()
+            for key, value in expected.items():
+                torch.testing.assert_close(batch[key], value, rtol=0, atol=0)
+        assert torch.equal(torch.get_rng_state(), after)
+    assert path.read_bytes() == original
+    assert torch.equal(loaders[0].dataset[0]["input_ids"], sample["token_ids"])
+
+
+def test_prefix_cache_keeps_full_token_validation(tmp_path, sample, monkeypatch):
+    sample["token_ids"][-1] += 1
+    train, _ = _cached_loaders(tmp_path, sample, monkeypatch, None)
+    with pytest.raises(ValueError, match="token IDs.*row 0"):
+        train.dataset[0]
+    transfer = train.dataset.transfer
+    ids = sample["token_ids"][:-1]
+    with pytest.raises(ValueError, match="token IDs"):
+        transfer.get_cached_prefix(0, ids, max_tokens=3)
+    with pytest.raises(ValueError, match="token IDs"):
+        transfer.get_cached_prefix(0, ids + 1, max_tokens=3, allow_prefix=True)
+    row = transfer.get_cached_prefix(0, ids, max_tokens=3, allow_prefix=True)
+    assert torch.equal(row["token_ids"], ids[:3])
+
+
+def test_prefix_cache_miss_still_generates_and_saves_whole_row(
+    tmp_path, sample, monkeypatch
+):
+    dataset, handle = _online_dataset(tmp_path, sample, monkeypatch)
+    dataset.cache_max_tokens = 3
+    assert len(dataset[0]["input_ids"]) == 8
+    assert not handle.exists()
+    assert len(dataset[0]["input_ids"]) == 3
+    assert torch.equal(dataset.transfer.get_cached(0)["token_ids"], sample["token_ids"])
 
 
 @pytest.mark.parametrize("action", ["cache", "delete"])

@@ -57,6 +57,9 @@ def test_topk_roundtrip_and_ragged_prefix(example, tmp_path, monkeypatch):
     for n in range(len(tokens) + 1):
         prefix = restored.prepare_for_cache(packed, tokens[:n], allow_prefix=True)
         result = restored.decode(prefix)
+        limited = restored.decode(packed, max_tokens=n)
+        for key, tensor in result.items():
+            assert torch.equal(limited[key], tensor)
         assert torch.equal(result["hidden_states"], aux[:n])
         assert result["token_ids"].tolist() == tokens[:n]
         vocab = result["speczip_teacher_vocab_size"]
@@ -135,6 +138,8 @@ def test_topk_rejects_malformed_rows_even_when_trimming_suffix(example):
         bad[index] = value
         with pytest.raises(ValueError, match="teacher"):
             codec.prepare_for_cache({**packed, field: bad}, [0], allow_prefix=True)
+        with pytest.raises(ValueError, match="teacher"):
+            codec.decode({**packed, field: bad}, max_tokens=1)
 
     # Normalization alone cannot establish the configured coverage.
     packed["speczip_teacher_probs"][-1] -= 0.1

@@ -11,6 +11,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from hs_connectors import HiddenStatesTransfer
+from speculators.models.eagle3.data import shift_batch
 from speculators.train.data import (
     ArrowDataset,
     BaseDataset,
@@ -158,6 +159,11 @@ def create_train_val_loaders(
             generation_validation_retries=generation_validation_retries,
             max_consecutive_generation_failures=max_consecutive_generation_failures,
         )
+        # LEAGLE pairs auxiliary row i with token and teacher row i+1.
+        # An unknown preprocessor may need the entire sequence.
+        if preprocess is None or preprocess is shift_batch:
+            limit = total_seq_len + int(preprocess is not None)
+            train_dataset.cache_max_tokens = val_dataset.cache_max_tokens = limit
 
     train_loader = _setup_dataloader(
         train_dataset,
