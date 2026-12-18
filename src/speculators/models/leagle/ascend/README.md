@@ -8,7 +8,9 @@ The runtime must report a positive vector core count. When available, the traine
 
 ## Enable the loss
 
-Source the CANN 9.2 environment on the training host. Start the paired server as usual. For the default Qwen3-4B recipe, set the switch in the training environment only.
+Source the CANN 9.2 environment on the training host. The [offline LEAGLE script](../../../../../examples/train/hs_compression/train_leagle.sh) enables the kernel by default for both new and resumed runs. Set `LEAGLE_ASCEND_VECTOR_LOSS=0` on each launch to disable it. Top-K teacher supervision skips the kernel.
+
+The online Qwen3-4B recipe defaults to off. Start the paired server as usual and set the switch in the training environment on each launch, including when resuming.
 
 ```bash
 LEAGLE_ASCEND_VECTOR_LOSS=1 bash examples/train/leagle_qwen3_4b_700k/train.sh
@@ -20,7 +22,7 @@ The first eligible training chunk builds the library automatically. Set `ASCEND_
 LEAGLE_ASCEND_VECTOR_LOSS=1 python -m pytest -q -rs tests/unit/models/test_leagle_ascend_loss.py
 ```
 
-The switch defaults to off. Set it again when resuming. Look for `Using the LEAGLE Ascend C loss` in the trainer's INFO log on first use. Each eligible chunk needs BF16 NPU autocast, both CE and TV, loss chunk checkpointing and fully cached teacher rows with an index plan. The kernel supports first-order gradients. The order of FP32 additions can cause small differences from the eager gradient.
+Look for `Using the LEAGLE Ascend C loss` in the trainer's INFO log on first use. Each eligible chunk needs BF16 NPU autocast, both CE and TV, loss chunk checkpointing and fully cached teacher rows with an index plan. The kernel supports first-order gradients. The order of FP32 additions can cause small differences from the eager gradient.
 
 ## Build cache
 

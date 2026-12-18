@@ -205,10 +205,10 @@ DRY_RUN=1 LEAGLE_SAFE_OPTIMIZATIONS="" LEAGLE_NUMERICAL_OPTIMIZATIONS="" \
 - `FSDP_SHARD`、`ACTIVATION_CHECKPOINTING` 和候选头 `CANDIDATE_HEAD` 默认关闭，续训沿用原配置。注意力和 Loss 分块重计算由 `LEAGLE_CHECKPOINT_ATTN_CHUNKS`、`LEAGLE_CHECKPOINT_LOSS_CHUNKS` 独立控制。可用 `PROFILE_FREQ=20` 每 20 步同步采样计时，默认关闭。
 - 续训时不传优化参数即可继承 `run.yaml`。可以显式覆盖总开关、分块策略和缓存大小。空字符串不会清除已保存的总开关。最终生效的配置可在 `checkpoints/run.yaml` 中查看。
 
-在兼容的 Ascend A2/A3 上，LEAGLE 可选用 [Ascend C 融合 CE + TV 算子](../../src/speculators/models/leagle/ascend/README.md)。先加载 CANN 环境，再运行以下命令。该开关通过环境变量传给训练进程，默认关闭，续训时需再次设置。
+LEAGLE 离线脚本在新训练和续训时默认开启 [Ascend C 融合 CE + TV 算子](../../src/speculators/models/leagle/ascend/README.md)。在兼容的 Ascend A2/A3 上使用稠密 Teacher 监督时，请先加载 CANN 环境。该开关通过环境变量传给训练进程，不写入 `run.yaml`。如需关闭，每次启动时设置 `LEAGLE_ASCEND_VECTOR_LOSS=0`。
 
 ```bash
-LEAGLE_ASCEND_VECTOR_LOSS=1 OUTPUT_DIR=./output/leagle_ascend \
+LEAGLE_ASCEND_VECTOR_LOSS=0 OUTPUT_DIR=./output/leagle_eager \
     bash examples/train/hs_compression/train_leagle.sh
 ```
 

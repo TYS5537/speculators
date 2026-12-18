@@ -37,8 +37,8 @@ LEAGLE_LOOP_HS_LOSS_WEIGHT="${LEAGLE_LOOP_HS_LOSS_WEIGHT:-0.1}"
 FSDP_SHARD="${FSDP_SHARD:-0}"
 ACTIVATION_CHECKPOINTING="${ACTIVATION_CHECKPOINTING:-0}"
 
-# The Ascend C kernel is an environment setting, including on resume.
-LEAGLE_ASCEND_VECTOR_LOSS="${LEAGLE_ASCEND_VECTOR_LOSS:-0}"
+# Enabled for eligible dense loss chunks, including on resume. Set 0 to opt out.
+LEAGLE_ASCEND_VECTOR_LOSS="${LEAGLE_ASCEND_VECTOR_LOSS:-1}"
 PROFILE_FREQ="${PROFILE_FREQ:-}"    # Steps between timing samples (0 disables).
 
 # Group switches override individual flags. Explicitly set a group to an empty

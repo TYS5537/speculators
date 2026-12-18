@@ -107,10 +107,10 @@ def test_recipe_runs_alone_with_editable_sequence_length(method, tmp_path):
         assert config.flatten()["total_seq_len"] == expected
 
 
-def test_leagle_offline_ascend_and_memory_options():
+def test_leagle_offline_ascend_and_memory_options(monkeypatch):
+    monkeypatch.delenv("LEAGLE_ASCEND_VECTOR_LOSS", raising=False)
     command, config = _preview(
         "leagle",
-        LEAGLE_ASCEND_VECTOR_LOSS="1",
         FSDP_SHARD="1",
         ACTIVATION_CHECKPOINTING="1",
         LEAGLE_CHECKPOINT_ATTN_CHUNKS="0",
@@ -160,12 +160,13 @@ def test_leagle_offline_manual_switches_and_group_precedence():
     assert not off.trainer.leagle_teacher_cache
 
 
-def test_leagle_offline_resume_inherits_optimization_policy(tmp_path):
+def test_leagle_offline_resume_inherits_optimization_policy(tmp_path, monkeypatch):
+    monkeypatch.delenv("LEAGLE_ASCEND_VECTOR_LOSS", raising=False)
     output = tmp_path.as_posix()
-    _, initial = _preview(
+    command, initial = _preview(
         "leagle",
         OUTPUT_DIR=output,
-        LEAGLE_ASCEND_VECTOR_LOSS="1",
+        LEAGLE_ASCEND_VECTOR_LOSS="0",
         LEAGLE_SAFE_OPTIMIZATIONS="0",
         LEAGLE_NUMERICAL_OPTIMIZATIONS="0",
         LEAGLE_ATTN_CHUNK_SIZE="256",
@@ -173,11 +174,12 @@ def test_leagle_offline_resume_inherits_optimization_policy(tmp_path):
         LEAGLE_CHECKPOINT_LOSS_CHUNKS="0",
         ACTIVATION_CHECKPOINTING="1",
     )
+    assert "LEAGLE_ASCEND_VECTOR_LOSS=0" in command
     checkpoint = tmp_path / "checkpoints"
     checkpoint.mkdir()
     (checkpoint / "run.yaml").write_text(initial.dump_yaml(), encoding="utf-8")
     command, resumed = _preview("leagle", OUTPUT_DIR=output, RESUME="1")
-    assert "LEAGLE_ASCEND_VECTOR_LOSS=0" in command
+    assert "LEAGLE_ASCEND_VECTOR_LOSS=1" in command
     for key, value in initial.trainer.model_dump().items():
         if key.startswith("leagle_") or key == "activation_checkpointing":
             assert getattr(resumed.trainer, key) == value
@@ -185,12 +187,12 @@ def test_leagle_offline_resume_inherits_optimization_policy(tmp_path):
         "leagle",
         OUTPUT_DIR=output,
         RESUME="1",
-        LEAGLE_ASCEND_VECTOR_LOSS="1",
+        LEAGLE_ASCEND_VECTOR_LOSS="0",
         LEAGLE_NUMERICAL_OPTIMIZATIONS="1",
         LEAGLE_CHECKPOINT_LOSS_CHUNKS="1",
         LEAGLE_ATTN_CHUNK_SIZE="1024",
     )
-    assert "LEAGLE_ASCEND_VECTOR_LOSS=1" in command
+    assert "LEAGLE_ASCEND_VECTOR_LOSS=0" in command
     assert override.trainer.leagle_sparse_attention
     assert override.trainer.leagle_checkpoint_loss_chunks
     assert override.trainer.leagle_attn_chunk_size == 1024
