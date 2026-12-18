@@ -360,6 +360,9 @@ def test_preflight_requires_contiguous_prefix_before_launch(tmp_path, method):
     launched = _script(method, preview=False, **env)
     assert launched.returncode == 0, launched.stderr
     assert "9 train, 1 validation" in launched.stdout
+    pid = (output / "logs" / "train.pid").read_text().strip()
+    assert pid.isdecimal()
+    assert f"Stop trainer: kill {pid}" in launched.stdout.splitlines()
     log = next((output / "logs").glob("*.log"))
     assert "--on-missing raise" in log.read_text()
 
