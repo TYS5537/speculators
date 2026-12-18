@@ -168,7 +168,9 @@ python scripts/speczip.py --input-dir ./cache/bf16 \
 
 ### 离线训练
 
-独立入口 [train_leagle.sh](../../examples/train/hs_compression/train_leagle.sh) 和 [train_dspark.sh](../../examples/train/hs_compression/train_dspark.sh) 只读本地缓存，不启动或探测 vLLM。默认使用卡 0–7，两个任务请分开运行。模型和 Arrow 数据路径须与生成缓存时一致。原有的在线训练入口保持不变。
+[train_leagle.sh](../../examples/train/hs_compression/train_leagle.sh) 和 [train_dspark.sh](../../examples/train/hs_compression/train_dspark.sh) 各自包含训练配置、昇腾环境和启动命令。修改其中一个脚本的参数不会改变另一个脚本。两者只读本地缓存，不启动或探测 vLLM。默认使用卡 0–7，两个任务请分开运行。模型和 Arrow 数据路径须与生成缓存时一致。原有的在线训练入口保持不变。
+
+在所选脚本开头修改 `SEQ_LENGTH` 或在命令前设置 `SEQ_LENGTH=8192`。默认 `auto` 对预处理数据使用 3072，对重采样数据使用至少 3072 且能容纳最长样本的 128 倍数。`DRY_RUN=1` 可预览训练命令。断点续训时训练长度沿用原有的 `run.yaml`。
 
 完整缓存默认位于 `./zipped_hs/qwen3_4b_700k/`。从仓库根目录任选一个脚本运行。预览训练命令可在命令前加 `DRY_RUN=1`，此时不读取数据或创建输出目录。
 

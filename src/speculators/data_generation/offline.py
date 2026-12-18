@@ -1,3 +1,4 @@
+import json
 import logging
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -174,6 +175,81 @@ def validate_existing_hidden_states(
 def get_existing_hidden_state_indices(output_path: Path) -> list[int]:
     """Only count canonical names that a subsequent cache read can open."""
     return sorted(cache_indices(output_path)) if output_path.exists() else []
+
+
+def _check_resampled_cache(cfg: dict, root: Path, rows: int) -> int:
+    """Check that the published data, cache and verifier belong to the same run."""
+    ready_path = root / "ready.json"
+    if not ready_path.is_file():
+        raise ValueError(
+            "Resampling is incomplete. Finish generation before offline training."
+        )
+    ready = json.loads(ready_path.read_text(encoding="utf-8"))
+    if (
+        Path(cfg["hidden_states_path"]).resolve() != root / "hidden_states"
+        or Path(cfg["data_path"]).resolve() != root / "data"
+        or ready["backend"] != cfg["hidden_states_backend"]
+        or ready["rows"] != rows
+    ):
+        raise ValueError(
+            "Resampled data, backend and cache must match the same completed run."
+        )
+    identity = json.loads((root / "identity.json").read_text(encoding="utf-8"))[
+        "identity"
+    ]
+    if identity["target_layer_ids"] != list(cfg["target_layer_ids"]) or identity[
+        "model"
+    ] != str(Path(cfg["verifier_name_or_path"]).resolve()):
+        raise ValueError("Model or target layers differ from the resampling run.")
+    return ready["max_seq_len"]
+
+
+def validate_training_cache(
+    cfg: dict, *, resampled_dir: str | None = None
+) -> tuple[int, int, int]:
+    """Check a local Arrow cache and return row count, split index and known max length.
+
+    Determine the split from the requested dataset prefix, never the number of
+    files on disk. A missing row must not silently move the validation boundary.
+    """
+    from datasets import load_from_disk  # noqa: PLC0415
+
+    backend = cfg["hidden_states_backend"]
+    if (
+        cfg["legacy_data"]
+        or not cfg.get("hidden_states_path")
+        or backend not in ("file", "speczip")
+    ):
+        raise ValueError("Expected an Arrow dataset and a local HS cache.")
+    cache = Path(cfg["hidden_states_path"]).resolve()
+    data = Path(cfg["data_path"]).resolve()
+    if backend == "speczip" and not (cache / "speczip.safetensors").is_file():
+        raise ValueError(f"Missing SpecZip codebook in {cache}. Check SPECZIP_CACHE.")
+    if not data.is_dir() or not Path(cfg["verifier_name_or_path"]).is_dir():
+        raise ValueError("Check MODEL and DATA_PATH. Run from the repository root.")
+    rows = len(load_from_disk(str(data)))
+    root = cache.parent
+    if resampled_dir and Path(resampled_dir).resolve() != root:
+        raise ValueError("RESAMPLED_DIR conflicts with the saved run.")
+    longest = 0
+    if backend == "file" or resampled_dir or (root / "identity.json").exists():
+        longest = _check_resampled_cache(cfg, root, rows)
+    count = min(rows, cfg["max_samples"] or rows)
+    split = int(count * cfg["train_data_ratio"])
+    if not 0 < split < count:
+        raise ValueError(
+            "Need non-empty train and validation splits. "
+            "Check MAX_SAMPLES and TRAIN_DATA_RATIO."
+        )
+    existing = cache_indices(cache)
+    gap = next((i for i in range(count) if i not in existing), None)
+    if gap is not None:
+        raise ValueError(
+            f"Missing {cache / f'hs_{gap}.safetensors'} among the first {count} rows. "
+            "Finish generation or set MAX_SAMPLES to the generated prefix "
+            "for a new run."
+        )
+    return count, split, longest
 
 
 def rank_indices(

@@ -19,7 +19,7 @@ RECIPES = ROOT / "examples/train/hs_compression"
 pytestmark = pytest.mark.skipif(not BASH, reason="Bash required for the launchers")
 
 
-def _script(method, *, preview=True, cwd=ROOT, **env):
+def _script(method, *, preview=True, cwd=ROOT, recipes=RECIPES, **env):
     # Source the actual recipe with inert process launch and networking.
     shell = """
     nohup() { printf '%q ' "$@"; }
@@ -28,7 +28,7 @@ def _script(method, *, preview=True, cwd=ROOT, **env):
     wait
     """
     return subprocess.run(  # noqa: S603 -- Fixed recipes, no distributed jobs.
-        [BASH, "-c", shell, str(RECIPES / f"train_{method}.sh")],
+        [BASH, "-c", shell, str(recipes / f"train_{method}.sh")],
         cwd=cwd,
         capture_output=True,
         text=True,
@@ -68,6 +68,7 @@ def test_offline_defaults_match_training_recipe(method):
     assert flat["hidden_states_backend"] == "speczip"
     assert flat["hidden_states_path"] == "./zipped_hs/qwen3_4b_700k"
     assert flat["on_missing"] == "raise"
+    assert flat["total_seq_len"] == 3072
     assert flat["max_samples"] is None
     assert flat["save_path"] == f"./output/qwen3_4b_700k_{method}_offline/checkpoints"
     original = TrainConfig.resolve(
@@ -87,6 +88,22 @@ def test_offline_defaults_match_training_recipe(method):
         "num_workers",
         "prefetch_factor",
     }
+
+
+@pytest.mark.parametrize("method", ["leagle", "dspark"])
+def test_recipe_runs_alone_with_editable_sequence_length(method, tmp_path):
+    # Only copy this recipe. No sibling script or shared shell preset is present.
+    name = f"train_{method}.sh"
+    source = (RECIPES / name).read_text(encoding="utf-8")
+    edited = source.replace("${SEQ_LENGTH:-auto}", "${SEQ_LENGTH:-8192}", 1)
+    (tmp_path / name).write_text(edited, encoding="utf-8", newline="\n")
+    for override, expected in [("", 8192), ("4096", 4096)]:
+        command, config = _preview(
+            method, recipes=tmp_path, cwd=tmp_path, SEQ_LENGTH=override
+        )
+        assert command.count("--total-seq-len") == 1
+        assert config.speculator_type == method
+        assert config.flatten()["total_seq_len"] == expected
 
 
 @pytest.mark.parametrize("method", ["leagle", "dspark"])
@@ -179,17 +196,27 @@ def test_prefix_and_custom_cache_survive_resume(method, tmp_path):
 
 
 @pytest.mark.parametrize(
-    "settings", [{"MAX_SAMPLES": "1"}, {"TRAIN_NPUS": "1,,3"}, {"TRAIN_NPUS": "3,3"}]
+    "settings",
+    [
+        {"MAX_SAMPLES": "1"},
+        {"TRAIN_NPUS": "1,,3"},
+        {"TRAIN_NPUS": "3,3"},
+        {"SEQ_LENGTH": "0"},
+    ],
 )
-def test_invalid_offline_settings(settings):
-    result = _script("leagle", **settings)
+@pytest.mark.parametrize("method", ["leagle", "dspark"])
+def test_invalid_offline_settings(method, settings):
+    result = _script(method, **settings)
     assert result.returncode != 0
     assert next(iter(settings)) in result.stderr
 
 
-def test_preflight_requires_contiguous_prefix_before_launch(tmp_path):
+@pytest.mark.parametrize("method", ["leagle", "dspark"])
+def test_preflight_requires_contiguous_prefix_before_launch(tmp_path, method):
     data, cache, output = (tmp_path / name for name in ("data", "cache", "offline run"))
     Dataset.from_dict({"seq_len": [10] * 20}).save_to_disk(str(data))
+    if method == "leagle":
+        (data / "token_freq.pt").touch()
     cache.mkdir()
     (cache / "speczip.safetensors").touch()
     for i in (*range(8), 9, 10):
@@ -202,12 +229,12 @@ def test_preflight_requires_contiguous_prefix_before_launch(tmp_path):
         "OUTPUT_DIR": output.name,
         "MAX_SAMPLES": "10",
     }
-    missing = _script("dspark", preview=False, **env)
+    missing = _script(method, preview=False, **env)
     assert missing.returncode != 0
     assert "hs_8.safetensors" in missing.stderr
     assert not output.exists()
     (cache / "hs_8.safetensors").touch()
-    launched = _script("dspark", preview=False, **env)
+    launched = _script(method, preview=False, **env)
     assert launched.returncode == 0, launched.stderr
     assert "9 train, 1 validation" in launched.stdout
     log = next((output / "logs").glob("*.log"))

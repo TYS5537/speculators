@@ -21,11 +21,17 @@ SOURCE_DATASET=./chats.jsonl bash examples/train/hs_compression/resample_and_gen
 
 ## 离线训练
 
-以下两个入口默认都使用 8 张 NPU，请分开运行。
+[LEAGLE](train_leagle.sh) 和 [DSpark](train_dspark.sh) 各有一份独立训练脚本。可直接修改各自文件开头的 `SEQ_LENGTH`、`MAX_SAMPLES`、`TRAIN_NPUS`、`EPOCHS` 和 `OUTPUT_DIR` 等参数，也可以在命令行临时覆盖。两者默认都使用 8 张 NPU，请分开运行。
 
 ```bash
 bash examples/train/hs_compression/train_dspark.sh
 bash examples/train/hs_compression/train_leagle.sh
 ```
 
-两个训练入口共用 [qwen3_4b_offline.sh](qwen3_4b_offline.sh)。压缩参数、抽样和断点续训见 [HS 压缩指南](../../../docs/user_guide/hs_compression.md)。
+`SEQ_LENGTH=auto` 时，预处理数据默认使用 3072，重采样数据按最长样本向上对齐到 128 的倍数，至少为 3072。若只生成了前 10 万条 HS，可用以下命令预览 LEAGLE 的 8192 token 配置，去掉 `DRY_RUN=1` 即可训练。
+
+```bash
+DRY_RUN=1 MAX_SAMPLES=100000 SEQ_LENGTH=8192 bash examples/train/hs_compression/train_leagle.sh
+```
+
+压缩参数、抽样和断点续训见 [HS 压缩指南](../../../docs/user_guide/hs_compression.md)。
