@@ -189,6 +189,15 @@ MAX_SAMPLES=100000 OUTPUT_DIR=./output/dspark_100k \
 
 使用自定义缓存时设置 `SPECZIP_CACHE`，例如 `SPECZIP_CACHE=./zipped_hs/qwen3_4b_700k_topk`。训练端从码本识别 BF16、FP8 或 Top-K。通过 `TRAIN_NPUS=0,1,2,3` 选择设备，进程数自动匹配。每个训练进程默认使用 `NUM_WORKERS=4` 个数据加载进程，每个加载进程的 `PREFETCH_FACTOR=2`。宿主机内存紧张时可调低这两个值。
 
+在兼容的 Ascend A2/A3 上，LEAGLE 可选用 [Ascend C 融合 CE + TV 算子](../../src/speculators/models/leagle/ascend/README.md)。先加载 CANN 环境，再运行以下命令。开关默认关闭，续训时需再次设置。
+
+```bash
+LEAGLE_ASCEND_VECTOR_LOSS=1 OUTPUT_DIR=./output/leagle_ascend \
+    bash examples/train/hs_compression/train_leagle.sh
+```
+
+BF16 和 FP8 隐状态解码后都可用于稠密监督。只有满足 BF16 自动混合精度、分块重计算和 Teacher 概率完整命中等条件的训练块才使用融合算子。首次命中时自动编译并缓存，日志会出现 `Using the LEAGLE Ascend C loss`。Top-K 稀疏监督沿用原有损失计算，不触发编译。编译失败会中止训练，可修复 CANN 环境或关闭开关后重试。
+
 训练和验证读取 SpecZip 缓存时自动按训练长度解压。设每批的 token 上限为 N，DSpark 最多还原前 N 个位置，LEAGLE 为配对下一位置的 token 和 Teacher 最多保留 N+1 个位置。不会改写磁盘缓存、改变样本划分或缩短原有训练窗口。调大 `SEQ_LENGTH` 后可以继续使用同一份完整缓存。
 
 长样本主要节省辅助层逆 PCA 计算和稠密 HS 内存。为了保持矩阵乘法分块一致，末块可能额外计算至多 255 个普通位置。加载器仍校验完整压缩包和请求的 token 序列，训练时还会分块消耗原本用于截断部分的噪声随机数，保持后续样本的随机序列。实际读盘量和耗时不会按截断比例等量下降。
@@ -234,7 +243,7 @@ LEAGLE 也能移除压缩适配器并直接读取原始 HS。其循环推理需�
 
 两个新训练示例都使用 Open-PerfectBlend 700K、序列长度 3,072、最多 512 个锚点、主损失 0.1 CE + 0.9 TV。两个服务提取的辅助层顺序都是 `1, 9, 17, 25, 33`，最后追加一层 Teacher。恢复训练时以实际配置为准。
 
-| 项目         | [LEAGLE](../../examples/train/hs_compression/train_leagle.sh)                                             | [DSpark](../../examples/train/hs_compression/train_dspark.sh)                                         |
+| 项目         | [LEAGLE](../../examples/train/hs_compression/train_leagle.sh)                                                    | [DSpark](../../examples/train/hs_compression/train_dspark.sh)                                                |
 | ------------ | ---------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
 | 预测路径     | 新模型默认 TTT 7 步，每次预测 1 个 token，可改为块自回归                                                         | 每块 7 个 token，启用 Markov 和置信度头                                                                      |
 | 输入融合     | [FC 后归一化](../../src/speculators/models/leagle/core.py#L739)                                                  | [复用 DFlash 的 FC 和归一化](../../src/speculators/models/dflash/core.py#L282)                               |
@@ -269,7 +278,7 @@ LEAGLE 也能移除压缩适配器并直接读取原始 HS。其循环推理需�
 
 ## 4. 实验与验收
 
-1. **先验证文件缓存。** [离线训练](#离线训练)固定使用 `--on-missing raise`。两个架构共用相同的 `SPECZIP_CACHE` 和 `MAX_SAMPLES`，分别保存训练输出。计入一次性生成成本，避免把重新提取混入读取吞吐。
+1. **先验证文件缓存。** [离线训练](#%E7%A6%BB%E7%BA%BF%E8%AE%AD%E7%BB%83)固定使用 `--on-missing raise`。两个架构共用相同的 `SPECZIP_CACHE` 和 `MAX_SAMPLES`，分别保存训练输出。计入一次性生成成本，避免把重新提取混入读取吞吐。
 2. **先测数据正确性。** 校准集与评估集分离，记录模型与校准参数哈希。比对新生成和缓存命中两条路径、token ID、层序、Teacher 还原值、样本裁剪、文档边界和两种时间对齐。压缩缓存复用[离线校验](../../src/speculators/data_generation/offline.py)和[缓存读取](../../hs_connectors/src/hs_connectors/transfer.py#L303)。
 3. **再测训练质量。** 每个架构单独固定初始化、数据顺序、训练 token 预算、噪声、锚点和推理设置。用压缩缓存训练后，用完整目标 HS 推理。主指标为同架构平均接受长度相对 BF16 的比值，同时报告各步或各块位置结果和多种子的波动。不能用 DFlash 或 EAGLE-3 的数字代替。
 4. **最后测系统收益。** 记录磁盘总字节、每 token 字节、命中率、读取及解码耗时、NPU 峰值显存、训练 tokens/s 和多轮总时间。启动 vLLM 时传入 `--provenance-dir`，保留命令、补丁、模型哈希及校准配置。

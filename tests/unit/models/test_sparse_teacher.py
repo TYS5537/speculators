@@ -1,10 +1,14 @@
 """Training contracts shared by the two sparse teacher recipes."""
 
+from unittest.mock import Mock
+
 import pytest
 import torch
 
 from speculators.losses import resolve_loss_config
 from speculators.models.eagle3.data import shift_batch
+from speculators.models.leagle import masked_loss
+from speculators.models.leagle.teacher_cache import cached_terms
 from speculators.models.sparse_teacher import SparseTeacher
 from speculators.train.data import CollateFn
 
@@ -69,8 +73,24 @@ def test_large_batch_replays_full_normalizer_with_differentiable_tail():
         teacher.evaluate(logits, {"kl_div": 1})
 
 
+def _cpu_vector_loss(objective, hidden, plan, gradients):
+    """Exercise fused dispatch and reductions with CPU reference arithmetic."""
+    assert gradients is None
+    assert plan.hits is None
+    assert plan.misses is None
+    cache = objective.teacher_cache
+    logits = torch.nn.functional.linear(hidden, objective.draft_weight)
+    labels = cache.ids[:, plan.slots]
+    terms, overlap = cached_terms(
+        logits, cache.probs[:, plan.slots], labels, objective.loss_config, True
+    )
+    return terms, logits.argmax(-1), labels, overlap, None
+
+
 @pytest.mark.parametrize("masked", [False, True])
-def test_leagle_full_support_reproduces_dense_trajectory_and_gradients(masked):
+def test_leagle_full_support_reproduces_dense_trajectory_and_gradients(
+    masked, monkeypatch
+):
     torch.manual_seed(71)
     model = make_model(attention="sdpa").eval()
     inputs = packed_batch()
@@ -86,7 +106,7 @@ def test_leagle_full_support_reproduces_dense_trajectory_and_gradients(masked):
             teacher.shape[-1],
         )
 
-    def evaluate(target):
+    def evaluate(target, *, indexed=False):
         predictions, loss, metrics = model(
             **inputs,
             verifier_last_hidden_states=target,
@@ -95,6 +115,7 @@ def test_leagle_full_support_reproduces_dense_trajectory_and_gradients(masked):
             max_anchors=3 if masked else 0,
             leagle_masked_head=masked,
             leagle_teacher_cache=True,
+            leagle_cache_teacher_indices=indexed,
             leagle_loss_chunk_size=2,
         )
         return (
@@ -105,7 +126,17 @@ def test_leagle_full_support_reproduces_dense_trajectory_and_gradients(masked):
         )
 
     expected = evaluate(dense)
+    monkeypatch.setenv("LEAGLE_ASCEND_VECTOR_LOSS", "1")
+    vector_loss = Mock(side_effect=_cpu_vector_loss)
+    monkeypatch.setattr(masked_loss, "try_vector_loss", vector_loss)
+    if masked:
+        torch.testing.assert_close(evaluate(dense, indexed=True), expected)
+        assert vector_loss.called
+        vector_loss.reset_mock()
     model.verifier_norm.register_forward_pre_hook(
         lambda *_: pytest.fail("Top-K should bypass the target output projection")
     )
-    torch.testing.assert_close(evaluate(sparse), expected, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(
+        evaluate(sparse, indexed=masked), expected, atol=1e-5, rtol=1e-5
+    )
+    vector_loss.assert_not_called()
