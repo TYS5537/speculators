@@ -6,22 +6,27 @@ Only the A3 `Ascend910_9372` has been tested on hardware. The same `dav-2201` bu
 
 The runtime must report a positive vector core count. When available, the trainer also checks BF16 support and at least 192 KiB of unified buffer per core, the local memory used by the kernel. Each launch uses at most one core per selected position and never more than the current device reports.
 
-Use an editable checkout on the training host. After sourcing the CANN 9.2 environment, build the library once from the repository root and run the device tests. Rebuild if upgrading from the fixed-vocabulary implementation. The loader checks the new entry points before any launch.
+## Enable the loss
+
+Source the CANN 9.2 environment on the training host. Start the paired server as usual. For the default Qwen3-4B recipe, set the switch in the training environment only.
 
 ```bash
-bash src/speculators/models/leagle/ascend/build.sh
-LEAGLE_ASCEND_VECTOR_LOSS=1 python -m pytest -q tests/unit/models/test_leagle_ascend_loss.py
+LEAGLE_ASCEND_VECTOR_LOSS=1 bash examples/train/leagle_qwen3_4b_700k/train.sh
 ```
 
-For a fresh run, start the paired server as usual. Set the switch in the training environment only.
+The first eligible training chunk builds the library automatically. Set `ASCEND_HOME_PATH` and make sure Bash, `sha256sum` and `bisheng` are on `PATH` for the first build. To check the kernel before launching training, run the device tests in the same environment. Check the skip summary to confirm that the NPU tests ran.
 
 ```bash
-LEAGLE_ASCEND_VECTOR_LOSS=1 TTT_STEPS=15 MAX_ANCHORS=512 LEAGLE_BLOCK_SIZE=1 \
-    LEAGLE_CHECKPOINT_LOSS_CHUNKS=1 LOSS_IMPLEMENTATION=eager \
-    bash examples/train/leagle_qwen3_4b_700k/train.sh
+LEAGLE_ASCEND_VECTOR_LOSS=1 python -m pytest -q -rs tests/unit/models/test_leagle_ascend_loss.py
 ```
 
-The switch defaults to off. Set it again when resuming. Look for `Using the LEAGLE Ascend C loss` in the trainer's INFO log on first use. Each eligible chunk needs BF16 NPU autocast, both CE and TV, and fully cached teacher rows with an index plan. The kernel supports first-order gradients. The order of FP32 additions can cause small differences from the eager gradient.
+The switch defaults to off. Set it again when resuming. Look for `Using the LEAGLE Ascend C loss` in the trainer's INFO log on first use. Each eligible chunk needs BF16 NPU autocast, both CE and TV, loss chunk checkpointing and fully cached teacher rows with an index plan. The kernel supports first-order gradients. The order of FP32 additions can cause small differences from the eager gradient.
+
+## Build cache
+
+The trainer caches validated libraries under `$XDG_CACHE_HOME/speculators/leagle/` (default `~/.cache/speculators/leagle/`). Ranks sharing the same cache use a file lock and build once per key. Each host with its own cache builds independently. Subsequent runs reuse the binary without invoking the compiler. Changing `stream.asc`, `layout.h`, `build.sh`, the host architecture or the resolved CANN path or version metadata selects a new cache entry on the next run.
+
+On a cache miss the loader also checks for a manually built `leagle_vector.so` beside `build.sh`. Run `bash src/speculators/models/leagle/ascend/build.sh` to produce one for compatible hosts. Only use trusted binaries. The loader checks a fingerprint of the source files and available CANN version files, the entry points, build constants and mask layout. Libraries built before the fingerprint was added need a one-time rebuild.
 
 ## Runtime shapes
 
@@ -29,4 +34,4 @@ One build accepts a frozen BF16 projection `[V, H]`, hidden states `[1, N, H]`, 
 
 Each of the two masks uses `32 * ceil(V / 256)` bytes per selected position. Partial tiles are padded only in local memory. The kernel reads and writes the exact row length in device memory. Vocabulary IDs travel through FP32 metadata, so the fast path accepts up to 2^24 vocabulary entries. The row counts N and C must be positive and fit in signed 32-bit launch arguments. Device memory and the projection and normalization operators impose their own limits.
 
-Incompatible hardware, partial cache plans, block prediction, candidate heads and unsupported shapes keep the existing loss. On a compatible device, a missing or incompatible library raises an error when an eligible chunk first runs. To compare runs, change only `LEAGLE_ASCEND_VECTOR_LOSS` and use separate output directories.
+Incompatible hardware, partial cache plans, block prediction, candidate heads and unsupported shapes keep the existing loss without compiling. If an eligible chunk needs a build and it fails, training stops with an error. Fix the build environment or set `LEAGLE_ASCEND_VECTOR_LOSS=0` to use the original loss. To compare runs, change only this switch and use separate output directories.

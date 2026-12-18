@@ -1,6 +1,9 @@
 """Contracts for the optional LEAGLE Ascend C loss."""
 
 import os
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -112,15 +115,122 @@ def test_mask_row_pitch(vocab, pitch):
     assert ascend_loss._mask_bytes(vocab) == pitch
 
 
-def test_stale_library_rejected_before_launch(monkeypatch):
-    monkeypatch.setattr(ascend_loss, "_vector_cores", lambda *_: 40)
-    monkeypatch.setattr(torch, "get_device_module", lambda _: None)
-    monkeypatch.setattr(ascend_loss, "_LIBRARY", SimpleNamespace(is_file=lambda: True))
-    legacy = SimpleNamespace(launch_native=Mock(), leagle_gate_bytes=lambda: 38016)
-    monkeypatch.setattr(ascend_loss.ctypes, "CDLL", lambda _: legacy)
-    with pytest.raises(RuntimeError, match="Rebuild"):
-        ascend_loss._load.__wrapped__(0)
-    legacy.launch_native.assert_not_called()
+@pytest.fixture
+def build_env(tmp_path, monkeypatch):
+    sources = tmp_path / "source tree"
+    sources.mkdir()
+    for name in ("build.sh", "stream.asc", "layout.h"):
+        (sources / name).write_bytes(name.encode())
+    manual = sources / "leagle_vector.so"
+    cache = tmp_path / "cache"
+    monkeypatch.setattr(ascend_loss, "_LIBRARY", manual)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
+    monkeypatch.setenv("ASCEND_HOME_PATH", str(tmp_path))
+    monkeypatch.setattr(ascend_loss, "which", lambda name: name)
+
+    launch = Mock()
+
+    def load(path):
+        tag = Path(path).read_text()
+        if tag == "broken":
+            raise OSError("invalid ELF header")
+        return SimpleNamespace(
+            launch_native_v2=launch,
+            leagle_spec=ascend_loss._SPEC.__getitem__,
+            leagle_gate_bytes_v2=ascend_loss._mask_bytes,
+            **{tag: True},
+        )
+
+    def compile_loss(args, *, check):
+        assert check
+        assert args[:2] == ["bash", str(sources / "build.sh")]
+        Path(args[2]).write_bytes(ascend_loss._build_tag(tmp_path).encode())
+
+    compiler = Mock(side_effect=compile_loss)
+    monkeypatch.setattr(ascend_loss, "CDLL", load)
+    monkeypatch.setattr(ascend_loss, "run", compiler)
+    return SimpleNamespace(
+        manual=manual,
+        cache=cache,
+        launch=launch,
+        compiler=compiler,
+        tag=ascend_loss._build_tag(tmp_path).encode(),
+    )
+
+
+def test_manual_library_needs_no_compiler(build_env, monkeypatch):
+    monkeypatch.delenv("ASCEND_HOME_PATH")
+    build_env.manual.write_bytes(build_env.tag)
+    assert ascend_loss._load_or_build() is not None
+    build_env.compiler.assert_not_called()
+    assert not build_env.cache.exists()
+
+
+def test_concurrent_build_and_reuse(build_env, monkeypatch):
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        loads = [pool.submit(ascend_loss._load_or_build) for _ in range(4)]
+        assert all(load.result() is not None for load in loads)
+    monkeypatch.setattr(ascend_loss, "which", lambda _: None)
+    monkeypatch.setattr(ascend_loss, "FileLock", Mock(side_effect=AssertionError))
+    assert ascend_loss._load_or_build() is not None
+    build_env.compiler.assert_called_once()
+    assert not build_env.manual.exists()
+
+
+@pytest.mark.parametrize("name", ["stream.asc", "layout.h", "build.sh"])
+def test_rebuild_after_source_change(build_env, name):
+    ascend_loss._load_or_build()
+    source = build_env.manual.with_name(name)
+    old_time = source.stat().st_mtime_ns
+    source.write_bytes(b"changed")
+    os.utime(source, ns=(old_time, old_time))
+    assert ascend_loss._load_or_build() is not None
+    assert build_env.compiler.call_count == 2
+
+
+@pytest.mark.parametrize("name", ["layout.h", "version.cfg"])
+def test_stale_and_corrupt_libraries_rebuilt_before_launch(build_env, tmp_path, name):
+    inputs = tmp_path if name == "version.cfg" else build_env.manual.parent
+    (inputs / name).write_bytes(b"changed")
+    # An old binary copied *after* the inputs changed still has the old tag.
+    build_env.manual.write_bytes(build_env.tag)
+    assert ascend_loss._load_or_build() is not None
+    (cached,) = build_env.cache.rglob("*.so")
+    cached.write_bytes(b"broken")
+    assert ascend_loss._load_or_build() is not None
+    assert cached.read_bytes() == ascend_loss._build_tag(tmp_path).encode()
+    assert build_env.manual.read_bytes() == build_env.tag
+    build_env.launch.assert_not_called()
+    assert build_env.compiler.call_count == 2
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_bad_build_is_never_published(build_env, failed):
+    def bad_build(args, *, check):
+        Path(args[2]).write_bytes(b"incomplete")
+        if failed:
+            raise subprocess.CalledProcessError(1, args)
+
+    build_env.compiler.side_effect = bad_build
+    with pytest.raises(RuntimeError, match="Failed to build|Incompatible"):
+        ascend_loss._load_or_build()
+    assert not list(build_env.cache.rglob("*.so"))
+    build_env.launch.assert_not_called()
+
+
+def test_missing_toolchain_on_cache_miss(build_env, monkeypatch):
+    monkeypatch.setattr(ascend_loss, "which", lambda _: None)
+    with pytest.raises(RuntimeError, match="bisheng"):
+        ascend_loss._load_or_build()
+    build_env.compiler.assert_not_called()
+
+
+def test_disabled_on_npu_avoids_loader(monkeypatch):
+    monkeypatch.delenv("LEAGLE_ASCEND_VECTOR_LOSS", raising=False)
+    monkeypatch.setattr(ascend_loss, "_load", Mock(side_effect=AssertionError))
+    hidden = SimpleNamespace(device=SimpleNamespace(type="npu"))
+    obj = SimpleNamespace(teacher_cache=None)
+    assert ascend_loss.try_vector_loss(obj, hidden, None, None) is None
 
 
 def test_packed_tv_derivative():
@@ -226,7 +336,7 @@ def test_cpu_training_with_switch_set(monkeypatch):
 
 @pytest.mark.skipif(
     os.environ.get("LEAGLE_ASCEND_VECTOR_LOSS") != "1",
-    reason="Opt in after building the dav-2201 library",
+    reason="Opt in to build and test the dav-2201 library",
 )
 @pytest.mark.parametrize(
     ("rows", "vocab", "width"),

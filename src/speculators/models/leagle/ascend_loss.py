@@ -1,13 +1,19 @@
 """Optional Ascend A2/A3 loss for a frozen projection and cached CE + TV."""
 
-import ctypes
+import hashlib
 import logging
 import os
+import platform
 import re
+from ctypes import CDLL, c_int, c_void_p
 from functools import lru_cache
 from pathlib import Path
+from shutil import which
+from subprocess import CalledProcessError, run
+from tempfile import TemporaryDirectory
 
 import torch
+from filelock import FileLock
 from torch.autograd.function import once_differentiable
 
 # Labels and predicted IDs travel through the FP32 metadata buffer.
@@ -19,6 +25,7 @@ _SPEC = (6400, 7680, 11264, 2, 1, 1)
 # The packed build in ascend/stream.asc targets a 192 KiB per-core UB.
 _UB_BYTES = 192 * 1024
 _LIBRARY = Path(__file__).with_name("ascend") / "leagle_vector.so"
+_LOGGER = logging.getLogger(__name__)
 
 
 def _mask_bytes(vocab):
@@ -71,29 +78,88 @@ def _vector_cores(npu, device):
     return cores
 
 
+def _build_tag(toolkit):
+    # build.sh exports this symbol so copying a stale .so cannot refresh its age.
+    digest = hashlib.sha256()
+    for name in ("build.sh", "stream.asc", "layout.h"):
+        digest.update(_LIBRARY.with_name(name).read_bytes())
+    if toolkit:
+        for name in ("version.cfg", "version.info"):
+            version = toolkit / name
+            if version.is_file():
+                digest.update(version.read_bytes())
+    return f"leagle_build_{digest.hexdigest()}"
+
+
+def _open_library(path, tag):
+    if not path.is_file():
+        return None
+    try:
+        lib = CDLL(str(path))
+    except OSError as exc:
+        _LOGGER.warning("Cannot load %s (%s)", path, exc)
+        return None
+
+    # An old library interprets the vocabulary argument as a metrics flag.
+    required = (tag, "launch_native_v2", "leagle_gate_bytes_v2", "leagle_spec")
+    if (
+        not all(hasattr(lib, name) for name in required)
+        or any(lib.leagle_spec(i) != value for i, value in enumerate(_SPEC))
+        or any(lib.leagle_gate_bytes_v2(v) != _mask_bytes(v) for v in (256, 257))
+    ):
+        _LOGGER.warning("Ignoring incompatible LEAGLE Ascend library %s", path)
+        return None
+    lib.launch_native_v2.argtypes = [c_void_p] * 9 + [c_int] * 5
+    lib.launch_native_v2.restype = None
+    return lib
+
+
+def _build_library(target, tag):
+    bash = which("bash")
+    if not (bash and os.getenv("ASCEND_HOME_PATH") and which("bisheng")):
+        raise RuntimeError(
+            "Building the LEAGLE Ascend loss requires ASCEND_HOME_PATH, bash and "
+            "bisheng on PATH. Source CANN or set LEAGLE_ASCEND_VECTOR_LOSS=0."
+        )
+    script = _LIBRARY.with_name("build.sh")
+    _LOGGER.info("Building the LEAGLE Ascend C loss at %s", target)
+    with TemporaryDirectory(dir=target.parent) as directory:
+        staged = Path(directory) / target.name
+        try:
+            run([bash, str(script), str(staged)], check=True)  # noqa: S603
+        except (OSError, CalledProcessError) as exc:
+            raise RuntimeError(f"Failed to build LEAGLE with {script}") from exc
+        lib = _open_library(staged, tag)
+        if lib is None:
+            raise RuntimeError(f"Incompatible LEAGLE Ascend loss built by {script}")
+        # Publish only a validated binary and keep its fresh dlopen handle.
+        staged.replace(target)
+        return lib
+
+
+def _load_or_build():
+    home = os.getenv("ASCEND_HOME_PATH")
+    toolkit = Path(home).resolve() if home else None
+    tag = _build_tag(toolkit)
+    key = hashlib.sha256(f"{platform.machine()}:{toolkit}:{tag}".encode()).hexdigest()
+    root = Path(os.getenv("XDG_CACHE_HOME") or Path.home() / ".cache")
+    target = root.resolve() / "speculators" / "leagle" / key / _LIBRARY.name
+    for path in (target, _LIBRARY):
+        if lib := _open_library(path, tag):
+            return lib
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # Some ranks never see an eligible chunk. A collective here would deadlock.
+    with FileLock(str(target) + ".lock"):
+        return _open_library(target, tag) or _build_library(target, tag)
+
+
 @lru_cache
 def _load(device):
     cores = _vector_cores(torch.get_device_module("npu"), device)
     if cores is None:
         return None
-    if not _LIBRARY.is_file():
-        raise RuntimeError(
-            "Build the LEAGLE Ascend loss with "
-            "bash src/speculators/models/leagle/ascend/build.sh first"
-        )
-    lib = ctypes.CDLL(str(_LIBRARY))
-    # An old library accepts the same argument count but interprets the
-    # vocabulary as a metrics flag. Never launch it on a different row stride.
-    if (
-        not hasattr(lib, "launch_native_v2")
-        or not hasattr(lib, "leagle_gate_bytes_v2")
-        or any(lib.leagle_spec(i) != value for i, value in enumerate(_SPEC))
-        or any(lib.leagle_gate_bytes_v2(v) != _mask_bytes(v) for v in (256, 257))
-    ):
-        raise RuntimeError("Rebuild the LEAGLE Ascend loss with ascend/build.sh")
-    lib.launch_native_v2.argtypes = [ctypes.c_void_p] * 9 + [ctypes.c_int] * 5
-    lib.launch_native_v2.restype = None
-    logging.getLogger(__name__).info(
+    lib = _load_or_build()
+    _LOGGER.info(
         "Using the LEAGLE Ascend C loss on NPU %d with %d vector cores", device, cores
     )
     return lib, cores
