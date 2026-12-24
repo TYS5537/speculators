@@ -21,6 +21,25 @@ LEAGLE_OPTIMIZATIONS = {
 }
 
 
+def resolve_leagle_spec_tokens(requested, config):
+    """Resolve the draft horizon from checkpoint JSON or a loaded model config."""
+    if isinstance(config, dict):
+        independent = config.get("independent_decoders", False)
+        steps = config.get("num_step_decoders", 1)
+    else:
+        independent = getattr(config, "independent_decoders", False)
+        steps = getattr(config, "num_step_decoders", 1)
+    if not independent:
+        return 7 if requested is None else requested
+    if type(steps) is not int or steps < 1:
+        raise ValueError("Invalid num_step_decoders in draft checkpoint")
+    if requested is not None and requested > steps:
+        raise ValueError(
+            f"--spec-tokens={requested} exceeds the {steps} trained step decoders"
+        )
+    return steps if requested is None else requested
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Offline DSpark evaluation on JSONL data.",

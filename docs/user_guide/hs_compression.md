@@ -189,7 +189,7 @@ MAX_SAMPLES=100000 OUTPUT_DIR=./output/dspark_100k \
     bash examples/train/hs_compression/train_dspark.sh
 ```
 
-使用自定义缓存时设置 `SPECZIP_CACHE`，例如 `SPECZIP_CACHE=./zipped_hs/qwen3_4b_700k_topk`。训练端从码本识别 BF16、FP8 或 Top-K。通过 `TRAIN_NPUS=0,1,2,3` 选择设备，进程数自动匹配。每个训练进程默认使用 `NUM_WORKERS=4` 个数据加载进程，每个加载进程的 `PREFETCH_FACTOR=2`。宿主机内存紧张时可调低这两个值。
+使用自定义缓存时设置 `SPECZIP_CACHE`，例如 `SPECZIP_CACHE=./zipped_hs/qwen3_4b_700k_topk`。训练端从码本识别 BF16、FP8 或 Top-K。通过 `TRAIN_NPUS=0,1,2,3` 选择设备，进程数自动匹配。LEAGLE 离线脚本默认使用 `NUM_WORKERS=16` 和 `PREFETCH_FACTOR=4`，DSpark 默认分别为 4 和 2。每个训练进程有自己的加载器。LEAGLE 每个加载器最多预取 64 批，宿主机内存紧张时可调低这两个值。
 
 **LEAGLE 离线训练优化** 可在 [train_leagle.sh](../../examples/train/hs_compression/train_leagle.sh) 顶部修改，也可以通过同名环境变量覆盖。
 
@@ -202,13 +202,14 @@ DRY_RUN=1 LEAGLE_SAFE_OPTIMIZATIONS="" LEAGLE_NUMERICAL_OPTIMIZATIONS="" \
     bash examples/train/hs_compression/train_leagle.sh
 ```
 
-- `FSDP_SHARD`、`ACTIVATION_CHECKPOINTING` 和候选头 `CANDIDATE_HEAD` 默认关闭，续训沿用原配置。注意力和 Loss 分块重计算由 `LEAGLE_CHECKPOINT_ATTN_CHUNKS`、`LEAGLE_CHECKPOINT_LOSS_CHUNKS` 独立控制。可用 `PROFILE_FREQ=20` 每 20 步同步采样计时，默认关闭。
+- 从头训练默认使用 Rank 320 低秩主输出头，`CANDIDATE_HEAD=1`、`CANDIDATE_RERANK=0`、`CANDIDATE_HEAD_RANK=320`。要从头训练普通输出头可设 `CANDIDATE_HEAD=0`。每个打包序列最多选取 `MAX_ANCHORS=3072` 个受监督的起点。
+- 注意力和损失分块大小均为 4096。注意力掩码和 Teacher 缓存的预算各为 4096 MiB。`FSDP_SHARD` 和 `ACTIVATION_CHECKPOINTING` 默认关闭。注意力和损失分块重计算由 `LEAGLE_CHECKPOINT_ATTN_CHUNKS`、`LEAGLE_CHECKPOINT_LOSS_CHUNKS` 独立控制。可用 `PROFILE_FREQ=20` 每 20 步同步采样计时，默认关闭。
 - 续训时不传优化参数即可继承 `run.yaml`。可以显式覆盖总开关、分块策略和缓存大小。空字符串不会清除已保存的总开关。最终生效的配置可在 `checkpoints/run.yaml` 中查看。
 
-LEAGLE 离线脚本在新训练和续训时默认开启 [Ascend C 融合 CE + TV 算子](../../src/speculators/models/leagle/ascend/README.md)。在兼容的 Ascend A2/A3 上使用稠密 Teacher 监督时，请先加载 CANN 环境。该开关通过环境变量传给训练进程，不写入 `run.yaml`。如需关闭，每次启动时设置 `LEAGLE_ASCEND_VECTOR_LOSS=0`。
+LEAGLE 离线脚本在新训练和续训时默认关闭 [Ascend C 融合 CE + TV 算子](../../src/speculators/models/leagle/ascend/README.md)。在兼容的 Ascend A2/A3 上使用普通输出头和稠密 Teacher 监督时，可先加载 CANN 环境，再按下面的示例开启。该开关通过环境变量传给训练进程，不写入 `run.yaml`，续训时也需要显式设置。
 
 ```bash
-LEAGLE_ASCEND_VECTOR_LOSS=0 OUTPUT_DIR=./output/leagle_eager \
+LEAGLE_ASCEND_VECTOR_LOSS=1 CANDIDATE_HEAD=0 OUTPUT_DIR=./output/leagle_ascend \
     bash examples/train/hs_compression/train_leagle.sh
 ```
 

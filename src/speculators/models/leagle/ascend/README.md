@@ -8,7 +8,11 @@ The runtime must report a positive vector core count. When available, the traine
 
 ## Enable the loss
 
-Source the CANN 9.2 environment on the training host. The [offline LEAGLE script](../../../../../examples/train/hs_compression/train_leagle.sh) enables the kernel by default for both new and resumed runs. Set `LEAGLE_ASCEND_VECTOR_LOSS=0` on each launch to disable it. Top-K teacher supervision skips the kernel.
+Source the CANN 9.2 environment on the training host. The [offline LEAGLE script](../../../../../examples/train/hs_compression/train_leagle.sh) defaults to `LEAGLE_ASCEND_VECTOR_LOSS=0` on both new and resumed runs. For an eligible dense run, start with the standard output head and enable the kernel on each launch. Top-K teacher supervision skips the kernel.
+
+```bash
+LEAGLE_ASCEND_VECTOR_LOSS=1 CANDIDATE_HEAD=0 bash examples/train/hs_compression/train_leagle.sh
+```
 
 The online Qwen3-4B recipe defaults to off. Start the paired server as usual and set the switch in the training environment on each launch, including when resuming.
 

@@ -293,6 +293,9 @@ class Trainer:
         val_loader: DataLoader | None = None,
     ):
         self.model = model
+        self.leagle_joint_training = (
+            getattr(model, "leagle_joint_training", False) is True
+        )
         self.config = config
         if config.profile_freq < 0:
             raise ValueError("profile_freq must be nonnegative (0 disables profiling)")
@@ -348,6 +351,18 @@ class Trainer:
                     checkpoint_path,
                     algorithm,
                     getattr(model_config, "leagle_block_size", None),
+                    independent_decoders=getattr(
+                        model_config, "independent_decoders", False
+                    ),
+                    independent_fusion=getattr(
+                        model_config, "independent_fusion", False
+                    ),
+                    independent_heads=getattr(model_config, "independent_heads", False),
+                    candidate_head_rank=getattr(
+                        model_config, "candidate_head_rank", None
+                    ),
+                    leagle_joint_training=self.leagle_joint_training,
+                    num_step_decoders=getattr(model_config, "num_step_decoders", 1),
                 )
 
         distributed_validation(validate, dist if self.is_distributed else None)
@@ -398,6 +413,8 @@ class Trainer:
         )
         state["global_step"] = self.global_step
         state["rng_states"] = rng_states
+        if getattr(self, "leagle_joint_training", False):
+            state["leagle_joint_training"] = True
         p = self._training_state_path(epoch)
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(json.dumps(state))

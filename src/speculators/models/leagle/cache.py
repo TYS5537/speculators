@@ -37,17 +37,28 @@ class StaticKVBuffer:
 class StaticDraftKV(StaticKVBuffer):
     """One token trajectory at one logical depth, discarded after each round."""
 
+    def __init__(self, capacity, *, step_specific_context=False):
+        super().__init__(capacity)
+        self.step_specific_context = step_specific_context
+
     def append_draft(self, context_key, context_value, key, value):
         if self.length == 0:
             self.append(context_key, context_value)
+        elif self.step_specific_context:
+            # Each decoder projects the verified prefix with its own K/V.
+            # Keep the synthetic suffix exactly as produced by earlier steps.
+            end = self.length
+            self.length = 0
+            self.append(context_key, context_value)
+            self.length = end
         return self.append(key, value)
 
 
 class ReusableDraftKV(StaticDraftKV):
     """Request-local storage; replace every synthetic suffix before a new round."""
 
-    def __init__(self, capacity):
-        super().__init__(capacity)
+    def __init__(self, capacity, *, step_specific_context=False):
+        super().__init__(capacity, step_specific_context=step_specific_context)
         self.verified_length = 0
 
     def begin_round(self, context_key, context_value):

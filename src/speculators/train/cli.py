@@ -54,10 +54,12 @@ from speculators.train.logger import (
     setup_root_logger,
 )
 from speculators.train.model_config import (
+    can_override_pretrained_field,
     resolve_resume_rollout,
     validate_draft_init_args,
     validate_leagle_block_size,
     validate_pretrained_destination,
+    validate_step_decoder_training,
 )
 from speculators.train.model_init import (
     build_draft_model,
@@ -156,6 +158,8 @@ def _pretrained_training_config(
 def _leagle_checkpoint_steps(
     saved: SpeculatorModelConfig, resume_checkpoint: Path | None
 ) -> int | None:
+    if getattr(saved, "independent_decoders", False):
+        return saved.num_step_decoders
     if resume_checkpoint is not None:
         # Older exports could retain the initializer's 7-step proposal even
         # though the resumed run was already training with 15 steps.
@@ -196,6 +200,7 @@ def _resolve_checkpoint_recipe(
         and not cfg.draft.candidate_head_only
         and (
             resume_checkpoint is not None
+            or getattr(saved, "independent_decoders", False)
             or not is_config_only_dir(cfg.draft.from_pretrained)
         )
     ):
@@ -218,6 +223,46 @@ def _resolve_checkpoint_recipe(
     return cfg
 
 
+def _resolve_step_decoders(
+    cfg: TrainConfig,
+    pretrained: SpeculatorModelConfig | None,
+    resume_checkpoint: Path | None,
+) -> None:
+    """Record the actual architecture in run.yaml before publishing the run."""
+    if pretrained is None:
+        return
+    names = ["independent_decoders", "independent_fusion", "independent_heads"]
+    if getattr(pretrained, "independent_decoders", False):
+        names += ["candidate_head", "candidate_rerank", "candidate_head_rank"]
+    for name in names:
+        saved = getattr(pretrained, name, False)
+        supplied = (
+            cfg.provenance.get(name, "default") != "default"
+            if cfg.provenance
+            else name in cfg.draft.model_fields_set
+        )
+        if not supplied:
+            if cfg.provenance and saved != getattr(cfg.draft, name):
+                cfg._provenance[name] = "checkpoint"  # noqa: SLF001
+            setattr(cfg.draft, name, saved)
+        elif getattr(cfg.draft, name) != saved and not can_override_pretrained_field(
+            name, pretrained, fresh=cfg.trainer.no_resume_from_checkpoint
+        ):
+            raise ValueError(
+                f"--{name.replace('_', '-')} conflicts with the checkpoint"
+            )
+    if not (cfg.draft.independent_decoders or cfg.draft.leagle_joint_training):
+        return
+    validate_step_decoder_training(
+        cfg.draft,
+        cfg.loss,
+        saved_steps=pretrained.num_step_decoders,
+        allow_growth=cfg.trainer.no_resume_from_checkpoint,
+        config_only=resume_checkpoint is None
+        and is_config_only_dir(cfg.draft.from_pretrained),
+    )
+
+
 def _resolve_leagle_block_size(
     cfg: TrainConfig,
     pretrained: SpeculatorModelConfig | None,
@@ -232,7 +277,19 @@ def _resolve_leagle_block_size(
     width = cfg.draft.leagle_block_size if supplied else None
     saved = getattr(pretrained, name, None)
     if checkpoint is not None:
-        width = resolve_resume_rollout(checkpoint, "leagle", width)
+        width = resolve_resume_rollout(
+            checkpoint,
+            "leagle",
+            width,
+            independent_decoders=cfg.draft.independent_decoders,
+            independent_fusion=cfg.draft.independent_fusion,
+            independent_heads=cfg.draft.independent_heads,
+            candidate_head_rank=cfg.draft.candidate_head_rank,
+            leagle_joint_training=cfg.draft.leagle_joint_training,
+            num_step_decoders=cfg.loss.ttt_steps
+            if cfg.draft.independent_decoders
+            else 1,
+        )
     elif width is None:
         width = saved or 1
     validate_leagle_block_size(
@@ -270,6 +327,7 @@ def _resolve_checkpoint_rollout(
         checkpoint = (
             resume_checkpoint or SingleGPUCheckpointer(cfg.trainer.save_path).prev_path
         )
+    _resolve_step_decoders(cfg, pretrained, resume_checkpoint)
     _resolve_leagle_block_size(cfg, pretrained, checkpoint)
 
 
@@ -293,8 +351,10 @@ def main(cfg: TrainConfig):  # noqa: C901
         raise ValueError(
             f"Missing draft weights in training checkpoint {resume_checkpoint}"
         )
-    if cfg.draft.candidate_head_only or (
-        pretrained_leagle and cfg.trainer.no_resume_from_checkpoint
+    if (
+        cfg.draft.candidate_head_only
+        or (cfg.draft.leagle_joint_training and resume_checkpoint is None)
+        or (pretrained_leagle and cfg.trainer.no_resume_from_checkpoint)
     ):
         validate_pretrained_destination(
             cfg.draft.from_pretrained, cfg.trainer.save_path

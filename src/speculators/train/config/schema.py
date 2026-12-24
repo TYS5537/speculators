@@ -126,6 +126,30 @@ class DraftArgs(_Group):
         description="LEAGLE tokens per decoder call, up to --ttt-steps. "
         "Defaults to one token or inherits a saved draft's block width.",
     )
+    independent_decoders: bool = Field(
+        default=False,
+        description="LEAGLE: start at one TTT step, then train one new decoder "
+        "per stage with all earlier positions frozen.",
+        json_schema_extra=_CLI_BOOL_OPTIONAL,
+    )
+    independent_fusion: bool = Field(
+        default=False,
+        description="LEAGLE: give each independent decoder its own target fusion, "
+        "input projection and normalization layers.",
+        json_schema_extra=_CLI_BOOL_OPTIONAL,
+    )
+    independent_heads: bool = Field(
+        default=False,
+        description="LEAGLE: give each independent decoder its own low-rank "
+        "output head. Requires --candidate-head and --no-candidate-rerank.",
+        json_schema_extra=_CLI_BOOL_OPTIONAL,
+    )
+    leagle_joint_training: bool = Field(
+        default=False,
+        description="Fine-tune all trained LEAGLE step decoders together. Requires "
+        "a multi-step independent checkpoint and its original TTT horizon.",
+        json_schema_extra=_CLI_BOOL_OPTIONAL,
+    )
     loop_mode: Literal["full", "attn", "ffn"] = Field(
         default="full",
         description="LEAGLE: repeat the full stack, or only attention/FFN within "
@@ -1004,7 +1028,7 @@ class TrainConfig(BaseSettings):
             self.draft.norm_output = is_leagle
         if is_leagle:
             if "ttt_steps" not in self.loss.model_fields_set:
-                self.loss.ttt_steps = 7
+                self.loss.ttt_steps = 1 if self.draft.independent_decoders else 7
             if self.draft.draft_arch != "qwen3":
                 raise ValueError("LEAGLE requires --draft-arch qwen3")
             if (

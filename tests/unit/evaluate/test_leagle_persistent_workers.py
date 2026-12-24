@@ -33,11 +33,19 @@ def result_contents(path):
 
 
 @pytest.mark.parametrize("temperature", [0, 1])
-@pytest.mark.parametrize("optimized", [False, True])
+@pytest.mark.parametrize(
+    ("optimized", "num_step_decoders", "independent_heads"),
+    [(False, None, False), (True, None, False), (True, 2, False), (True, 2, True)],
+)
 def test_models_load_once_and_dataset_rng_matches_fresh_workers(
-    tmp_path, monkeypatch, temperature, optimized
+    tmp_path, monkeypatch, temperature, optimized, num_step_decoders, independent_heads
 ):
-    args = save_fixture(tmp_path)
+    args = save_fixture(
+        tmp_path,
+        num_step_decoders=num_step_decoders,
+        independent_fusion=independent_heads,
+        independent_heads=independent_heads,
+    )
     args.check_greedy = temperature == 0
     args.temperature = temperature
     args.leagle_static_kv = optimized
@@ -92,6 +100,12 @@ def test_models_load_once_and_dataset_rng_matches_fresh_workers(
         assert str(paths[index]) in command
         assert "--worker-job-stream" not in command
         metadata = json.loads((directory / "eval_config.json").read_text())
+        assert metadata["spec_tokens"] == (num_step_decoders or 7)
+        for settings in (metadata, metadata["candidate_head"]):
+            if independent_heads:
+                assert settings["independent_heads"] is True
+            else:
+                assert "independent_heads" not in settings
         assert metadata["persistent_workers"]
         assert metadata["worker_rng_policy"] == "restore-post-load-per-dataset"
         assert metadata["checkpoints"] == args.checkpoint_identity
@@ -229,6 +243,7 @@ def test_failed_spawn_closes_and_reaps_existing_workers(monkeypatch):
 @pytest.mark.parametrize("failure", ["settings", "evaluation"])
 def test_failed_job_never_publishes_completion(tmp_path, monkeypatch, failure):
     args = save_fixture(tmp_path)
+    args.spec_tokens = 7
     args.worker_shard_index = 0
     provenance.prepare_checkpoints(args)
     command = parallel.worker_command(

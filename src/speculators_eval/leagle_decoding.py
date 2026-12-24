@@ -13,6 +13,7 @@ from speculators.proposals.sampling import (
     sample_from_probs,
     validate_temperature,
 )
+from speculators_eval.cli import resolve_leagle_spec_tokens
 from speculators_eval.leagle_target import VerifiedStaticCache, selected_hidden_target
 
 
@@ -207,7 +208,7 @@ def generate_speculative(
     draft_model,
     input_ids,
     *,
-    spec_tokens=7,
+    spec_tokens=None,
     max_new_tokens=512,
     stop_token_ids=None,
     propose=None,
@@ -239,7 +240,7 @@ def _generate_speculative(  # noqa: C901 -- Explicit acceptance, EOS and KV roll
     draft_model,
     input_ids,
     *,
-    spec_tokens=7,
+    spec_tokens=None,
     max_new_tokens=512,
     stop_token_ids=None,
     propose=None,
@@ -260,6 +261,9 @@ def _generate_speculative(  # noqa: C901 -- Explicit acceptance, EOS and KV roll
     zero retains the original top-1 path without consuming sampling RNG.
     """
     validate_temperature(temperature)
+    spec_tokens = resolve_leagle_spec_tokens(
+        spec_tokens, getattr(draft_model, "config", None)
+    )
     if input_ids.ndim != 2 or input_ids.shape[0] != 1 or input_ids.shape[1] == 0:  # noqa: PLR2004
         raise ValueError("Expected one nonempty, unpadded input sequence")
     if spec_tokens < 1 or max_new_tokens < 0:
@@ -309,7 +313,12 @@ def _generate_speculative(  # noqa: C901 -- Explicit acceptance, EOS and KV roll
     if draft_kv_reuse and max_new_tokens > 2:  # noqa: PLR2004 -- Anchor + bonus need no draft.
         from speculators_eval.eagle_cache import cached_proposal  # noqa: PLC0415
 
-        propose = cached_proposal(draft_model, propose, capacity=max_length)
+        propose = cached_proposal(
+            draft_model,
+            propose,
+            capacity=max_length,
+            max_draft_tokens=min(spec_tokens, max_new_tokens - 2),
+        )
     initial_features = _features(output, draft_model.target_layer_ids)
     context = initial_features.new_empty((1, max_length, initial_features.shape[-1]))
     context[:, :input_length] = initial_features
@@ -406,7 +415,7 @@ def generate_greedy(
     draft_model,
     input_ids,
     *,
-    spec_tokens=7,
+    spec_tokens=None,
     max_new_tokens=512,
     stop_token_ids=None,
     propose=None,

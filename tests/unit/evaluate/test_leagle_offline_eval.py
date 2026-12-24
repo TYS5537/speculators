@@ -142,6 +142,9 @@ def make_real_models(
     candidate_rerank=True,
     loop_mode="full",
     leagle_block_size=1,
+    num_step_decoders=None,
+    independent_fusion=False,
+    independent_heads=False,
 ):
     config = Qwen3Config(
         vocab_size=32,
@@ -170,6 +173,10 @@ def make_real_models(
             num_loops=loops,
             loop_mode=loop_mode,
             leagle_block_size=leagle_block_size,
+            independent_decoders=num_step_decoders is not None,
+            independent_fusion=independent_fusion,
+            independent_heads=independent_heads,
+            num_step_decoders=num_step_decoders or 1,
             candidate_head=candidate_head,
             candidate_rerank=candidate_rerank,
             candidate_head_rank=4,
@@ -177,7 +184,9 @@ def make_real_models(
             candidate_head_chunk_size=2,
             speculators_config=SpeculatorsConfig(
                 algorithm="leagle",
-                proposal_methods=[GreedyTokenProposalConfig(speculative_tokens=7)],
+                proposal_methods=[
+                    GreedyTokenProposalConfig(speculative_tokens=num_step_decoders or 7)
+                ],
                 default_proposal_method="greedy",
                 verifier=VerifierConfig(
                     name_or_path=None, architectures=["Qwen3ForCausalLM"]
@@ -223,9 +232,24 @@ def test_check_greedy_detects_incorrect_output():
         check_greedy_output(target, inputs, response, 4, [])
 
 
-def save_fixture(tmp_path, loop_mode="full", leagle_block_size=1):
+def save_fixture(
+    tmp_path,
+    loop_mode="full",
+    leagle_block_size=1,
+    num_step_decoders=None,
+    independent_fusion=False,
+    independent_heads=False,
+):
     target, draft = make_real_models(
-        layers=2, loops=3, loop_mode=loop_mode, leagle_block_size=leagle_block_size
+        layers=2,
+        loops=3,
+        loop_mode=loop_mode,
+        leagle_block_size=leagle_block_size,
+        num_step_decoders=num_step_decoders,
+        independent_fusion=independent_fusion,
+        independent_heads=independent_heads,
+        candidate_head=independent_heads,
+        candidate_rerank=not independent_heads,
     )
     target_path, draft_path = tmp_path / "target", tmp_path / "draft"
     target.save_pretrained(target_path)
@@ -301,8 +325,8 @@ def test_eval_block_width_and_worker_override(tmp_path, override, widths):
     )
     child = leagle.build_parser().parse_args(command[2:])
     assert child.leagle_block_size == override
-    assert child.spec_tokens == 7
     _, draft, _ = leagle.load_models(child)
+    assert child.spec_tokens == 7
     calls = []
     with draft.lm_head.register_forward_pre_hook(
         lambda _module, args: calls.append(args[0].shape[-2])

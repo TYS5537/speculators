@@ -4,6 +4,7 @@ set -euo pipefail
 
 # Edit this section or override individual settings with environment variables.
 MODEL="${MODEL:-../../Qwen3-4B}"
+DRAFT_MODEL="${DRAFT_MODEL:-}"         # Optional trained LEAGLE weights for a new run
 DATA_PATH="${DATA_PATH:-../../datasets/open_perfectblend_qwen3_4b_700k}"
 SPECZIP_CACHE="${SPECZIP_CACHE:-}"   # Empty selects ./zipped_hs/qwen3_4b_700k
 RESAMPLED_DIR="${RESAMPLED_DIR:-}"   # Alternative to SPECZIP_CACHE
@@ -15,21 +16,36 @@ EPOCHS="${EPOCHS:-5}"
 LR="${LR:-6e-4}"
 SEED="${SEED:-42}"
 NOISE_STD="${NOISE_STD:-0.05}"
-MAX_ANCHORS="${MAX_ANCHORS:-512}"
-NUM_WORKERS="${NUM_WORKERS:-4}"
-PREFETCH_FACTOR="${PREFETCH_FACTOR:-2}"
+MAX_ANCHORS="${MAX_ANCHORS:-3072}"
+NUM_WORKERS="${NUM_WORKERS:-16}"
+PREFETCH_FACTOR="${PREFETCH_FACTOR:-4}"
 LOG_FREQ="${LOG_FREQ:-10}"
-RUN_NAME="${RUN_NAME:-qwen3_4b_700k_leagle_offline}"
+INDEPENDENT_FUSION="${INDEPENDENT_FUSION:-0}"  # Separate fusion and norms per position
+INDEPENDENT_DECODERS="${INDEPENDENT_DECODERS:-$INDEPENDENT_FUSION}"
+INDEPENDENT_HEADS="${INDEPENDENT_HEADS:-}"  # Empty inherits or follows fusion for new low-rank heads
+LEAGLE_JOINT_TRAINING="${LEAGLE_JOINT_TRAINING:-0}"  # Train all existing positions together
+default_name=qwen3_4b_700k_leagle_offline
+if [[ "$INDEPENDENT_DECODERS" == 1 ]]; then
+    default_name+="_independent"
+    if [[ "$INDEPENDENT_FUSION" == 1 ]]; then default_name+="_full"; fi
+    if [[ "$LEAGLE_JOINT_TRAINING" == 1 ]]; then
+        default_name+="_joint"
+    else
+        TTT_STEPS="${TTT_STEPS:-1}"
+    fi
+fi
+TTT_STEPS="${TTT_STEPS:-7}"
+RUN_NAME="${RUN_NAME:-$default_name}"
 OUTPUT_DIR="${OUTPUT_DIR:-./output/$RUN_NAME}"
 RESUME="${RESUME:-0}"               # 1 restores the saved run.yaml
 DRY_RUN="${DRY_RUN:-0}"             # 1 prints the command without launching
+LEAGLE_FOREGROUND="${LEAGLE_FOREGROUND:-0}"  # 1 lets a stage scheduler wait for torchrun
 PYTHON="${PYTHON:-python}"
 
 # LEAGLE draft and loss settings
 NUM_LAYERS="${NUM_LAYERS:-1}"
 NUM_LOOPS="${NUM_LOOPS:-1}"
 LOOP_MODE="${LOOP_MODE:-full}"
-TTT_STEPS="${TTT_STEPS:-7}"
 LEAGLE_LOOP_HS_LOSS="${LEAGLE_LOOP_HS_LOSS:-0}"
 LEAGLE_LOOP_HS_LOSS_WEIGHT="${LEAGLE_LOOP_HS_LOSS_WEIGHT:-0.1}"
 
@@ -37,8 +53,8 @@ LEAGLE_LOOP_HS_LOSS_WEIGHT="${LEAGLE_LOOP_HS_LOSS_WEIGHT:-0.1}"
 FSDP_SHARD="${FSDP_SHARD:-0}"
 ACTIVATION_CHECKPOINTING="${ACTIVATION_CHECKPOINTING:-0}"
 
-# Enabled for eligible dense loss chunks, including on resume. Set 0 to opt out.
-LEAGLE_ASCEND_VECTOR_LOSS="${LEAGLE_ASCEND_VECTOR_LOSS:-1}"
+# Set 1 to enable Ascend vector loss for eligible dense chunks, including on resume.
+LEAGLE_ASCEND_VECTOR_LOSS="${LEAGLE_ASCEND_VECTOR_LOSS:-0}"
 PROFILE_FREQ="${PROFILE_FREQ:-}"    # Steps between timing samples (0 disables).
 
 # Group switches override individual flags. Explicitly set a group to an empty
@@ -46,9 +62,9 @@ PROFILE_FREQ="${PROFILE_FREQ:-}"    # Steps between timing samples (0 disables).
 if [[ "$RESUME" == 0 ]]; then
     LEAGLE_SAFE_OPTIMIZATIONS="${LEAGLE_SAFE_OPTIMIZATIONS-1}"
     LEAGLE_NUMERICAL_OPTIMIZATIONS="${LEAGLE_NUMERICAL_OPTIMIZATIONS-1}"
-    LEAGLE_ATTN_CHUNK_SIZE="${LEAGLE_ATTN_CHUNK_SIZE:-2048}"
-    LEAGLE_LOSS_CHUNK_SIZE="${LEAGLE_LOSS_CHUNK_SIZE:-2048}"
-    LEAGLE_ATTENTION_MASK_CACHE_MB="${LEAGLE_ATTENTION_MASK_CACHE_MB:-2048}"
+    LEAGLE_ATTN_CHUNK_SIZE="${LEAGLE_ATTN_CHUNK_SIZE:-4096}"
+    LEAGLE_LOSS_CHUNK_SIZE="${LEAGLE_LOSS_CHUNK_SIZE:-4096}"
+    LEAGLE_ATTENTION_MASK_CACHE_MB="${LEAGLE_ATTENTION_MASK_CACHE_MB:-4096}"
     LEAGLE_TEACHER_CACHE_MB="${LEAGLE_TEACHER_CACHE_MB:-4096}"
 fi
 
@@ -77,13 +93,18 @@ LEAGLE_SHARED_LOSS_NORMALIZATION="${LEAGLE_SHARED_LOSS_NORMALIZATION:-}"
 LEAGLE_STREAM_MAIN_LOSS="${LEAGLE_STREAM_MAIN_LOSS:-}"
 LEAGLE_DDP_BATCHED_GRAD_COPY="${LEAGLE_DDP_BATCHED_GRAD_COPY:-}"
 
-# Optional candidate head. The last three switches belong to the numerical group.
-CANDIDATE_HEAD="${CANDIDATE_HEAD:-0}"
-CANDIDATE_RERANK="${CANDIDATE_RERANK:-1}"
-CANDIDATE_HEAD_RANK="${CANDIDATE_HEAD_RANK:-256}"
-CANDIDATE_TOP_K="${CANDIDATE_TOP_K:-128}"
-CANDIDATE_HEAD_LOSS_WEIGHT="${CANDIDATE_HEAD_LOSS_WEIGHT:-1.0}"
-CANDIDATE_HEAD_CHUNK_SIZE="${CANDIDATE_HEAD_CHUNK_SIZE:-32}"
+# Keep a trained draft's output head and rank unless explicitly specified.
+if [[ "$RESUME" == 0 && -z "$DRAFT_MODEL" ]]; then
+    CANDIDATE_HEAD="${CANDIDATE_HEAD:-1}"
+    CANDIDATE_RERANK="${CANDIDATE_RERANK:-0}"
+    CANDIDATE_HEAD_RANK="${CANDIDATE_HEAD_RANK:-320}"
+    CANDIDATE_TOP_K="${CANDIDATE_TOP_K:-128}"
+    CANDIDATE_HEAD_LOSS_WEIGHT="${CANDIDATE_HEAD_LOSS_WEIGHT:-1.0}"
+    CANDIDATE_HEAD_CHUNK_SIZE="${CANDIDATE_HEAD_CHUNK_SIZE:-32}"
+    if [[ "$INDEPENDENT_FUSION" == 1 && "$CANDIDATE_HEAD" == 1 && "$CANDIDATE_RERANK" == 0 ]]; then
+        INDEPENDENT_HEADS="${INDEPENDENT_HEADS:-1}"
+    fi
+fi
 CANDIDATE_HEAD_TRAIN_STRIDE="${CANDIDATE_HEAD_TRAIN_STRIDE:-}"
 LEAGLE_CANDIDATE_GRAD_ADDMM="${LEAGLE_CANDIDATE_GRAD_ADDMM:-}"
 LEAGLE_CANDIDATE_BACKWARD_RECOMPUTE="${LEAGLE_CANDIDATE_BACKWARD_RECOMPUTE:-}"
@@ -92,6 +113,20 @@ LEAGLE_ALIGN_CANDIDATE_CHUNKS="${LEAGLE_ALIGN_CANDIDATE_CHUNKS:-}"
 fail() { echo "$*" >&2; exit 2; }
 (( $# == 0 )) || fail "Use environment variables, e.g. SEQ_LENGTH=8192 bash $0"
 [[ "$RESUME" =~ ^[01]$ && "$DRY_RUN" =~ ^[01]$ ]] || fail "RESUME and DRY_RUN must be 0 or 1."
+[[ "$LEAGLE_FOREGROUND" =~ ^[01]$ ]] || fail "LEAGLE_FOREGROUND must be 0 or 1."
+[[ "$INDEPENDENT_FUSION" =~ ^[01]$ ]] || fail "INDEPENDENT_FUSION must be 0 or 1."
+[[ "$INDEPENDENT_DECODERS" =~ ^[01]$ ]] || fail "INDEPENDENT_DECODERS must be 0 or 1."
+[[ "$INDEPENDENT_FUSION" == 0 || "$INDEPENDENT_DECODERS" == 1 ]] ||
+    fail "INDEPENDENT_FUSION=1 requires INDEPENDENT_DECODERS=1."
+[[ "$INDEPENDENT_HEADS" =~ ^[01]?$ ]] || fail "INDEPENDENT_HEADS must be empty, 0 or 1."
+if [[ "$INDEPENDENT_HEADS" == 1 ]]; then
+    [[ "$INDEPENDENT_DECODERS" == 1 ]] || fail "INDEPENDENT_HEADS=1 requires INDEPENDENT_DECODERS=1."
+    [[ "${CANDIDATE_HEAD:-1}" == 1 && "${CANDIDATE_RERANK:-0}" == 0 ]] ||
+        fail "INDEPENDENT_HEADS=1 requires CANDIDATE_HEAD=1 and CANDIDATE_RERANK=0."
+fi
+[[ "$LEAGLE_JOINT_TRAINING" =~ ^[01]$ ]] || fail "LEAGLE_JOINT_TRAINING must be 0 or 1."
+[[ "$LEAGLE_JOINT_TRAINING" == 0 || "$INDEPENDENT_DECODERS" == 1 ]] ||
+    fail "LEAGLE_JOINT_TRAINING=1 requires independent decoders."
 [[ "$LEAGLE_ASCEND_VECTOR_LOSS" =~ ^[01]$ ]] || fail "LEAGLE_ASCEND_VECTOR_LOSS must be 0 or 1."
 [[ "$TRAIN_NPUS" =~ ^[0-9]+(,[0-9]+)*$ ]] || fail "TRAIN_NPUS must list device IDs."
 if [[ -n "$MAX_SAMPLES" && ! "$MAX_SAMPLES" =~ ^([2-9]|[1-9][0-9]+)$ ]]; then
@@ -120,9 +155,7 @@ else
         cache="${RESAMPLED_DIR%/}/hidden_states"
         [[ -f "$cache/speczip.safetensors" ]] || backend=file
     fi
-    [[ "$NUM_LAYERS" =~ ^[1-9][0-9]*$ ]] || fail "NUM_LAYERS must be a positive integer."
-    FULL_ATTENTION_INDICES=()
-    for ((i=0; i<NUM_LAYERS; i++)); do FULL_ATTENTION_INDICES+=("$i"); done
+    [[ "$TTT_STEPS" =~ ^[1-9][0-9]*$ ]] || fail "TTT_STEPS must be a positive integer."
     args=(
         --speculator-type leagle --no-resume-from-checkpoint
         --verifier-name-or-path "$MODEL" --data-path "$DATA_PATH"
@@ -136,13 +169,49 @@ else
         --optimizer adamw --lr "$LR" --weight-decay 0.0
         --scheduler-type cosine --scheduler-warmup-ratio 0.04
         --training-recipe upstream --log-freq "$LOG_FREQ"
-        --num-layers "$NUM_LAYERS" --num-loops "$NUM_LOOPS" --loop-mode "$LOOP_MODE"
-        --full-attention-indices "${FULL_ATTENTION_INDICES[@]}" --draft-arch qwen3
-        --draft-vocab-size 151936 --token-freq-path "$DATA_PATH/token_freq.pt"
-        --no-norm-before-fc --norm-output --no-embed-requires-grad
         --ttt-steps "$TTT_STEPS" --ttt-step-loss-decay 1.0
         --leagle-loop-hs-loss-weight "$LEAGLE_LOOP_HS_LOSS_WEIGHT"
     )
+    if [[ "$INDEPENDENT_DECODERS" == 1 ]]; then
+        if [[ "$LEAGLE_JOINT_TRAINING" == 1 ]]; then
+            [[ -n "$DRAFT_MODEL" ]] || fail "LEAGLE_JOINT_TRAINING=1 requires DRAFT_MODEL."
+            [[ "$TTT_STEPS" != 1 ]] || fail "Joint training requires TTT_STEPS greater than 1."
+            args+=(--leagle-joint-training)
+        fi
+        [[ "$TTT_STEPS" == 1 || -n "$DRAFT_MODEL" ]] ||
+            fail "Start independent decoders at TTT_STEPS=1 or supply the previous stage as DRAFT_MODEL."
+        [[ "${LEAGLE_BLOCK_SIZE:-1}" == 1 ]] || fail "Independent decoders require LEAGLE_BLOCK_SIZE=1."
+        [[ "${CANDIDATE_HEAD:-}" == 0 || "${CANDIDATE_RERANK:-0}" == 0 ]] ||
+            fail "Independent decoders with a low-rank head require CANDIDATE_RERANK=0."
+        if [[ "${CANDIDATE_HEAD:-}" == 1 ]]; then CANDIDATE_RERANK=0; fi
+        [[ "$LEAGLE_LOOP_HS_LOSS" == 0 ]] || fail "Independent decoders require LEAGLE_LOOP_HS_LOSS=0."
+        args+=(--independent-decoders)
+        if [[ "$INDEPENDENT_FUSION" == 1 ]]; then
+            args+=(--independent-fusion)
+        elif [[ -n "$DRAFT_MODEL" ]]; then
+            args+=(--no-independent-fusion)
+        fi
+    elif [[ -n "$DRAFT_MODEL" ]]; then
+        # Detect an incompatible source before training the first shared stage.
+        args+=(--no-independent-decoders)
+    fi
+    if [[ -n "$DRAFT_MODEL" ]]; then
+        # A config-only directory would silently initialize a fresh draft.
+        if [[ "$DRY_RUN" == 0 ]]; then
+            [[ -s "$DRAFT_MODEL/config.json" && ( -s "$DRAFT_MODEL/model.safetensors" ||
+                -s "$DRAFT_MODEL/model.safetensors.index.json" ) ]] ||
+                fail "Expected a trained LEAGLE checkpoint in DRAFT_MODEL=$DRAFT_MODEL."
+        fi
+        args+=(--from-pretrained "$DRAFT_MODEL")
+    else
+        [[ "$NUM_LAYERS" =~ ^[1-9][0-9]*$ ]] || fail "NUM_LAYERS must be a positive integer."
+        FULL_ATTENTION_INDICES=()
+        for ((i=0; i<NUM_LAYERS; i++)); do FULL_ATTENTION_INDICES+=("$i"); done
+        args+=(--num-layers "$NUM_LAYERS" --num-loops "$NUM_LOOPS" --loop-mode "$LOOP_MODE"
+            --full-attention-indices "${FULL_ATTENTION_INDICES[@]}" --draft-arch qwen3
+            --draft-vocab-size 151936 --token-freq-path "$DATA_PATH/token_freq.pt"
+            --no-norm-before-fc --norm-output --no-embed-requires-grad)
+    fi
     if [[ -n "$MAX_SAMPLES" ]]; then args+=(--max-samples "$MAX_SAMPLES"); fi
     if [[ "$SEQ_LENGTH" != auto ]]; then args+=(--total-seq-len "$SEQ_LENGTH"); fi
 fi
@@ -166,12 +235,13 @@ add_switches() {
 }
 
 if [[ "$RESUME" == 0 ]]; then
-    add_switches "" FSDP_SHARD ACTIVATION_CHECKPOINTING LEAGLE_LOOP_HS_LOSS CANDIDATE_HEAD
-    if [[ "$CANDIDATE_HEAD" == 1 ]]; then
+    add_switches "" FSDP_SHARD ACTIVATION_CHECKPOINTING LEAGLE_LOOP_HS_LOSS CANDIDATE_HEAD INDEPENDENT_HEADS
+    if [[ "${CANDIDATE_HEAD:-}" != 0 ]]; then
         add_switches "" CANDIDATE_RERANK
-        args+=(--candidate-head-rank "$CANDIDATE_HEAD_RANK" --candidate-head-top-k "$CANDIDATE_TOP_K"
-               --candidate-head-loss-weight "$CANDIDATE_HEAD_LOSS_WEIGHT"
-               --candidate-head-chunk-size "$CANDIDATE_HEAD_CHUNK_SIZE")
+        if [[ -n "${CANDIDATE_HEAD_RANK:-}" ]]; then args+=(--candidate-head-rank "$CANDIDATE_HEAD_RANK"); fi
+        if [[ -n "${CANDIDATE_TOP_K:-}" ]]; then args+=(--candidate-head-top-k "$CANDIDATE_TOP_K"); fi
+        if [[ -n "${CANDIDATE_HEAD_LOSS_WEIGHT:-}" ]]; then args+=(--candidate-head-loss-weight "$CANDIDATE_HEAD_LOSS_WEIGHT"); fi
+        if [[ -n "${CANDIDATE_HEAD_CHUNK_SIZE:-}" ]]; then args+=(--candidate-head-chunk-size "$CANDIDATE_HEAD_CHUNK_SIZE"); fi
     fi
 fi
 add_switches "" LEAGLE_SAFE_OPTIMIZATIONS LEAGLE_NUMERICAL_OPTIMIZATIONS \
@@ -224,23 +294,32 @@ if [[ "$DRY_RUN" == 0 ]]; then
     fi
 
     # Verify the resolved checkpoint and local cache before allocating NPUs.
-    result="$("$PYTHON" - "$RESAMPLED_DIR" "$SPECZIP_CACHE" "$MAX_SAMPLES" "${args[@]}" <<'PY'
+    result="$("$PYTHON" - "$RESAMPLED_DIR" "$SPECZIP_CACHE" "$MAX_SAMPLES" \
+        "$INDEPENDENT_DECODERS" "$INDEPENDENT_FUSION" "$INDEPENDENT_HEADS" "$LEAGLE_JOINT_TRAINING" "${args[@]}" <<'PY'
 import sys
 from pathlib import Path
 
 from speculators.data_generation.offline import validate_training_cache
 from speculators.train.config import TrainConfig
 
-bundle, cache, limit, *args = sys.argv[1:]
+bundle, cache, limit, independent, fusion, heads, joint, *args = sys.argv[1:]
 cfg = TrainConfig.resolve(args).flatten()
 if cfg["speculator_type"] != "leagle":
     sys.exit("Expected a leagle checkpoint. Check OUTPUT_DIR.")
+if cfg["independent_decoders"] != (independent == "1"):
+    sys.exit("INDEPENDENT_DECODERS conflicts with the saved run.")
+if cfg["independent_fusion"] != (fusion == "1"):
+    sys.exit("INDEPENDENT_FUSION conflicts with the saved run.")
+if heads and cfg["independent_heads"] != (heads == "1"):
+    sys.exit("INDEPENDENT_HEADS conflicts with the saved run.")
+if cfg["leagle_joint_training"] != (joint == "1"):
+    sys.exit("LEAGLE_JOINT_TRAINING conflicts with the saved run.")
 if cache and Path(cache).resolve() != Path(cfg.get("hidden_states_path") or "").resolve():
     sys.exit("SPECZIP_CACHE conflicts with the saved run.")
 if limit and int(limit) != cfg["max_samples"]:
     sys.exit("MAX_SAMPLES conflicts with the saved train/validation split.")
 data = Path(cfg["data_path"])
-if not (data / "token_freq.pt").is_file():
+if not cfg.get("from_pretrained") and not (data / "token_freq.pt").is_file():
     if not all((data / f"{name}-151936.npy").is_file() for name in ("d2t", "t2d")):
         sys.exit(f"Missing token_freq.pt or paired full vocabulary mappings in {data}.")
 try:
@@ -275,6 +354,12 @@ if [[ "$DRY_RUN" == 1 ]]; then
 fi
 mkdir -p "$logs"
 log_file="$logs/train_$(date +%Y%m%d_%H%M%S)_$$.log"
+if [[ "$LEAGLE_FOREGROUND" == 1 ]]; then
+    echo "$$" > "$pid_file"
+    echo "Log: $log_file"
+    echo "Stop trainer: kill $$"
+    exec "${cmd[@]}" > "$log_file" 2>&1
+fi
 nohup "${cmd[@]}" > "$log_file" 2>&1 &
 pid=$!
 echo "$pid" > "$pid_file"

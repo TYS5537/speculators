@@ -14,6 +14,8 @@ from contextlib import ExitStack, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from speculators_eval.cli import resolve_leagle_spec_tokens
+
 
 def _close_input(process):
     with suppress(OSError):
@@ -148,6 +150,9 @@ def serve_jobs(initial, runner, stop_ids):
         args = leagle.build_parser().parse_args(job["argv"][1:])
         leagle.validate_args(args)
         provenance.prepare_checkpoints(args)
+        args.spec_tokens = resolve_leagle_spec_tokens(
+            args.spec_tokens, runner.draft_model.config
+        )
         if args.checkpoint_identity != initial.checkpoint_identity or any(
             getattr(args, name) != value
             for name, value in vars(initial).items()

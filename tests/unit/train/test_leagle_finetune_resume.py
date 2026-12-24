@@ -11,15 +11,82 @@ from speculators.train.config import TrainConfig
 from tests.unit.evaluate.test_leagle_offline_eval import make_real_models
 
 
+def _tracked_weight(model, optimizer, independent, steps, joint):
+    assert model.leagle_joint_training is joint
+    if independent:
+        assert model.config.num_step_decoders == steps
+        if joint:
+            trainable = set(optimizer.param_groups[0]["params"])
+            assert trainable == {p for p in model.parameters() if p.requires_grad}
+            assert set(model.layers.parameters()) <= trainable
+            assert set(model.step_decoders.parameters()) <= trainable
+            assert set(model.step_fusions.parameters()) <= trainable
+            assert (
+                model.input_fc.weight.requires_grad is model.config.independent_fusion
+            )
+            if model.config.independent_heads:
+                assert set(model.candidate_head.parameters()) <= trainable
+                assert set(model.step_heads.parameters()) <= trainable
+                return model.candidate_head.down_proj.weight
+            return model.layers[0].mlp.up_proj.weight
+        last = model.step_decoders[-1]
+        expected = set(last.parameters())
+        weight = last[0].mlp.up_proj.weight
+        if model.config.independent_fusion:
+            expected.update(model.step_fusions[-1].parameters())
+            weight = model.step_fusions[-1].input_fc.weight
+        if model.config.independent_heads:
+            expected.update(model.step_heads[-1].parameters())
+            weight = model.step_heads[-1].up_proj.weight
+        assert set(optimizer.param_groups[0]["params"]) == expected
+        assert not model.input_fc.weight.requires_grad
+        return weight
+    if model.config.leagle_block_size > 1:
+        return model.block_head.up.weight
+    return model.input_fc.weight
+
+
 @pytest.mark.parametrize(
     ("batches_per_epoch", "checkpoint", "epoch", "local_step"),
     [(3, "interrupted", 0, 1), (1, "0", 1, 0)],
 )
-@pytest.mark.parametrize("block_size", [1, 3])
+@pytest.mark.parametrize(
+    ("block_size", "independent", "fusion", "joint", "heads"),
+    [
+        (1, False, False, False, False),
+        (3, False, False, False, False),
+        (1, True, False, False, False),
+        (1, True, True, False, False),
+        (1, True, False, True, False),
+        (1, True, True, True, False),
+        (1, True, False, False, True),
+        (1, True, True, False, True),
+        (1, True, True, True, True),
+    ],
+)
 def test_resume_finetune_without_original_checkpoint(
-    tmp_path, monkeypatch, batches_per_epoch, checkpoint, epoch, local_step, block_size
+    tmp_path,
+    monkeypatch,
+    batches_per_epoch,
+    checkpoint,
+    epoch,
+    local_step,
+    block_size,
+    independent,
+    fusion,
+    joint,
+    heads,
 ):
-    target, draft = make_real_models(loops=2, reduced=True)
+    steps = 2 if independent else 15
+    target, draft = make_real_models(
+        loops=2,
+        reduced=True,
+        num_step_decoders=steps if joint else 1 if independent else None,
+        independent_fusion=fusion and joint,
+        candidate_head=heads,
+        candidate_rerank=not heads,
+        independent_heads=heads and joint,
+    )
     verifier, source, stage = (
         tmp_path / part for part in ("verifier", "draft", "stage")
     )
@@ -44,22 +111,20 @@ def test_resume_finetune_without_original_checkpoint(
     def run_on_cpu(instance):
         instance.device_type = "cpu"
         assert instance.model.config.leagle_block_size == block_size
-        weight = instance.model.input_fc.weight
-        if block_size > 1:
-            weight = instance.model.block_head.up.weight
         optimizer = instance.optimizers[0]
         scheduler = instance.schedulers[0]
+        weight = _tracked_weight(instance.model, optimizer, independent, steps, joint)
         if instance.resume_from_checkpoint:
             assert instance.checkpointer.prev_path == stage / checkpoint
             assert instance.current_epoch == epoch
             assert instance._resume_local_step == local_step
             assert instance.global_step == 1
-            assert instance.config.train_call_kwargs["ttt_steps"] == 15
+            assert instance.config.train_call_kwargs["ttt_steps"] == steps
             assert (
                 instance.model.config.speculators_config.proposal_methods[
                     0
                 ].speculative_tokens
-                == 15
+                == steps
             )
             assert weight.dtype == torch.float32
             torch.testing.assert_close(weight, saved["weight"], rtol=0, atol=0)
@@ -99,8 +164,11 @@ def test_resume_finetune_without_original_checkpoint(
             "--draft-attn-impl",
             "sdpa",
             "--no-resume-from-checkpoint",
-            "--ttt-steps",
-            "15",
+            *(["--leagle-joint-training"] if joint else ["--ttt-steps", str(steps)]),
+            *(["--independent-decoders"] if independent and not joint else []),
+            *(["--independent-fusion"] if fusion and not joint else []),
+            *(["--independent-heads"] if heads and not joint else []),
+            *(["--leagle-stream-main-loss"] if heads else []),
             *(["--leagle-block-size", str(block_size)] if block_size > 1 else []),
             "--epochs",
             "2",
@@ -124,14 +192,33 @@ def test_resume_finetune_without_original_checkpoint(
     )
     cli.main(cfg)
     source.rename(tmp_path / "archived-initializer")
-    # Older exports retained the initializer's proposal length in config.json.
-    checkpoint_config = stage / checkpoint / "config.json"
-    metadata = json.loads(checkpoint_config.read_text(encoding="utf-8"))
-    metadata["speculators_config"]["proposal_methods"][0]["speculative_tokens"] = 7
-    checkpoint_config.write_text(json.dumps(metadata), encoding="utf-8")
+    if not independent:
+        # Older exports retained the initializer's proposal length in config.json.
+        checkpoint_config = stage / checkpoint / "config.json"
+        metadata = json.loads(checkpoint_config.read_text(encoding="utf-8"))
+        metadata["speculators_config"]["proposal_methods"][0]["speculative_tokens"] = 7
+        checkpoint_config.write_text(json.dumps(metadata), encoding="utf-8")
 
     manifest = ["--config", str(stage / "run.yaml")]
-    assert TrainConfig.resolve(manifest).draft.leagle_block_size == block_size
+    saved_draft = TrainConfig.resolve(manifest).draft
+    assert saved_draft.leagle_block_size == block_size
+    assert saved_draft.independent_decoders is independent
+    assert saved_draft.independent_fusion is fusion
+    assert saved_draft.independent_heads is heads
+    assert saved_draft.leagle_joint_training is joint
+    if independent:
+        field = "independent-fusion" if fusion else "independent-decoders"
+        with pytest.raises(ValueError, match=field):
+            cli.main(
+                TrainConfig.resolve(
+                    [*manifest, "--resume-from-checkpoint", f"--no-{field}"]
+                )
+            )
+        toggle = "--no-leagle-joint-training" if joint else "--leagle-joint-training"
+        with pytest.raises(ValueError, match="leagle-joint-training"):
+            cli.main(
+                TrainConfig.resolve([*manifest, "--resume-from-checkpoint", toggle])
+            )
     if block_size > 1:
         with pytest.raises(ValueError, match="leagle_block_size"):
             cli.main(
@@ -146,3 +233,6 @@ def test_resume_finetune_without_original_checkpoint(
     latest = checkpointer.SingleGPUCheckpointer(stage).prev_path
     state = json.loads((latest / "training_state.json").read_text(encoding="utf-8"))
     assert state["global_step"] == 2
+    assert state.get("leagle_joint_training", False) is joint
+    metadata = json.loads((latest / "config.json").read_text(encoding="utf-8"))
+    assert "leagle_joint_training" not in metadata

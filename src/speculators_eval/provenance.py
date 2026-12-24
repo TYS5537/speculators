@@ -222,7 +222,14 @@ def write_eval_provenance(args, metadata=None, *, argv=None):
     }
     if config.get("speculators_model_type") == "leagle":
         loop_mode = config.get("loop_mode", "full")
+        step_decoders = config.get("num_step_decoders", 1)
+        if config.get("independent_heads"):
+            record["independent_heads"] = True
         record.update(
+            independent_decoders=config.get("independent_decoders", False),
+            independent_fusion=config.get("independent_fusion", False),
+            num_step_decoders=step_decoders,
+            physical_layers=layers * step_decoders if layers is not None else None,
             loop_mode=loop_mode,
             attention_depth=layers * (1 if loop_mode == "ffn" else loops)
             if layers is not None

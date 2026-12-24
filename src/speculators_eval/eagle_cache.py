@@ -16,13 +16,17 @@ def _validate_rope(draft):
 class LEagleCachedProposer:
     """Reuse real target context projections, independently of per-loop draft KV."""
 
-    def __init__(self, draft, *, capacity=None):
+    def __init__(self, draft, *, capacity=None, max_draft_tokens=None):
         _validate_rope(draft)
         self.draft = draft
         self.length = 0
         self.context_kv = []
+        self.layers = tuple(draft.iter_context_layers())
+        if max_draft_tokens is not None:
+            # The request may use only a prefix of the trained decoder chain.
+            self.layers = self.layers[: max_draft_tokens * len(draft.layers)]
         self.buffers = (
-            [StaticKVBuffer(capacity) for _ in draft.layers]
+            [StaticKVBuffer(capacity) for _ in self.layers]
             if draft.static_kv and capacity is not None
             else None
         )
@@ -31,7 +35,12 @@ class LEagleCachedProposer:
                 "Static verified-prefix KV requires an explicit request capacity"
             )
         self.rollout_buffers = (
-            [ReusableDraftKV(capacity) for _ in range(draft.config.attention_depth)]
+            [
+                ReusableDraftKV(
+                    capacity, step_specific_context=draft.config.independent_decoders
+                )
+                for _ in range(draft.config.attention_depth)
+            ]
             if draft.reuse_rollout_buffers
             else None
         )
@@ -61,10 +70,21 @@ class LEagleCachedProposer:
             )
         # Only newly VERIFIED target features enter this cache. The preceding
         # round's predicted states are never valid substitutes, even on acceptance.
-        suffix = draft.hidden_norm(draft.fc(hidden_states[:, self.length :]))
+        verified = hidden_states[:, self.length :]
+        suffix = draft.project_context(verified)
+        initial_state = suffix[:, -1:]
         rope = draft.rotary_emb(suffix, position_ids[:, self.length :])
+        layers_per_step = len(draft.layers)
         updated = []
-        for index, layer in enumerate(draft.layers):
+        for index, layer in enumerate(self.layers):
+            # A step's layers share its fused target features. RoPE depends on
+            # the verified positions and can be reused across all steps.
+            if (
+                draft.config.independent_fusion
+                and index
+                and index % layers_per_step == 0
+            ):
+                suffix = draft.project_context(verified, step=index // layers_per_step)
             key, value = layer.self_attn.project_context(suffix, rope)
             if self.buffers is not None:
                 key, value = self.buffers[index].append(key, value)
@@ -89,13 +109,15 @@ class LEagleCachedProposer:
             num_tokens=num_tokens,
             temperature=temperature,
             return_logits=return_logits,
-            prepared_context=(suffix[:, -1:], self.context_kv),
+            prepared_context=(initial_state, self.context_kv),
             **rollout_kwargs,
         )
 
 
-def cached_proposal(draft, propose, *, capacity=None):
+def cached_proposal(draft, propose, *, capacity=None, max_draft_tokens=None):
     """Create one cache per generation; custom proposal callbacks are unchanged."""
     if propose is None and isinstance(draft, LEagleDraftModel):
-        return LEagleCachedProposer(draft, capacity=capacity)
+        return LEagleCachedProposer(
+            draft, capacity=capacity, max_draft_tokens=max_draft_tokens
+        )
     return propose

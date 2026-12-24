@@ -28,6 +28,7 @@ _ADAMW_NAME_HINTS = (
     "embed_tokens",
     "lm_head",
     "candidate_head",
+    "step_heads",
     "codebook",
     "markov_w1",
     "markov_w2",
@@ -56,7 +57,7 @@ def split_named_params_for_muon(
     hints = (
         _ADAMW_NAME_HINTS
         if training_recipe == "upstream"
-        else ("embed_tokens", "lm_head", "candidate_head", "codebook")
+        else ("embed_tokens", "lm_head", "candidate_head", "step_heads", "codebook")
     )
     muon_params: list[tuple[str, Tensor]] = []
     adamw_params: list[tuple[str, Tensor]] = []
@@ -89,7 +90,10 @@ def build_optimizers(model: Module, config) -> list[torch.optim.Optimizer]:
     )
     if config.optimizer == "adamw":
         parameters = model.named_parameters()
-        if getattr(getattr(model, "module", model), "candidate_head_only", False):
+        draft = getattr(model, "module", model)
+        if getattr(draft, "candidate_head_only", False) or getattr(
+            draft, "step_decoders", None
+        ):
             parameters = [
                 (name, param) for name, param in parameters if param.requires_grad
             ]

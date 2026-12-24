@@ -2,6 +2,7 @@
 
 import logging
 import math
+from copy import deepcopy
 from typing import ClassVar
 
 import torch
@@ -40,10 +41,13 @@ from speculators.models.utils import (
     resolve_target_layer_ids,
     validate_kv_reuse_rope,
 )
+from speculators.proposals import GreedyTokenProposalConfig
 from speculators.proposals.sampling import sample_from_logits, validate_temperature
 from speculators.train.leagle_optimizations import resolve_optimization_groups
 
 logger = logging.getLogger(__name__)
+
+_FUSION_NAMES = ("fc", "hidden_norm", "embed_norm", "state_norm", "input_fc", "norm")
 
 
 @SpeculatorModel.register("leagle")
@@ -82,10 +86,17 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
         self.embed_norm = Qwen3RMSNorm(width, eps=eps)
         self.state_norm = Qwen3RMSNorm(width, eps=eps)
         self.input_fc = nn.Linear(2 * width, width, bias=False)
-        self.layers = nn.ModuleList(
-            [LEagleDecoderLayer(decoder, i) for i in range(decoder.num_hidden_layers)]
+        # Keep the original layers.* keys for the shared model and position 1.
+        self.layers = self._new_decoder()
+        self.step_decoders = nn.ModuleList(
+            self._new_decoder() for _ in range(1, config.num_step_decoders)
         )
         self.norm = Qwen3RMSNorm(width, eps=eps)
+        # The first position retains the original top-level checkpoint keys.
+        self.step_fusions = nn.ModuleList()
+        if config.independent_fusion:
+            for _ in range(1, config.num_step_decoders):
+                self._append_fusion()
         self.verifier_norm = Qwen3RMSNorm(width, eps=eps)
         self.verifier_norm.requires_grad_(False)
         self.rotary_emb = Qwen3RotaryEmbedding(flatten_rope_parameters(decoder))
@@ -103,6 +114,11 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
                     config.candidate_head_rank,
                     initializer_range=decoder.initializer_range,
                 )
+        # Keep candidate_head.* as position 1, including in one-step checkpoints.
+        self.step_heads = nn.ModuleList()
+        if config.independent_heads:
+            for _ in range(1, config.num_step_decoders):
+                self.step_heads.append(deepcopy(self.candidate_head))
         self.candidate_head_enabled = config.candidate_head
         self.candidate_head_only = False
         self.svd_candidate_head = None
@@ -118,6 +134,93 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
         self.block_head = None
         if config.leagle_block_size > 1:
             self._init_block_head(config.leagle_block_size)
+        self.prepare_step_decoder_training()
+
+    def _new_decoder(self):
+        decoder = self.config.transformer_layer_config
+        return nn.ModuleList(
+            LEagleDecoderLayer(decoder, i) for i in range(decoder.num_hidden_layers)
+        )
+
+    def iter_context_layers(self):
+        """Iterate physical layers in the order used by the verified KV cache."""
+        yield from self.layers
+        for stack in self.step_decoders:
+            yield from stack
+
+    def _append_fusion(self):
+        source = self.step_fusions[-1] if self.step_fusions else self
+        self.step_fusions.append(
+            nn.ModuleDict(
+                {name: deepcopy(getattr(source, name)) for name in _FUSION_NAMES}
+            )
+        )
+
+    def _fusion(self, step):
+        return (
+            self.step_fusions[step - 1]
+            if step and self.config.independent_fusion
+            else self
+        )
+
+    def project_context(self, hidden_states, step=0):
+        """Fuse verifier features for a single draft position (zero-based)."""
+        fusion = self._fusion(step)
+        return fusion.hidden_norm(fusion.fc(hidden_states))
+
+    def head_for_step(self, step):
+        """Select the learned output projections for a zero-based token position."""
+        if step and self.config.independent_heads:
+            return self.step_heads[step - 1]
+        return self.candidate_head
+
+    def add_step_decoder(self):
+        """Initialize one new position from its predecessor before optimizer setup."""
+        if not self.config.independent_decoders:
+            raise ValueError("Growing the decoder chain requires independent_decoders")
+        if self.leagle_joint_training:
+            raise ValueError("Cannot grow the decoder chain during joint training")
+        last = self.step_decoders[-1] if self.step_decoders else self.layers
+        self.step_decoders.append(deepcopy(last))
+        if self.config.independent_fusion:
+            self._append_fusion()
+        if self.config.independent_heads:
+            previous = self.head_for_step(self.config.num_step_decoders - 1)
+            self.step_heads.append(deepcopy(previous))
+        self.config.num_step_decoders += 1
+        proposals = self.config.speculators_config
+        if proposals is not None:
+            for proposal in proposals.proposal_methods:
+                if isinstance(proposal, GreedyTokenProposalConfig):
+                    proposal.speculative_tokens = self.config.num_step_decoders
+        self.prepare_step_decoder_training()
+
+    def prepare_step_decoder_training(self, *, joint=False):
+        """Select the newest position or all position-specific weights for training."""
+        if joint and not (self.config.independent_decoders and self.step_decoders):
+            raise ValueError("Joint training requires multiple independent decoders")
+        # The training policy belongs to the run, not to the exported architecture.
+        self.leagle_joint_training = joint
+        if not self.step_decoders:
+            return
+        self.requires_grad_(False)
+        if joint:
+            self.layers.requires_grad_(True)
+            self.step_decoders.requires_grad_(True)
+            if self.step_heads:
+                self.candidate_head.requires_grad_(True)
+                self.step_heads.requires_grad_(True)
+            if self.step_fusions:
+                for name in _FUSION_NAMES:
+                    getattr(self, name).requires_grad_(True)
+                self.step_fusions.requires_grad_(True)
+        else:
+            self.step_decoders[-1].requires_grad_(True)
+            if self.step_heads:
+                self.step_heads[-1].requires_grad_(True)
+            if self.step_fusions:
+                self.step_fusions[-1].requires_grad_(True)
+        self.train(self.training)
 
     def _init_block_head(self, size):
         weight = self.input_fc.weight
@@ -133,6 +236,8 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
             raise ValueError("LEAGLE block size must be a positive integer")
         if size == self.config.leagle_block_size:
             return
+        if self.config.independent_decoders:
+            raise ValueError("Independent decoders require block size 1")
         if self.block_head is not None or self.candidate_head_only:
             raise ValueError("Only an AR backbone can initialize block training")
         self._init_block_head(size)
@@ -192,6 +297,15 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
             for name, module in self.named_children():
                 if name != "candidate_head":
                     module.eval()
+        if getattr(self, "step_decoders", None) and not self.leagle_joint_training:
+            self.layers.eval()
+            if self.candidate_head is not None:
+                self.candidate_head.eval()
+            for name in _FUSION_NAMES:
+                getattr(self, name).eval()
+            for stacks in (self.step_decoders, self.step_fusions, self.step_heads):
+                for stack in list(stacks)[:-1]:
+                    stack.eval()
         return self
 
     def share_output_head(self):
@@ -244,12 +358,44 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
             selected = default_top_k if top_k is None else top_k
             if not 1 <= selected <= self.draft_vocab_size:
                 raise ValueError("Candidate top_k must be in [1, draft_vocab_size]")
-            head.validate_weights()
+            if self.svd_candidate_head is None:
+                self._validate_learned_heads()
+            else:
+                head.validate_weights()
             self.candidate_top_k = selected
         elif top_k is not None:
             raise ValueError("Candidate top_k requires an enabled candidate head")
         self.candidate_head_enabled = enabled
         self.candidate_rerank = selected_rerank
+
+    def _validate_learned_heads(self):
+        self.candidate_head.validate_weights()
+        for head in self.step_heads:
+            head.validate_weights()
+
+    def _prepare_checkpoint_state_dict(self, state):
+        """Check decoder coverage before the trainer's non-strict state load."""
+        if self.config.independent_decoders:
+            expected = {name for name, _ in self.named_parameters()}
+            for name in expected.symmetric_difference(state):
+                self._validate_decoder_key(
+                    name, "missing" if name in expected else "unexpected"
+                )
+        return state
+
+    def _validate_decoder_key(self, name, kind):
+        if (
+            name.startswith(("step_decoders.", "step_fusions.", "step_heads."))
+            or (self.config.independent_heads and name.startswith("candidate_head."))
+            or (self.config.independent_decoders and name.startswith("layers."))
+            or (
+                self.config.independent_fusion
+                and name.partition(".")[0] in _FUSION_NAMES
+            )
+        ):
+            raise ValueError(
+                f"Incompatible LEAGLE step decoder weights ({kind}: {name})"
+            )
 
     def _prepare_missing_checkpoint_weights(self, loading_info):
         for kind in ("missing_keys", "unexpected_keys", "mismatched_keys"):
@@ -259,6 +405,7 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
                     raise ValueError(
                         f"Incompatible LEAGLE block head weights ({kind}: {name})"
                     )
+                self._validate_decoder_key(name, kind)
         if self.candidate_head is None:
             if any(
                 key.startswith("candidate_head.")
@@ -276,8 +423,11 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
         ]
         if any(key.startswith("candidate_head.") for key in invalid):
             raise ValueError("Checkpoint is missing compatible candidate head weights")
-        self.candidate_head.validate_weights()
-        self.candidate_head.requires_grad_(True)
+        self._validate_learned_heads()
+        if self.step_decoders:
+            self.prepare_step_decoder_training(joint=self.leagle_joint_training)
+        else:
+            self.candidate_head.requires_grad_(True)
 
     def gradient_clip_groups(self):
         """Clip the auxiliary head separately so it cannot rescale backbone updates."""
@@ -335,12 +485,12 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
             return tuple(value[:, :-1] for value in self.rotary_emb(hidden, positions))
         return self.rotary_emb(hidden, positions)
 
-    def _fuse_input(self, token_ids, state):
+    def _fuse_input(self, token_ids, state, fusion):
         embeddings = self.embed_tokens(token_ids)
         if embeddings.ndim > state.ndim:
             embeddings = pool_block_embeddings(embeddings)
-        return self.input_fc(
-            torch.cat([self.embed_norm(embeddings), self.state_norm(state)], dim=-1)
+        return fusion.input_fc(
+            torch.cat([fusion.embed_norm(embeddings), fusion.state_norm(state)], dim=-1)
         )
 
     def _step(
@@ -363,7 +513,8 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
         sampled=False,
         block_width=1,
     ):
-        hidden = self._fuse_input(token_ids, state)
+        fusion = self._fusion(ttt_step)
+        hidden = self._fuse_input(token_ids, state, fusion)
         position_embeddings = self._position_embeddings(
             hidden, context_positions, query_positions, context_kv, sampled, ttt_step
         )
@@ -381,9 +532,11 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
                 "return_loop_hidden": loop_hs_loss is not None,
             }
         )
+        position = ttt_step if self.config.independent_decoders else 0
+        stack = self.layers if position == 0 else self.step_decoders[position - 1]
         for loop in range(self.config.num_loops if full_loop else 1):
-            for index, layer in enumerate(self.layers):
-                logical_depth = loop * len(self.layers) + index
+            for index, layer in enumerate(stack):
+                logical_depth = loop * len(stack) + index
                 mask = masks[layer.self_attn.sliding_window]
                 layer_args = (
                     context,
@@ -399,11 +552,14 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
                 if context_kv is not None:
                     # Target context and projection weights are shared by loops;
                     # only the synthetic draft KV remains per logical depth.
-                    layer_args = (*layer_args, context_kv[index])
+                    layer_args = (
+                        *layer_args,
+                        context_kv[position * len(stack) + index],
+                    )
                 elif training_context_cache is not None:
                     layer_args = (*layer_args, training_context_cache[index], True)
                 result = self._run_layer(
-                    index, layer_args, selective_checkpoint, layer_options
+                    layer, index, layer_args, selective_checkpoint, layer_options
                 )
                 hidden, present = result[:2]
                 if training_context_cache is not None:
@@ -423,11 +579,11 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
                 loop_hs_loss.add(hidden, ttt_step)
         rows = hidden.shape[1]
         hidden = self.block_head(hidden, block_width) if block_width > 1 else hidden
-        normalized = self.norm(hidden)
+        normalized = fusion.norm(hidden)
         logits = (
-            self.candidate_head.coarse_logits(normalized)
+            self.head_for_step(ttt_step).coarse_logits(normalized)
             if compute_logits and low_rank_output
-            else self._output_logits(normalized, use_candidate_head)
+            else self._output_logits(normalized, use_candidate_head, ttt_step)
             if compute_logits
             else None
         )
@@ -436,10 +592,10 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
         state = state[:, -rows:] if block_width > 1 else state
         return logits, state, next_caches, normalized
 
-    def _run_layer(self, index, arguments, selective_checkpoint, options):
-        layer = self.layers[index]
+    def _run_layer(self, layer, index, arguments, selective_checkpoint, options):
         recompute = (
             self.training
+            and torch.is_grad_enabled()
             and not self.candidate_head_only
             and self.activation_checkpointing
             and (
@@ -460,12 +616,12 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
             )
         return layer(*arguments, **options)
 
-    def _output_logits(self, normalized, use_candidate_head):
+    def _output_logits(self, normalized, use_candidate_head, step=0):
         if use_candidate_head:
             head = (
                 self.svd_candidate_head
                 if self.svd_candidate_head is not None
-                else self.candidate_head
+                else self.head_for_step(step)
             )
             return head(
                 normalized,
@@ -613,6 +769,22 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
                 "training; candidate-head-only is unsupported"
             )
 
+    def _training_steps(self, steps, supervised, loop_hs_loss):
+        independent = self.config.independent_decoders
+        trained = self.config.num_step_decoders
+        if steps is None:
+            steps = trained if independent else 7
+        if steps < 1:
+            raise ValueError("ttt_steps must be positive")
+        if independent:
+            if steps > trained or (supervised and steps != trained):
+                raise ValueError(
+                    "ttt_steps must match the trained independent decoders"
+                )
+            if loop_hs_loss or self.candidate_head_only:
+                raise ValueError("Independent decoders require the main token loss")
+        return steps
+
     def forward(
         self,
         hidden_states,
@@ -621,7 +793,7 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
         loss_mask=None,
         position_ids=None,
         verifier_last_hidden_states=None,
-        ttt_steps=7,
+        ttt_steps=None,
         ttt_step_loss_decay=1.0,
         loss_config=None,
         teacher_forcing=None,
@@ -677,8 +849,10 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
         A positive max_anchors caps draft trajectories and keeps the full context.
         collect_metrics=False skips diagnostics without changing the objective.
         """
-        if ttt_steps < 1:
-            raise ValueError("ttt_steps must be positive")
+        independent = self.config.independent_decoders
+        ttt_steps = self._training_steps(
+            ttt_steps, verifier_last_hidden_states is not None, leagle_loop_hs_loss
+        )
         self._validate_loop_hs_loss(
             leagle_loop_hs_loss,
             leagle_loop_hs_loss_weight,
@@ -738,7 +912,7 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
         with torch.set_grad_enabled(
             torch.is_grad_enabled() and not self.candidate_head_only
         ):
-            context = self.hidden_norm(self.fc(hidden_states))
+            context = self.project_context(hidden_states)
         mask_cache = (
             TrajectoryMaskCache(leagle_attention_mask_cache_mb * 1024 * 1024)
             if leagle_cache_attention_masks
@@ -800,12 +974,25 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
         )
         predictions = []
         caches = [None] * self.config.attention_depth
-        context_cache = [None] * len(self.layers) if leagle_reuse_training_kv else None
+        context_cache = None
         windows = {layer.self_attn.sliding_window for layer in self.layers}
         block_size = self.config.leagle_block_size
         offsets = tuple(range(0, ttt_steps, block_size))
         for block, step in enumerate(offsets):
+            if leagle_reuse_training_kv and (independent or step == 0):
+                # Reuse verified KV only while the projection weights are shared.
+                context_cache = [None] * len(self.layers)
             width = min(block_size, ttt_steps - step)
+            frozen = (
+                independent
+                and not self.leagle_joint_training
+                and step < self.config.num_step_decoders - 1
+            )
+            skip_head = (
+                frozen
+                and teacher_forcing
+                and not (collect_metrics or return_predictions)
+            )
             masks = self._training_masks(
                 document_ids,
                 positions,
@@ -818,18 +1005,20 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
                 block_offsets=offsets if block_size > 1 else None,
             )
             with torch.set_grad_enabled(
-                torch.is_grad_enabled() and not self.candidate_head_only
+                torch.is_grad_enabled() and not self.candidate_head_only and not frozen
             ):
                 logits, state, caches, normalized = self._step(
                     tokens,
                     state,
-                    context,
+                    self.project_context(hidden_states, step)
+                    if step and self.config.independent_fusion
+                    else context,
                     positions - 1,
                     query_positions + step,
                     masks,
                     caches,
                     training_context_cache=context_cache,
-                    compute_logits=not chunked_head,
+                    compute_logits=not chunked_head and not skip_head,
                     selective_checkpoint=leagle_selective_checkpoint,
                     low_rank_output=self.low_rank_main,
                     loop_hs_loss=objective.loop_hs
@@ -839,9 +1028,14 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
                     sampled=anchor_indices is not None,
                     block_width=width,
                 )
-            block_tokens = self._read_training_block(
-                logits, normalized, objective, step, width
-            )
+            with torch.set_grad_enabled(torch.is_grad_enabled() and not frozen):
+                block_tokens = (
+                    []
+                    if skip_head
+                    else self._read_training_block(
+                        logits, normalized, objective, step, width
+                    )
+                )
             if return_predictions:
                 predictions.extend(token.detach() for token in block_tokens)
             if step + width < ttt_steps:
@@ -881,7 +1075,9 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
                 or prepared_context is None
                 or len(rollout_buffers) != self.config.attention_depth
                 or any(
-                    not isinstance(cache, ReusableDraftKV) or cache.length != length
+                    not isinstance(cache, ReusableDraftKV)
+                    or cache.length != length
+                    or cache.step_specific_context != self.config.independent_decoders
                     for cache in rollout_buffers
                 )
             ):
@@ -891,7 +1087,10 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
             return rollout_buffers
         return (
             [
-                StaticDraftKV(length + num_tokens)
+                StaticDraftKV(
+                    length + num_tokens,
+                    step_specific_context=self.config.independent_decoders,
+                )
                 for _ in range(self.config.attention_depth)
             ]
             if self.static_kv
@@ -926,7 +1125,7 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
         anchor_token,
         *,
         position_ids=None,
-        num_tokens=7,
+        num_tokens=None,
         temperature=0.0,
         prepared_context=None,
         rollout_buffers=None,
@@ -947,15 +1146,31 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
             raise ValueError("Sampled proposals must retain logits for verification")
         if self.training:
             raise ValueError("Call model.eval() before proposing tokens")
+        if num_tokens is None:
+            num_tokens = (
+                self.config.num_step_decoders if self.config.independent_decoders else 7
+            )
+        if (
+            self.config.independent_decoders
+            and num_tokens > self.config.num_step_decoders
+        ):
+            raise ValueError("num_tokens exceeds the trained independent decoders")
         position_ids = self._proposal_positions(
             hidden_states, anchor_token, position_ids, num_tokens
         )
         length = hidden_states.shape[1]
         if prepared_context is None:
-            context = self.hidden_norm(self.fc(hidden_states))
+            context = self.project_context(hidden_states)
             context_kv = None
         else:
             context, context_kv = prepared_context
+            required = min(
+                self.config.context_layer_count, num_tokens * len(self.layers)
+            )
+            if len(context_kv) < required:
+                raise ValueError(
+                    "Verified KV does not cover the requested LEAGLE steps"
+                )
         state = context[:, -1:]
         caches = self._proposal_caches(
             length, num_tokens, prepared_context, rollout_buffers
@@ -991,13 +1206,16 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
             logits, state, caches, _ = self._step(
                 tokens,
                 state,
-                context,
+                self.project_context(hidden_states, step)
+                if step and self.config.independent_fusion and context_kv is None
+                else context,
                 position_ids,
                 query_positions,
                 masks,
                 caches,
                 context_kv=context_kv,
                 use_candidate_head=self.candidate_head_enabled,
+                ttt_step=step,
                 block_width=width,
             )
             tokens, logits = self._sample_proposal(logits, temperature)
@@ -1028,6 +1246,10 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
 
     @classmethod
     def from_training_args(cls, verifier_config, t2d=None, d2t=None, **kwargs):
+        independent = kwargs.get("independent_decoders", False)
+        steps = kwargs.get("ttt_steps", 1 if independent else 7)
+        if independent and steps != 1:
+            raise ValueError("Start independent decoders at --ttt-steps 1")
         target_layers = resolve_target_layer_ids(
             kwargs.get("target_layer_ids"),
             kwargs["verifier_name_or_path"],
@@ -1044,6 +1266,9 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
             loop_mode=kwargs.get("loop_mode", "full"),
             norm_output=kwargs.get("norm_output", True),
             leagle_block_size=kwargs.get("leagle_block_size", 1),
+            independent_decoders=independent,
+            independent_fusion=kwargs.get("independent_fusion", False),
+            independent_heads=kwargs.get("independent_heads", False),
             candidate_head=kwargs.get("candidate_head", False),
             candidate_rerank=kwargs.get("candidate_rerank", True),
             candidate_head_rank=kwargs.get("candidate_head_rank", 256),
@@ -1052,7 +1277,7 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
             candidate_head_chunk_size=kwargs.get("candidate_head_chunk_size", 32),
             speculators_config=SpeculatorsConfig.greedy_for_verifier(
                 algorithm="leagle",
-                speculative_tokens=kwargs.get("ttt_steps", 7),
+                speculative_tokens=steps,
                 verifier_name_or_path=kwargs["verifier_name_or_path"],
             ),
         )
@@ -1081,7 +1306,9 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
                     )
         call_kwargs = {
             "max_anchors": kwargs.get("max_anchors", 0),
-            "ttt_steps": kwargs.get("ttt_steps", 7),
+            "ttt_steps": kwargs.get(
+                "ttt_steps", 1 if kwargs.get("independent_decoders") else 7
+            ),
             "ttt_step_loss_decay": kwargs.get("ttt_step_loss_decay", 1.0),
             "loss_config": resolve_training_loss(**kwargs),
             "teacher_forcing": True,

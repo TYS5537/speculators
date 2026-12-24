@@ -12,17 +12,31 @@ from speculators.train.draft_config import (
     create_transformer_layer_config,
     load_draft_transformer_layer_config,
 )
-from speculators.train.model_config import reconcile_pretrained_config_args
+from speculators.train.model_config import (
+    reconcile_pretrained_config_args,
+    validate_step_decoder_training,
+)
 from speculators.train.utils import resolve_mask_token_id
 from speculators.utils.loading import is_config_only_dir
 
 _LOGGER = logging.getLogger(__name__)
 
 
-def _configure_leagle_backbone_training(args, config):
+def _configure_leagle_backbone_training(args, config, *, config_only=False):
     steps = args.ttt_steps
     if steps < 1:
         raise ValueError("--ttt-steps must be positive")
+    if config.independent_decoders or getattr(args, "leagle_joint_training", False):
+        validate_step_decoder_training(
+            args,
+            args,
+            saved_steps=config.num_step_decoders,
+            allow_growth=args.no_resume_from_checkpoint,
+            config_only=config_only,
+        )
+        # Keep the source architecture intact until the weight load succeeds.
+        # add_step_decoder() updates the greedy proposal count during growth.
+        steps = config.num_step_decoders
     if config.speculators_config is None:
         config.speculators_config = SpeculatorsConfig.greedy_for_verifier(
             algorithm="leagle",
@@ -39,7 +53,7 @@ def _configure_leagle_backbone_training(args, config):
             "Finetuning LEAGLE from %s with %d TTT steps, FP32 parameters "
             "and a fresh optimizer and scheduler.",
             args.from_pretrained,
-            steps,
+            args.ttt_steps,
         )
 
 
@@ -59,8 +73,19 @@ def load_leagle_training_weights(args, config, t2d, d2t):
         output_loading_info=True,
         **options,
     )
-    if info.get("missing_keys") or info.get("mismatched_keys"):
+    if (
+        info.get("missing_keys")
+        or info.get("mismatched_keys")
+        or (config.independent_decoders and info.get("unexpected_keys"))
+    ):
         raise ValueError("Source draft checkpoint has missing or incompatible weights")
+    if config.independent_decoders:
+        if args.ttt_steps > config.num_step_decoders:
+            model.add_step_decoder()
+        model.prepare_step_decoder_training(
+            joint=getattr(args, "leagle_joint_training", False)
+        )
+        return model
     block_size = getattr(args, "leagle_block_size", config.leagle_block_size)
     if block_size != config.leagle_block_size:
         # Only add the parallel prediction head after a strict AR weight load.
@@ -98,6 +123,10 @@ def build_from_config_only(
     model_class = SpeculatorModel.registered_model_class_from_config(config)
     if training_args is not None:
         reconcile_pretrained_config_args(training_args, config, logger=logger)
+        if getattr(config, "independent_decoders", False) or getattr(
+            training_args, "leagle_joint_training", False
+        ):
+            _configure_leagle_backbone_training(training_args, config, config_only=True)
         if config.speculators_model_type == "leagle" and hasattr(
             training_args, "leagle_block_size"
         ):
@@ -122,6 +151,8 @@ def build_from_config_only(
         model.load_vocab_mappings(t2d, d2t)  # type: ignore[attr-defined, operator]
     if hasattr(model, "load_verifier_weights"):
         model.load_verifier_weights()  # type: ignore[attr-defined, operator]
+    if training_args is not None and getattr(config, "independent_decoders", False):
+        model.prepare_step_decoder_training()
     return model
 
 

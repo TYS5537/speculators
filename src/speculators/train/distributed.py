@@ -212,9 +212,16 @@ def apply_fully_sharded(
     )
 
     options = {"reshard_after_forward": False} if keep_forward_params else {}
-    for layer in model.layers:  # type: ignore[union-attr]
+    layers = (
+        model.iter_context_layers()
+        if hasattr(model, "iter_context_layers")
+        else model.layers
+    )
+    for layer in layers:
         fully_shard(layer, mp_policy=mp_policy, **options)
 
+    # LEAGLE reads down/up projections directly in the chunked loss. Keep all
+    # output heads in this root group so those weights are gathered for forward.
     fully_shard(model, mp_policy=mp_policy)
 
     return model

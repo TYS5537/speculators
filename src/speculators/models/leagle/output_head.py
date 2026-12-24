@@ -12,7 +12,20 @@ def project_output(hidden, weight, down_weight=None):
     return functional.linear(hidden, weight)
 
 
-def training_output_weights(model, *, cache_autocast=False):
+def cast_frozen_weight(weight):
+    """Cast a frozen projection once for reuse across its loss chunks."""
+    device_type = weight.device.type
+    if (
+        weight.dtype == torch.float32
+        and not weight.requires_grad
+        and torch.is_autocast_enabled(device_type)
+        and torch.get_autocast_dtype(device_type) in (torch.bfloat16, torch.float16)
+    ):
+        return weight.to(dtype=torch.get_autocast_dtype(device_type))
+    return weight
+
+
+def training_output_weights(model, *, cache_autocast=False, step=0):
     """Reuse frozen FP32 weight casts for one chunked forward/backward graph.
 
     Autocast does not cache frozen parameters. Repeated chunk projections would
@@ -20,29 +33,16 @@ def training_output_weights(model, *, cache_autocast=False):
     replay. Never change model parameters or cache across optimizer steps. Shared
     heads reuse one copy; already low-precision and trainable weights stay intact.
     """
-    weights = (
-        model.candidate_head.up_proj.weight
+    draft = (
+        model.head_for_step(step).up_proj.weight
         if getattr(model, "low_rank_main", False)
-        else model.lm_head.weight,
-        model.verifier_lm_head.weight,
+        else model.lm_head.weight
     )
+    teacher = model.verifier_lm_head.weight
     if not cache_autocast:
-        return weights
-    copies = {}
-    result = []
-    for weight in weights:
-        device_type = weight.device.type
-        if (
-            weight.dtype == torch.float32
-            and not weight.requires_grad
-            and torch.is_autocast_enabled(device_type)
-            and torch.get_autocast_dtype(device_type) in (torch.bfloat16, torch.float16)
-        ):
-            key = id(weight)
-            if key not in copies:
-                copies[key] = weight.to(dtype=torch.get_autocast_dtype(device_type))
-        result.append(copies.get(id(weight), weight))
-    return tuple(result)
+        return draft, teacher
+    output = cast_frozen_weight(draft)
+    return output, output if teacher is draft else cast_frozen_weight(teacher)
 
 
 def share_output_head(model):

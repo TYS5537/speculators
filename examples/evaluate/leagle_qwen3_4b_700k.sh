@@ -17,7 +17,7 @@ NUM_LAYERS="${NUM_LAYERS:-1}"
 NUM_LOOPS="${NUM_LOOPS:-1}"
 RUN_DIR="./output/leagle_qwen3_4b_700k_5ep_d1_r1_fullvocab_5hs"
 DRAFT_MODEL="${DRAFT_MODEL:-$RUN_DIR/checkpoints/checkpoint_best}"
-SPEC_TOKENS="${SPEC_TOKENS:-7}"
+SPEC_TOKENS="${SPEC_TOKENS:-}"  # Empty: 7 for shared weights, trained step count for independent decoders.
 LEAGLE_BLOCK_SIZE="${LEAGLE_BLOCK_SIZE:-}"  # Empty inherits the checkpoint. K=7 and width=3 drafts 3+3+1.
 TEMPERATURE="${TEMPERATURE:-1}"  # 0: greedy; >0: draft/target sampling.
 CANDIDATE_HEAD="${CANDIDATE_HEAD:-auto}"  # Follow checkpoint; 0 forces dense, 1 uses the low-rank head.
@@ -40,13 +40,14 @@ cmd=(
     python scripts/evaluate/leagle_offline_eval.py
     --verifier-model "$MODEL" --draft-model "$DRAFT_MODEL"
     --datasets-root "$DATASETS_ROOT" --output-dir "$OUTPUT_DIR"
-    --spec-tokens "$SPEC_TOKENS" --temperature "$TEMPERATURE"
+    --temperature "$TEMPERATURE"
     --max-new-tokens "${MAX_NEW_TOKENS:-2048}" --seed "${SEED:-980406}"
     --device "${DEVICE:-npu:0}" --dtype "${DTYPE:-bfloat16}"
     --draft-attn-impl sdpa --target-attn-impl sdpa
     --enable-thinking "${ENABLE_THINKING:-false}"
     --raw-prompt-mode "${RAW_PROMPT_MODE:-auto}"
 )
+if [[ -n "$SPEC_TOKENS" ]]; then cmd+=(--spec-tokens "$SPEC_TOKENS"); fi
 if [[ -n "${DATASETS:-}" ]]; then cmd+=(--datasets "$DATASETS"); fi
 if [[ -n "${MAX_SAMPLES:-}" ]]; then cmd+=(--max-samples "$MAX_SAMPLES"); fi
 if [[ -n "${ASCEND_DEVICES:-}" ]]; then cmd+=(--ascend-devices "$ASCEND_DEVICES"); fi

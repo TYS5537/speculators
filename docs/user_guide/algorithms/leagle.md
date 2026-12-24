@@ -36,7 +36,23 @@ Token-by-token autoregressive checkpoints support continued training and evaluat
 
 With full-stack looping, the effective decoder depth is `num_layers × num_loops`, excluding the fusion layer and output head. Each additional loop increases compute and reuses the same decoder parameters. For sublayer looping, count attention and FFN calls separately.
 
-Each logical attention call has a separate draft KV history. The target context stays fixed throughout the rollout. Backpropagation covers every loop and decoder step without detaching or truncating the graph.
+Each logical attention call has a separate draft KV history. The target context stays fixed throughout the rollout. With the default shared decoder, backpropagation covers every loop and decoder step.
+
+### Independent decoders for successive draft positions
+
+The [offline TTT schedule](../../../examples/train/hs_compression/README.md) defaults to a chain of one to seven independent decoder stacks, fusion layers and Rank 320 output heads for new runs. Use `INDEPENDENT_DECODERS=0` to share a single decoder. Setting only `INDEPENDENT_DECODERS=1` gives each position a decoder while sharing fusion and output layers. Each stage after the first copies the preceding position's trainable modules and trains only the new copies. Its token loss is the entire stage objective. Logged trajectory metrics still cover the full rollout. Each stage begins with a fresh optimizer. Resuming an interrupted stage preserves its architecture and optimizer state.
+
+Independent decoders require block size 1. They support the standard vocabulary head and the low-rank main head. Auxiliary candidate training and loop hidden-state alignment are disabled. The prefix is teacher-forced during training and autoregressive during evaluation. Each step retains the synthetic KV from earlier steps but projects the verified prefix with its own weights. With `K` positions and `D` physical layers per decoder, the checkpoint and verified-prefix cache contain `K × D` layer sets.
+
+`INDEPENDENT_FUSION=1` gives each position its own target feature projection, token/state projection and draft RMSNorm layers. Step 1 starts from its own fused target context. Later steps receive the preceding draft state and read their own projections of the original verified features. With prefix caching, only newly verified features go through these projections.
+
+`INDEPENDENT_HEADS=1` gives every position its own `down_proj` and `up_proj`. The schedule selects this layout automatically for fresh independent-fusion models using the low-rank main head. For the same configuration on the training CLI, pass `--independent-decoders --independent-fusion --independent-heads --candidate-head --no-candidate-rerank --candidate-head-rank 320`. The first head keeps the original `candidate_head.*` keys. Later heads use `step_heads.0.*`, `step_heads.1.*` and so on. Training and inference score each token with the corresponding pair of projections. The embedding, original dense vocabulary matrix and teacher stay frozen. `LEAGLE_SHARE_OUTPUT_HEAD` applies only to the frozen dense matrices.
+
+Use `INDEPENDENT_HEADS=0` to share the low-rank head trained in stage 1. Leave the switch unset when loading an existing checkpoint to inherit its layout. Older checkpoints without `independent_heads` use a shared head. A one-position independent decoder with a low-rank main head can enable independent heads when starting a new run. Multi-position checkpoints and optimizer resumes retain their saved layout.
+
+Set `JOINT_EPOCHS=1` to append one joint epoch to an independent schedule. The default is 0. This stage starts from the last TTT=7 weights with a fresh optimizer, the previous base learning rate and a new schedule. It sums the seven step losses and backpropagates through the draft states and synthetic KV. All decoder stacks and any position-specific fusion layers and output heads train together. Shared weights stay frozen. For a standalone run, use `--leagle-joint-training` with `--from-pretrained`, `--no-resume-from-checkpoint`, the same multi-step horizon and a new save directory. The training mode is saved with the optimizer state and run configuration. It does not change the inference architecture.
+
+The offline evaluator defaults to the saved `num_step_decoders` and allows shorter proposal lengths. For shorter requests it caches prefix projections only for the requested decoder positions. Use the repository's LEAGLE evaluator for these checkpoints. Native vLLM serving for this layout is not implemented.
 
 ### Block autoregressive drafting
 
@@ -105,7 +121,7 @@ Switching vocabulary size reuses the preprocessed data. At startup, the data dir
 
 All draft layers in the Qwen3-4B presets use full causal attention. The launchers derive `--full-attention-indices 0 ... D-1` from `NUM_LAYERS` and use the same setting for each loop. Attention can read the entire visible prefix. The mask excludes future target features, other documents, and other training trajectories.
 
-The Qwen3-4B LEAGLE launcher defaults to `MAX_ANCHORS=512` on new runs. For each pack, it randomly samples up to 512 supervised, non-padding start positions without replacement after shifting. Every TTT step reuses those anchors, and each trajectory can read its original target prefix. An anchor can fall at the end of a document. Later steps receive supervision only where their target position is supervised and belongs to the same document. Validation uses the same limit with a separate fixed seed, so the same input batch yields the same anchors.
+The online Qwen3-4B LEAGLE launcher defaults to `MAX_ANCHORS=512`. The [offline HS launchers](../../../examples/train/hs_compression/README.md) default to `MAX_ANCHORS=3072`. Each pack uses all supervised, non-padding starting positions after shifting up to this limit. Above the limit, it samples without replacement. Every TTT step reuses those anchors, and each trajectory can read its original target prefix. An anchor can fall at the end of a document. Later steps receive supervision only where their target position is supervised and belongs to the same document. Validation uses the same limit with a separate fixed seed, so the same input batch yields the same anchors.
 
 Set `MAX_ANCHORS=0` to use every eligible position for training and validation. When invoked directly, the LEAGLE training CLI defaults `--max-anchors` to `0`. The YAML field is `train.data.max_anchors`. The launcher inherits the saved setting on resume unless `MAX_ANCHORS` is explicitly set.
 
@@ -221,7 +237,9 @@ By default, LEAGLE reports the same compact metrics as DSpark. These replace the
 
 | Metric                              | Definition                                                                                                                    |
 | ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| `loss`                              | Training objective summed over TTT steps using the configured loss weights.                                                   |
+| `loss`                              | Weighted sum across TTT steps in shared or joint training. Staged independent training uses only the newest step.             |
+| `position_0_loss` … `position_6_loss` | Independent decoders only. Main loss for each position, including TTT decay, even for frozen positions.                       |
+| `mean_position_loss`                | Independent decoders only. Equal-weight mean of the position losses over supervised rank, batch and position combinations.    |
 | `full_acc`                          | Argmax match rate across all valid prediction positions, weighted by their counts.                                            |
 | `position_0_acc` … `position_6_acc` | Independent argmax match rate at each prediction step. Position 0 predicts the first draft token.                             |
 | `eal`                               | Mean over trajectories of one plus the number of consecutive argmax matches from the start.                                   |

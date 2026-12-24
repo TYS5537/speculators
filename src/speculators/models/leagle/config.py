@@ -48,6 +48,18 @@ class LEagleSpeculatorConfig(SpeculatorModelConfig):
         strict=True,
         description="Tokens predicted together per decoder call. 1 is token AR.",
     )
+    independent_decoders: bool = Field(
+        default=False, description="Use a separate decoder stack per draft position."
+    )
+    independent_fusion: bool = Field(
+        default=False,
+        description="Give each decoder private fusion matrices and RMSNorm layers.",
+    )
+    independent_heads: bool = Field(
+        default=False,
+        description="Learn separate low-rank output projections per draft position.",
+    )
+    num_step_decoders: int = Field(default=1, ge=1, strict=True)
     candidate_head: bool = Field(
         default=False, description="Train a low-rank candidate head."
     )
@@ -87,6 +99,7 @@ class LEagleSpeculatorConfig(SpeculatorModelConfig):
             raise ValueError("LEAGLE needs at least one physical decoder layer")
         if self.draft_vocab_size > decoder.vocab_size:
             raise ValueError("Draft vocabulary cannot exceed the verifier vocabulary")
+        self._validate_step_decoders()
         if self.candidate_head:
             if self.candidate_head_rank > min(
                 decoder.hidden_size, self.draft_vocab_size
@@ -103,17 +116,49 @@ class LEagleSpeculatorConfig(SpeculatorModelConfig):
             raise ValueError("Auxiliary layer IDs must be nonempty, distinct and >= 0")
         return self
 
+    def _validate_step_decoders(self):
+        if self.independent_heads and not (
+            self.independent_decoders
+            and self.candidate_head
+            and not self.candidate_rerank
+        ):
+            raise ValueError(
+                "Independent heads require independent_decoders and low-rank output"
+            )
+        if not self.independent_decoders:
+            if self.independent_fusion:
+                raise ValueError("Independent fusion requires independent_decoders")
+            if self.num_step_decoders != 1:
+                raise ValueError("Multiple step decoders require independent_decoders")
+            return
+        if self.leagle_block_size != 1:
+            raise ValueError("Independent decoders require leagle_block_size=1")
+        if self.candidate_head and self.candidate_rerank:
+            raise ValueError("Independent decoders do not support candidate reranking")
+
     @model_serializer(mode="wrap")
     def serialize_config(self, handler):
         config = handler(self)
         config.pop("latent_rollout", None)
         config.pop("latent_feedback", None)
         config.pop("feedback_rank", None)
+        if not self.independent_decoders:
+            config.pop("independent_decoders", None)
+            config.pop("num_step_decoders", None)
+        if not self.independent_fusion:
+            config.pop("independent_fusion", None)
+        if not self.independent_heads:
+            config.pop("independent_heads", None)
         return config
 
     @property
     def target_vocab_size(self) -> int:
         return self.transformer_layer_config.vocab_size
+
+    @property
+    def context_layer_count(self) -> int:
+        """Number of distinct projections of the verified prefix."""
+        return self.transformer_layer_config.num_hidden_layers * self.num_step_decoders
 
     @property
     def effective_depth(self) -> int:

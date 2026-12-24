@@ -33,6 +33,9 @@ def trainer_module():
     module = ModuleType("supervision_cpu_trainer")
     module.__dict__.update(
         torch=torch,
+        # These batches only contain dense tensors. The trainer also checks for
+        # sparse teacher batches, whose production module is outside this shim.
+        SparseTeacher=type("SparseTeacher", (), {}),
         dist=SimpleNamespace(ReduceOp=torch.distributed.ReduceOp),
         json=json,
         logging=logging,

@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 from speculators_eval import data, parallel, provenance, reporting
-from speculators_eval.cli import LEAGLE_OPTIMIZATIONS
+from speculators_eval.cli import LEAGLE_OPTIMIZATIONS, resolve_leagle_spec_tokens
 from speculators_eval.diagnostics import capture_sample_failure
 from speculators_eval.progress import WorkerProgress
 
@@ -26,7 +26,12 @@ def build_parser():
     parser.add_argument("--datasets-root", type=Path, required=True)
     parser.add_argument("--datasets", help="Comma-separated JSONL dataset names")
     parser.add_argument("--output-dir", type=Path, default=Path("output/leagle_eval"))
-    parser.add_argument("--spec-tokens", type=int, default=7)
+    parser.add_argument(
+        "--spec-tokens",
+        type=int,
+        help="Draft tokens per round. Defaults to 7 for shared weights or the "
+        "trained number of independent step decoders.",
+    )
     parser.add_argument(
         "--leagle-block-size",
         type=int,
@@ -169,7 +174,9 @@ def validate_args(args):
     _validate_persistent_workers(args)
     _validate_candidate_args(args)
     _resolve_block_size(args)
-    if args.spec_tokens < 1 or args.max_new_tokens < 0:
+    if (
+        args.spec_tokens is not None and args.spec_tokens < 1
+    ) or args.max_new_tokens < 0:
         raise ValueError("--spec-tokens must be >= 1 and --max-new-tokens >= 0")
     if not math.isfinite(args.temperature) or args.temperature < 0:
         raise ValueError("--temperature must be finite and >= 0")
@@ -344,6 +351,7 @@ def load_models(args):
     if config.speculators_model_type != "leagle":
         raise ValueError("This entrypoint requires a LEAGLE checkpoint")
     draft_config = config.to_dict()
+    args.spec_tokens = resolve_leagle_spec_tokens(args.spec_tokens, draft_config)
     block_size = _resolve_block_size(args, draft_config)
     head_settings = candidate_head_settings(args, draft_config)
     optimizations = optimization_settings(
@@ -434,8 +442,14 @@ def save_provenance(args, draft_config=None, *, argv=None, persistent=False):
     config_path = Path(args.draft_model) / "config.json"
     if config is None and config_path.is_file():
         config = json.loads(config_path.read_text(encoding="utf-8"))
+    args.spec_tokens = resolve_leagle_spec_tokens(args.spec_tokens, config)
     block_size = _resolve_block_size(args, config)
     head_settings = candidate_head_settings(args, config)
+    if config and config.get("independent_heads"):
+        # A dense or SVD override bypasses every trained position-specific head.
+        head_settings["independent_heads"] = (
+            head_settings["enabled"] and head_settings["source"] == "checkpoint"
+        )
     metadata = {
         "proposal": (
             "single-chain-sampling" if args.temperature > 0 else "single-chain-greedy"

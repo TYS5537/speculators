@@ -22,6 +22,85 @@ def validate_leagle_block_size(
         )
 
 
+def _validate_step_decoder_options(speculator_type, draft, loss, *, resolved):
+    if speculator_type != "leagle":
+        raise ValueError("--independent-decoders requires --speculator-type leagle")
+    if resolved and draft.independent_fusion and not draft.independent_decoders:
+        raise ValueError("--independent-fusion requires --independent-decoders")
+    if (
+        resolved
+        and draft.independent_heads
+        and (
+            not draft.independent_decoders
+            or not draft.candidate_head
+            or draft.candidate_rerank
+        )
+    ):
+        raise ValueError(
+            "--independent-heads requires --independent-decoders, --candidate-head "
+            "and --no-candidate-rerank"
+        )
+    if draft.leagle_block_size != 1:
+        raise ValueError("--independent-decoders requires --leagle-block-size 1")
+    if draft.candidate_head_only or (
+        resolved and draft.candidate_head and draft.candidate_rerank
+    ):
+        raise ValueError("--independent-decoders does not support candidate reranking")
+    if loss.leagle_loop_hs_loss:
+        raise ValueError("--leagle-loop-hs-loss conflicts with --independent-decoders")
+    if loss.ttt_steps < 1:
+        raise ValueError("--ttt-steps must be positive")
+
+
+def validate_step_decoder_training(
+    draft,
+    loss,
+    *,
+    speculator_type: str = "leagle",
+    saved_steps: int | None = None,
+    allow_growth: bool = False,
+    config_only: bool = False,
+) -> None:
+    """Validate the independent training policy before allocating a new decoder."""
+    # A saved draft can supply the decoder and low-rank output settings.
+    _validate_step_decoder_options(
+        speculator_type,
+        draft,
+        loss,
+        resolved=not draft.from_pretrained or saved_steps is not None,
+    )
+    if getattr(draft, "leagle_joint_training", False):
+        if not draft.from_pretrained or config_only:
+            raise ValueError(
+                "--leagle-joint-training requires --from-pretrained with weights"
+            )
+        # Both the architecture and the horizon can be inherited after parsing.
+        if saved_steps is not None and (
+            not draft.independent_decoders
+            or saved_steps <= 1
+            or saved_steps != loss.ttt_steps
+        ):
+            raise ValueError(
+                "--leagle-joint-training requires a multi-step independent "
+                "checkpoint with the same --ttt-steps"
+            )
+        return
+    if config_only and (saved_steps != 1 or loss.ttt_steps != 1):
+        raise ValueError("Independent expansion requires trained weights")
+    if not draft.from_pretrained and loss.ttt_steps != 1:
+        raise ValueError("Fresh --independent-decoders training requires --ttt-steps 1")
+    if (
+        saved_steps is not None
+        and loss.ttt_steps != saved_steps
+        and not (allow_growth and loss.ttt_steps == saved_steps + 1)
+    ):
+        raise ValueError(
+            f"Independent decoder checkpoint has {saved_steps} positions. "
+            f"Use --ttt-steps {saved_steps} or add exactly one position with "
+            "--no-resume-from-checkpoint and a new --save-path."
+        )
+
+
 def validate_leagle_training_options(
     speculator_type: str,
     draft,
@@ -33,6 +112,13 @@ def validate_leagle_training_options(
     ),
 ) -> None:
     """Check loop supervision and candidate training in both CLI representations."""
+    if (
+        draft.independent_decoders
+        or draft.independent_fusion
+        or draft.independent_heads
+        or draft.leagle_joint_training
+    ):
+        validate_step_decoder_training(draft, loss, speculator_type=speculator_type)
     if draft.leagle_block_size != 1 and speculator_type != "leagle":
         raise ValueError("--leagle-block-size requires --speculator-type leagle")
     # A pretrained draft may supply a longer horizon after config loading.
@@ -99,6 +185,9 @@ PRETRAINED_MODEL_CONFIG_FLAGS: dict[str, str] = {
     "num_loops": "--num-loops",
     "loop_mode": "--loop-mode",
     "leagle_block_size": "--leagle-block-size",
+    "independent_decoders": "--independent-decoders",
+    "independent_fusion": "--independent-fusion",
+    "independent_heads": "--independent-heads",
     "candidate_head": "--candidate-head",
     "candidate_rerank": "--candidate-rerank",
     "candidate_head_rank": "--candidate-head-rank",
@@ -124,6 +213,22 @@ PRETRAINED_RUNTIME_CONFIG_FIELDS = {
 }
 
 
+def can_override_pretrained_field(name: str, config, *, fresh: bool) -> bool:
+    """Position one keeps its weight layout when enabling private modules."""
+    if name in {"independent_fusion", "independent_heads"}:
+        return (
+            fresh
+            and config.independent_decoders
+            and not getattr(config, name, False)
+            and config.num_step_decoders == 1
+            and (
+                name != "independent_heads"
+                or (config.candidate_head and not config.candidate_rerank)
+            )
+        )
+    return name in PRETRAINED_RUNTIME_CONFIG_FIELDS
+
+
 def validate_pretrained_destination(source, destination):
     """Keep training outputs separate from the source checkpoint tree."""
     source, destination = Path(source).resolve(), Path(destination).resolve()
@@ -135,8 +240,28 @@ def validate_pretrained_destination(source, destination):
         raise ValueError("Checkpoint-based training requires a separate save directory")
 
 
+def _validate_joint_resume(checkpoint: Path, requested: bool) -> None:
+    """The optimizer layout is training state, separate from the inference config."""
+    path = checkpoint / "training_state.json"
+    state = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    if state.get("leagle_joint_training", False) is not requested:
+        raise ValueError(
+            "Cannot change --leagle-joint-training when resuming an optimizer. "
+            "Use --from-pretrained, --no-resume-from-checkpoint and a new --save-path."
+        )
+
+
 def resolve_resume_rollout(
-    checkpoint: Path, algorithm: str, requested: int | None
+    checkpoint: Path,
+    algorithm: str,
+    requested: int | None,
+    *,
+    independent_decoders: bool = False,
+    independent_fusion: bool = False,
+    independent_heads: bool = False,
+    candidate_head_rank: int | None = None,
+    leagle_joint_training: bool = False,
+    num_step_decoders: int = 1,
 ) -> int:
     """Check model identity before non-strict weight loading and resolve block width."""
     from speculators.models.dspark.config import (  # noqa: PLC0415
@@ -157,6 +282,32 @@ def resolve_resume_rollout(
         config.get("latent_rollout", False),
         config.get("latent_feedback", "identity"),
     )
+    if (
+        config.get("independent_decoders", False) != independent_decoders
+        or config.get("num_step_decoders", 1) != num_step_decoders
+    ):
+        raise ValueError(
+            f"Cannot resume {checkpoint} with a different --independent-decoders "
+            "setting or number of step decoders."
+        )
+    if config.get("independent_fusion", False) != independent_fusion:
+        raise ValueError(
+            f"Cannot resume {checkpoint} with a different --independent-fusion setting."
+        )
+    if config.get("independent_heads", False) != independent_heads:
+        raise ValueError(
+            f"Cannot resume {checkpoint} with a different --independent-heads setting."
+        )
+    if (
+        independent_heads
+        and candidate_head_rank is not None
+        and config.get("candidate_head_rank", 256) != candidate_head_rank
+    ):
+        raise ValueError(
+            f"Cannot resume {checkpoint} with a different --candidate-head-rank"
+        )
+    if independent_decoders:
+        _validate_joint_resume(checkpoint, leagle_joint_training)
     field = "leagle_block_size"
     saved = config.get(field, 1)
     if type(saved) is not int or saved < 1:
@@ -202,7 +353,9 @@ def plan_pretrained_config_overrides(
             continue
         if cli_value == checkpoint_value:
             continue
-        if dest in PRETRAINED_RUNTIME_CONFIG_FIELDS:
+        if can_override_pretrained_field(
+            dest, config, fresh=getattr(args, "no_resume_from_checkpoint", False)
+        ):
             runtime_overrides[dest] = cli_value
         else:
             incompatible.append(
@@ -243,7 +396,7 @@ def reconcile_pretrained_config_args(
         setattr(config, dest, value)
     if runtime_overrides:
         logger.info(
-            "Applied explicit runtime-only overrides to pretrained config: %s",
+            "Applied explicit overrides to pretrained config: %s",
             ", ".join(
                 f"{PRETRAINED_MODEL_CONFIG_FLAGS[dest]}={value!r}"
                 for dest, value in runtime_overrides.items()

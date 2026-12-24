@@ -17,7 +17,10 @@ from speculators.models.leagle.chunked_loss import (
 from speculators.models.leagle.head_gradients import supports_fp32_head
 from speculators.models.leagle.loop_hidden_loss import LoopHiddenAlignment
 from speculators.models.leagle.masked_loss import masked_training_step
-from speculators.models.leagle.output_head import training_output_weights
+from speculators.models.leagle.output_head import (
+    cast_frozen_weight,
+    training_output_weights,
+)
 from speculators.models.leagle.shared_loss import CandidateTeacher
 from speculators.models.leagle.teacher_cache import TeacherCache, validate_teacher_cache
 from speculators.models.leagle.training import TVOverlapProbe, trajectory_targets
@@ -70,6 +73,25 @@ class TrainingObjective:
     ):
         self.model, self.docs, self.decay = model, docs, decay
         self.anchor_indices = anchor_indices
+        independent = model.config.independent_decoders
+        self.active_step = (
+            steps - 1 if independent and not model.leagle_joint_training else None
+        )
+        self.supervision_total = (
+            initial_loss.new_zeros((), dtype=torch.float32) if independent else None
+        )
+        # Each row holds a detached step loss and whether it had supervision.
+        # Preallocate every step so short sequences emit identical keys on all ranks.
+        self.position_losses = (
+            initial_loss.new_zeros((steps, 2), dtype=torch.float32)
+            if independent and collect
+            else None
+        )
+        self.first_projected_step = (
+            self.active_step
+            if self.active_step is not None and not (collect or need_predictions)
+            else 0
+        )
         sparse = isinstance(teacher_hidden, SparseTeacher)
         # Combining CE/TV adjoints before a low-precision cast changes gradients.
         # Keep native loss kernels in BF16/FP16, including FP32-input autocast.
@@ -82,11 +104,16 @@ class TrainingObjective:
         self.candidate_train_stride = candidate_train_stride
         self.masked_head, self.need_predictions = masked_head, need_predictions
         self.collect_metrics, self.chunk_size = collect, chunk_size
+        self.cache_frozen_weights = cache_frozen_head_weights and bool(chunk_size)
         self.draft_weight, self.teacher_weight = training_output_weights(
-            model, cache_autocast=cache_frozen_head_weights and bool(chunk_size)
+            model,
+            cache_autocast=self.cache_frozen_weights,
+            step=self.first_projected_step,
         )
         self.down_weight = (
-            model.candidate_head.down_proj.weight if model.low_rank_main else None
+            model.head_for_step(self.first_projected_step).down_proj.weight
+            if model.low_rank_main
+            else None
         )
         self.loss_config = (
             {"kl_div": (kl_div_loss, 1.0)} if loss_config is None else loss_config
@@ -119,7 +146,8 @@ class TrainingObjective:
         if not sparse and (shared_normalization or stream_main_loss):
             validate_teacher_cache(self.loss_config, teacher_hidden.device)
         if stream_main_loss and (
-            self.draft_weight.requires_grad
+            model.config.independent_heads
+            or self.draft_weight.requires_grad
             or model.verifier_lm_head.weight.requires_grad
         ):
             raise ValueError("Streaming main loss requires frozen output matrices")
@@ -169,7 +197,9 @@ class TrainingObjective:
                 )
             if anchor_indices is not None and (not chunk_size or teacher_cache_mb):
                 # Dense and cached projections only visit the union of sampled spans.
-                offsets = torch.arange(min(steps, docs.shape[1]), device=docs.device)
+                offsets = torch.arange(min(steps, docs.shape[1]), device=docs.device)[
+                    self.first_projected_step :
+                ]
                 rows = (anchor_indices + offsets[:, None]).clamp(max=docs.shape[1] - 1)
                 unique, self.compact_target_indices = rows.unique(return_inverse=True)
                 self.targets = self.targets[:, unique]
@@ -199,7 +229,23 @@ class TrainingObjective:
             self.loss_config = self.probe.loss_config
 
     def step(self, logits, hidden, step):
+        # Chunk checkpointing receives both factors as explicit tensor inputs,
+        # so backward replays the head selected here even after the next step.
+        if self.model.config.independent_heads and step != self.first_projected_step:
+            head = self.model.head_for_step(step)
+            self.down_weight = head.down_proj.weight
+            self.draft_weight = head.up_proj.weight
+            if self.cache_frozen_weights:
+                self.draft_weight = cast_frozen_weight(self.draft_weight)
         if step >= self.docs.shape[1]:
+            if self.supervision_total is not None and self.active_step in (None, step):
+                # Connect every trainable decoder on short ranks without erasing
+                # any earlier supervised positions in the joint objective.
+                zero = hidden[:, :1].float().sum()
+                if self.model.config.independent_heads:
+                    # Keep both private projections in the distributed backward.
+                    zero = zero + self.draft_weight[0, 0] + self.down_weight[0, 0]
+                self.loss = self.loss + zero * 0.0
             if not self.need_predictions:
                 return None
             return (
@@ -213,7 +259,7 @@ class TrainingObjective:
             self.docs, self.valid, self.anchor_indices, step
         )
         if self.compact_target_indices is not None:
-            rows = self.compact_target_indices[step]
+            rows = self.compact_target_indices[step - self.first_projected_step]
         width = mask.shape[1]
         self.step_metric_mask = self.valid_starts[:, :width] & mask
         self.step_candidate_mask = select_candidate_positions(
@@ -226,7 +272,7 @@ class TrainingObjective:
             if self.chunk_size
             else self._dense_step(logits, hidden, step, mask, rows)
         )
-        self.loss = self.loss + loss
+        self._record_step_loss(step, loss, mask)
         if self.candidate_backward_recompute:
             # A complete TTT step owns one candidate backward, independently of
             # the main loss chunks/compaction. Do not retain their dense logits.
@@ -251,6 +297,23 @@ class TrainingObjective:
             )
             self._record_candidate(counts)
         return ids
+
+    def _record_step_loss(self, step, loss, mask):
+        active = self.active_step in (None, step)
+        if active:
+            self.loss = self.loss + loss
+        if self.supervision_total is None or (
+            not active and self.position_losses is None
+        ):
+            return
+        count = mask.sum(dtype=torch.float32)
+        if active:
+            self.supervision_total += count
+        if self.position_losses is not None:
+            # Include frozen positions for comparison, preserving the main
+            # loss's mixture weights, TTT decay and per-step normalization.
+            self.position_losses[step, 0] = loss.detach()
+            self.position_losses[step, 1] = count > 0
 
     def _dense_step(self, logits, hidden, step, mask, rows):
         ids = (
@@ -329,6 +392,16 @@ class TrainingObjective:
                 "loss_total": total_loss.new_ones(()),
             }
         )
+        if self.supervision_total is not None:
+            counts["supervision_total"] = self.supervision_total
+        if self.position_losses is not None:
+            for step, (value, total) in enumerate(self.position_losses):
+                counts[f"position_{step}_loss_sum"] = value
+                counts[f"position_{step}_loss_total"] = total
+            # Weight each supervised position equally, regardless of token count.
+            mean_sum, mean_total = self.position_losses.sum(dim=0)
+            counts["mean_position_loss_sum"] = mean_sum
+            counts["mean_position_loss_total"] = mean_total
         if self.metrics is not None and (
             self.candidate_loss is not None or self.loop_hs is not None
         ):
