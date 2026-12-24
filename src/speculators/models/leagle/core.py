@@ -1258,6 +1258,21 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
         verifier_config._attn_implementation = kwargs.get(  # noqa: SLF001
             "draft_attn_impl", "simple_flex_attention"
         )
+        candidate_head = kwargs.get("candidate_head", True)
+        rerank = kwargs.get("candidate_rerank", not candidate_head)
+        rank = kwargs.get("candidate_head_rank")
+        top_k = kwargs.get("candidate_head_top_k", 128)
+        if candidate_head and not rerank:
+            if rank is None:
+                rank = max(1, verifier_config.hidden_size // 8)
+            # The main head scores the full vocabulary. Keep the unused retrieval
+            # setting valid even for small draft vocabularies.
+            top_k = min(top_k, kwargs["draft_vocab_size"])
+            logger.info(
+                "LEAGLE SlimSpec main head: hidden_size=%d, rank=%d",
+                verifier_config.hidden_size,
+                rank,
+            )
         config = LEagleSpeculatorConfig(
             transformer_layer_config=verifier_config,
             draft_vocab_size=kwargs["draft_vocab_size"],
@@ -1269,10 +1284,10 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
             independent_decoders=independent,
             independent_fusion=kwargs.get("independent_fusion", False),
             independent_heads=kwargs.get("independent_heads", False),
-            candidate_head=kwargs.get("candidate_head", False),
-            candidate_rerank=kwargs.get("candidate_rerank", True),
-            candidate_head_rank=kwargs.get("candidate_head_rank", 256),
-            candidate_head_top_k=kwargs.get("candidate_head_top_k", 128),
+            candidate_head=candidate_head,
+            candidate_rerank=rerank,
+            candidate_head_rank=rank if rank is not None else 256,
+            candidate_head_top_k=top_k,
             candidate_head_loss_weight=kwargs.get("candidate_head_loss_weight", 1.0),
             candidate_head_chunk_size=kwargs.get("candidate_head_chunk_size", 32),
             speculators_config=SpeculatorsConfig.greedy_for_verifier(

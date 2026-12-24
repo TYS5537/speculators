@@ -11,35 +11,59 @@ NUM_LOOPS="${NUM_LOOPS:-1}"
 LOOP_MODE="${LOOP_MODE:-full}"      # full, attn or ffn
 TTT_STEPS="${TTT_STEPS:-}"          # New draft: 7. Existing draft: inherit.
 LEAGLE_BLOCK_SIZE="${LEAGLE_BLOCK_SIZE:-}"  # Tokens per decoder call. Blank inherits, 1 is token AR.
-MAX_ANCHORS="${MAX_ANCHORS:-}"      # New run: 512. Resume: inherit. 0: all.
+RESUME="${RESUME:-0}"
+if [[ "$RESUME" == 0 ]]; then
+    MAX_ANCHORS="${MAX_ANCHORS:-3072}"  # 0 uses all anchors. Resume inherits the saved value.
+fi
 EPOCHS="${EPOCHS:-5}"
 SEQ_LENGTH="${SEQ_LENGTH:-3072}"
 LR="${LR:-6e-4}"
 DEFAULT_LOSS_FN='{"ce": 0.1, "tv": 0.9}'
 TARGET_LAYER_IDS=(1 9 17 25 33)
 DRAFT_VOCAB_SIZE="${DRAFT_VOCAB_SIZE:-151936}"
-CANDIDATE_HEAD="${CANDIDATE_HEAD:-0}"
-CANDIDATE_HEAD_ONLY="${CANDIDATE_HEAD_ONLY:-0}"
-CANDIDATE_RERANK="${CANDIDATE_RERANK:-1}"
-CANDIDATE_HEAD_INIT="${CANDIDATE_HEAD_INIT:-svd}"
+
+# Fresh LEAGLE drafts use the SlimSpec main output head.
+head_settings=(
+    CANDIDATE_HEAD=1
+    CANDIDATE_RERANK=0
+    CANDIDATE_HEAD_RANK=""    # Blank uses hidden size / 8 (320 for Qwen3-4B).
+    CANDIDATE_TOP_K=128
+    CANDIDATE_HEAD_LOSS_WEIGHT=1.0
+    CANDIDATE_HEAD_CHUNK_SIZE=32
+)
+candidate_settings=(
+    CANDIDATE_HEAD_ONLY=0
+    CANDIDATE_HEAD_INIT=svd
+)
 
 # Devices, execution and chunk sizes. Blank replay settings inherit the run policy.
 TRAIN_NPUS="${TRAIN_NPUS:-2,3,4,5,6,7}"
+NUM_WORKERS="${NUM_WORKERS:-16}"
+PREFETCH_FACTOR="${PREFETCH_FACTOR:-4}"
 VLLM_ENDPOINT="http://127.0.0.1:${VLLM_PORT:-8003}/v1"
 FSDP_SHARD="${FSDP_SHARD:-0}"
 ACTIVATION_CHECKPOINTING="${ACTIVATION_CHECKPOINTING:-0}"
 LEAGLE_SAFE_OPTIMIZATIONS="${LEAGLE_SAFE_OPTIMIZATIONS:-1}"
 LEAGLE_NUMERICAL_OPTIMIZATIONS="${LEAGLE_NUMERICAL_OPTIMIZATIONS:-1}"
-LEAGLE_ATTN_CHUNK_SIZE="${LEAGLE_ATTN_CHUNK_SIZE:-2048}"
-LEAGLE_LOSS_CHUNK_SIZE="${LEAGLE_LOSS_CHUNK_SIZE:-2048}"
+LEAGLE_ATTN_CHUNK_SIZE="${LEAGLE_ATTN_CHUNK_SIZE:-4096}"
+LEAGLE_LOSS_CHUNK_SIZE="${LEAGLE_LOSS_CHUNK_SIZE:-4096}"
 LEAGLE_CHECKPOINT_ATTN_CHUNKS="${LEAGLE_CHECKPOINT_ATTN_CHUNKS:-}"
 LEAGLE_CHECKPOINT_LOSS_CHUNKS="${LEAGLE_CHECKPOINT_LOSS_CHUNKS:-}"
-LEAGLE_ATTENTION_MASK_CACHE_MB="${LEAGLE_ATTENTION_MASK_CACHE_MB:-2048}"
+LEAGLE_ATTENTION_MASK_CACHE_MB="${LEAGLE_ATTENTION_MASK_CACHE_MB:-4096}"
 LEAGLE_TEACHER_CACHE_MB="${LEAGLE_TEACHER_CACHE_MB:-4096}"
+LEAGLE_ASCEND_VECTOR_LOSS="${LEAGLE_ASCEND_VECTOR_LOSS:-0}"
 LEAGLE_LOOP_HS_LOSS="${LEAGLE_LOOP_HS_LOSS:-0}"
 LOG_FREQ="${LOG_FREQ:-10}"
-RESUME="${RESUME:-0}"
 DRY_RUN="${DRY_RUN:-0}"
+
+# Existing drafts inherit their head. Environment overrides take precedence.
+if [[ "$RESUME" == 0 && -z "$DRAFT_MODEL" ]]; then
+    candidate_settings+=("${head_settings[@]}")
+fi
+for entry in "${candidate_settings[@]}"; do
+    key=${entry%%=*}
+    if [[ -z "${!key:-}" ]]; then declare "$entry"; fi
+done
 
 fail() {
     echo "$*" >&2
@@ -70,8 +94,11 @@ if [[ -n "${SPECZIP_CACHE:-}" ]]; then
 fi
 TOKEN_FREQ_PATH="$DATA_PATH/token_freq.pt"
 
-for setting in FSDP_SHARD ACTIVATION_CHECKPOINTING RESUME DRY_RUN CANDIDATE_HEAD CANDIDATE_RERANK CANDIDATE_HEAD_ONLY; do
+for setting in FSDP_SHARD ACTIVATION_CHECKPOINTING RESUME DRY_RUN CANDIDATE_HEAD_ONLY LEAGLE_ASCEND_VECTOR_LOSS; do
     [[ "${!setting}" == 0 || "${!setting}" == 1 ]] || fail "$setting must be 0 or 1."
+done
+for setting in CANDIDATE_HEAD CANDIDATE_RERANK; do
+    [[ "${!setting:-}" =~ ^[01]?$ ]] || fail "$setting must be 0 or 1."
 done
 if [[ "$RESUME" == 0 ]]; then
     [[ -z "$TTT_STEPS" || "$TTT_STEPS" =~ ^[1-9][0-9]*$ ]] || fail 'TTT_STEPS must be a positive integer.'
@@ -82,9 +109,10 @@ if [[ "$RESUME" == 0 ]]; then
             fail "DRAFT_MODEL must contain a LEAGLE config.json and trained model weights: $DRAFT_MODEL"
     fi
     if [[ "$CANDIDATE_HEAD_ONLY" == 1 ]]; then
-        [[ -n "$DRAFT_MODEL" && "$CANDIDATE_RERANK" == 1 ]] ||
+        [[ -n "$DRAFT_MODEL" && "${CANDIDATE_RERANK:-}" != 0 ]] ||
             fail 'Candidate-only training requires DRAFT_MODEL and CANDIDATE_RERANK=1.'
         CANDIDATE_HEAD=1
+        CANDIDATE_RERANK=1
     fi
 fi
 [[ "$LOG_FREQ" =~ ^[1-9][0-9]*$ ]] || fail 'LOG_FREQ must be a positive integer.'
@@ -153,6 +181,7 @@ else
         --log-dir "$OUTPUT_DIR/tensorboard" --run-name "$RUN_NAME" --no-resume-from-checkpoint --checkpoint-freq 1
         --seed "${SEED:-42}" --epochs "$EPOCHS" --logger "${LOGGER:-tensorboard}" --log-freq "$LOG_FREQ"
         --total-seq-len "$SEQ_LENGTH" --train-data-ratio "${TRAIN_DATA_RATIO:-0.9}"
+        --num-workers "$NUM_WORKERS" --prefetch-factor "$PREFETCH_FACTOR"
         --hidden-states-dtype bfloat16 --noise-std "${NOISE_STD:-0.05}"
         --speculator-type leagle --draft-attn-impl sdpa --ttt-step-loss-decay "${TTT_STEP_LOSS_DECAY:-1.0}"
         --loss-fn "${LOSS_FN:-$DEFAULT_LOSS_FN}"
@@ -171,15 +200,18 @@ else
             --target-layer-ids "${TARGET_LAYER_IDS[@]}" --full-attention-indices "${FULL_ATTENTION_INDICES[@]}"
             --no-norm-before-fc --norm-output --no-embed-requires-grad)
     fi
-    if [[ "$CANDIDATE_HEAD" == 1 ]]; then
-        TRAIN_ARGS+=(--candidate-head --candidate-head-rank "${CANDIDATE_HEAD_RANK:-256}"
-            --candidate-head-top-k "${CANDIDATE_TOP_K:-128}" --candidate-head-loss-weight "${CANDIDATE_HEAD_LOSS_WEIGHT:-1.0}"
-            --candidate-head-chunk-size "${CANDIDATE_HEAD_CHUNK_SIZE:-32}")
-        if [[ "$CANDIDATE_RERANK" == 1 ]]; then
-            TRAIN_ARGS+=(--candidate-rerank)
-        else
-            TRAIN_ARGS+=(--no-candidate-rerank)
-        fi
+    if [[ "${CANDIDATE_HEAD:-}" == 0 ]]; then
+        TRAIN_ARGS+=(--no-candidate-head)
+    else
+        if [[ "${CANDIDATE_HEAD:-}" == 1 ]]; then TRAIN_ARGS+=(--candidate-head); fi
+        case "${CANDIDATE_RERANK:-}" in
+            1) TRAIN_ARGS+=(--candidate-rerank) ;;
+            0) TRAIN_ARGS+=(--no-candidate-rerank) ;;
+        esac
+        if [[ -n "${CANDIDATE_HEAD_RANK:-}" ]]; then TRAIN_ARGS+=(--candidate-head-rank "$CANDIDATE_HEAD_RANK"); fi
+        if [[ -n "${CANDIDATE_TOP_K:-}" ]]; then TRAIN_ARGS+=(--candidate-head-top-k "$CANDIDATE_TOP_K"); fi
+        if [[ -n "${CANDIDATE_HEAD_LOSS_WEIGHT:-}" ]]; then TRAIN_ARGS+=(--candidate-head-loss-weight "$CANDIDATE_HEAD_LOSS_WEIGHT"); fi
+        if [[ -n "${CANDIDATE_HEAD_CHUNK_SIZE:-}" ]]; then TRAIN_ARGS+=(--candidate-head-chunk-size "$CANDIDATE_HEAD_CHUNK_SIZE"); fi
     fi
     if [[ "$FSDP_SHARD" == 1 ]]; then TRAIN_ARGS+=(--fsdp-shard); fi
     if [[ "$ACTIVATION_CHECKPOINTING" == 1 ]]; then TRAIN_ARGS+=(--activation-checkpointing); fi
@@ -188,7 +220,7 @@ fi
 # An explicit block width must match the saved architecture on resume.
 if [[ -n "$LEAGLE_BLOCK_SIZE" ]]; then TRAIN_ARGS+=(--leagle-block-size "$LEAGLE_BLOCK_SIZE"); fi
 # Runtime overrides also apply on resume.
-if [[ "$RESUME" == 0 || -n "$MAX_ANCHORS" ]]; then TRAIN_ARGS+=(--max-anchors "${MAX_ANCHORS:-512}"); fi
+if [[ -n "${MAX_ANCHORS:-}" ]]; then TRAIN_ARGS+=(--max-anchors "$MAX_ANCHORS"); fi
 if [[ -n "${PROFILE_FREQ:-}" ]]; then TRAIN_ARGS+=(--profile-freq "$PROFILE_FREQ"); fi
 for setting in LEAGLE_LOOP_HS_LOSS LEAGLE_SAFE_OPTIMIZATIONS LEAGLE_NUMERICAL_OPTIMIZATIONS \
     LEAGLE_CHECKPOINT_ATTN_CHUNKS LEAGLE_CHECKPOINT_LOSS_CHUNKS \
@@ -218,7 +250,7 @@ for setting in LEAGLE_LOSS_CHUNK_SIZE LEAGLE_ATTN_CHUNK_SIZE LEAGLE_TEACHER_CACH
 done
 TRAIN_ARGS+=(--leagle-loop-hs-loss-weight "${LEAGLE_LOOP_HS_LOSS_WEIGHT:-0.1}")
 
-CMD=(env ASCEND_RT_VISIBLE_DEVICES="$TRAIN_NPUS"
+CMD=(env ASCEND_RT_VISIBLE_DEVICES="$TRAIN_NPUS" LEAGLE_ASCEND_VECTOR_LOSS="$LEAGLE_ASCEND_VECTOR_LOSS"
     PYTHONPATH="$REPO_ROOT/src:$REPO_ROOT/hs_connectors/src:$REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}"
     "${PYTHON:-python}" -m torch.distributed.run --standalone --nproc_per_node "${#TRAIN_DEVICES[@]}"
     -m speculators.train "${TRAIN_ARGS[@]}")

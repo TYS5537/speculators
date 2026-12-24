@@ -33,14 +33,18 @@ def test_independent_options(parse):
         ["--ttt-steps", "2"],
         ["--leagle-block-size", "2"],
         ["--leagle-loop-hs-loss"],
-        ["--candidate-head"],
-        ["--independent-heads"],
-        ["--independent-heads", "--candidate-head"],
+        ["--candidate-rerank"],
+        ["--independent-heads", "--no-candidate-head"],
+        ["--independent-heads", "--candidate-rerank"],
         ["--candidate-head-only", "--from-pretrained", "model"],
     ):
         with pytest.raises(SystemExit):
             parse([*args, *flags])
-    parse([*args, "--candidate-head", "--no-candidate-rerank"])
+    parsed = parse([*args, "--independent-heads"])
+    draft = getattr(parsed, "draft", parsed)
+    assert draft.independent_heads
+    assert draft.candidate_head
+    assert not draft.candidate_rerank
     low_rank = ["--independent-heads", "--candidate-head", "--no-candidate-rerank"]
     with pytest.raises(SystemExit):
         parse(

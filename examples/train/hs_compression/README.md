@@ -44,8 +44,10 @@ LEAGLE 单阶段训练直接编辑 [train_leagle.sh](train_leagle.sh)，逐步�
 | 每个打包序列的起点上限 | `MAX_ANCHORS=3072`，只选择有监督且非填充的位置 |
 | 注意力和损失分块 | `LEAGLE_ATTN_CHUNK_SIZE=4096`，`LEAGLE_LOSS_CHUNK_SIZE=4096` |
 | 每卡缓存预算 | `LEAGLE_ATTENTION_MASK_CACHE_MB=4096`，`LEAGLE_TEACHER_CACHE_MB=4096`，单位为 MiB |
-| 低秩主输出头 | `CANDIDATE_HEAD=1`，`CANDIDATE_RERANK=0`，`CANDIDATE_HEAD_RANK=320` |
+| SlimSpec 低秩主输出头 | `CANDIDATE_HEAD=1`，`CANDIDATE_RERANK=0`，`CANDIDATE_HEAD_RANK` 留空自动计算 |
 | Ascend C 融合损失 | `LEAGLE_ASCEND_VECTOR_LOSS=0`，每次启动和续训均默认关闭 |
+
+新建 LEAGLE 时，训练器按 `max(1, hidden_size // 8)` 确定秩。Qwen3-4B 的隐藏维度为 2560，默认秩为 320。设置 `CANDIDATE_HEAD_RANK=192` 可手动覆盖。加载已有权重或续训时沿用原输出头和秩。设置 `CANDIDATE_HEAD=0` 可使用冻结的稠密头。共享 Decoder 时，设置 `CANDIDATE_RERANK=1` 可训练辅助候选头。
 
 压缩参数、优化开关示例及断点续训见 [HS 压缩指南](../../../docs/user_guide/hs_compression.md)。
 

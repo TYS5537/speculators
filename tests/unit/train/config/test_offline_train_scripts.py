@@ -117,7 +117,8 @@ def test_offline_defaults_match_training_recipe(method):
         assert flat["max_anchors"] == 3072
         assert flat["candidate_head"]
         assert not flat["candidate_rerank"]
-        assert flat["candidate_head_rank"] == 320
+        assert "--candidate-head-rank" not in command
+        assert flat["candidate_head_rank"] is None  # Derived from the decoder width.
         assert not flat["leagle_stream_main_loss"]  # Requires a frozen output head.
         changed -= LEAGLE_MEMORY_SETTINGS | {
             "max_anchors",
@@ -311,7 +312,7 @@ def test_ttt_edited_defaults_reach_every_stage(tmp_path):
         ("PREFETCH_FACTOR", "4", "2"),
         ("SEQ_LENGTH", "auto", "6144"),
         ("LEAGLE_LOSS_CHUNK_SIZE", "4096", "2048"),
-        ("CANDIDATE_HEAD_RANK", "320", "192"),
+        ("CANDIDATE_HEAD_RANK", '""', "192"),
         ("LR", "6e-4", "3e-4"),
     ]:
         assert source.count(f"    {key}={original}") == 1
@@ -388,6 +389,7 @@ def test_ttt_head_layout_defaults(tmp_path, settings, layout):
     commands = list(_ttt_commands(cwd=tmp_path, **settings))
     assert len(commands) == 7
     for args in commands:
+        assert "--candidate-head-rank" not in args
         draft = TrainConfig.resolve(args).draft
         assert (
             draft.independent_decoders,

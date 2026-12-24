@@ -202,7 +202,8 @@ DRY_RUN=1 LEAGLE_SAFE_OPTIMIZATIONS="" LEAGLE_NUMERICAL_OPTIMIZATIONS="" \
     bash examples/train/hs_compression/train_leagle.sh
 ```
 
-- 从头训练默认使用 Rank 320 低秩主输出头，`CANDIDATE_HEAD=1`、`CANDIDATE_RERANK=0`、`CANDIDATE_HEAD_RANK=320`。要从头训练普通输出头可设 `CANDIDATE_HEAD=0`。每个打包序列最多选取 `MAX_ANCHORS=3072` 个受监督的起点。
+- 从头训练默认使用 SlimSpec 风格的低秩主输出头，`CANDIDATE_HEAD=1`、`CANDIDATE_RERANK=0`。`CANDIDATE_HEAD_RANK` 留空时，训练器按 `max(1, hidden_size // 8)` 计算秩。Qwen3-4B 的隐藏维度为 2560，默认秩为 320。可用 `CANDIDATE_HEAD_RANK=192` 手动指定。加载已有权重或续训时沿用原输出头和秩。
+- 用 `CANDIDATE_HEAD=0` 切换到冻结的稠密头。共享 Decoder 模式下，设 `CANDIDATE_RERANK=1` 可训练辅助候选头。每个打包序列最多选取 `MAX_ANCHORS=3072` 个受监督的起点。
 - 注意力和损失分块大小均为 4096。注意力掩码和 Teacher 缓存的预算各为 4096 MiB。`FSDP_SHARD` 和 `ACTIVATION_CHECKPOINTING` 默认关闭。注意力和损失分块重计算由 `LEAGLE_CHECKPOINT_ATTN_CHUNKS`、`LEAGLE_CHECKPOINT_LOSS_CHUNKS` 独立控制。可用 `PROFILE_FREQ=20` 每 20 步同步采样计时，默认关闭。
 - 续训时不传优化参数即可继承 `run.yaml`。可以显式覆盖总开关、分块策略和缓存大小。空字符串不会清除已保存的总开关。最终生效的配置可在 `checkpoints/run.yaml` 中查看。
 

@@ -1,12 +1,14 @@
 """New-run candidate knobs reach construction, checkpoints and both CLI parsers."""
 
 import copy
+import json
 from types import SimpleNamespace
 
 import pytest
 import torch
 
 from speculators.models.leagle import LEagleDraftModel
+from speculators.train import cli
 from speculators.train.config import TrainConfig
 from speculators.train.legacy_cli import parse_train_args
 from speculators.train.model_config import plan_pretrained_config_overrides
@@ -28,6 +30,77 @@ FLAGS = [
     "--candidate-head-chunk-size",
     "2",
 ]
+
+
+@pytest.mark.parametrize("parse", [TrainConfig.resolve, parse_train_args])
+def test_slimspec_default_is_specific_to_new_leagle_drafts(parse):
+    def draft(*extra):
+        parsed = parse([*FLAGS[:4], *extra])
+        return getattr(parsed, "draft", parsed)
+
+    default = draft()
+    assert default.candidate_head
+    assert not default.candidate_rerank
+    assert default.candidate_head_rank is None
+    assert not draft("--no-candidate-head").candidate_head
+    assert not draft("--from-pretrained", "old-draft").candidate_head
+    assert not draft("--speculator-type", "dspark").candidate_head
+    auxiliary = draft("--candidate-rerank")
+    assert auxiliary.candidate_head
+    assert auxiliary.candidate_rerank
+    assert auxiliary.candidate_head_rank == 256
+
+
+@pytest.mark.parametrize(
+    ("width", "override", "expected"),
+    [(2560, None, 320), (4096, None, 512), (2560, 192, 192)],
+)
+def test_slimspec_rank_uses_decoder_width(monkeypatch, width, override, expected):
+    seed = make_model()
+    decoder = copy.deepcopy(seed.config.transformer_layer_config)
+    decoder.hidden_size = width
+    decoder.vocab_size = 1024
+    monkeypatch.setattr(
+        "speculators.models.leagle.core.resolve_target_layer_ids",
+        lambda *args, **kwargs: [0, 1],
+    )
+    monkeypatch.setattr(
+        "speculators.config.VerifierConfig.from_pretrained",
+        lambda *args, **kwargs: seed.config.speculators_config.verifier,
+    )
+    monkeypatch.setattr(LEagleDraftModel, "load_verifier_weights", lambda _: None)
+    flags = ["--candidate-head-rank", str(override)] if override else []
+    options = TrainConfig.resolve([*FLAGS[:4], *flags]).flatten()
+    options["draft_vocab_size"] = decoder.vocab_size
+    with torch.device("meta"):
+        model = LEagleDraftModel.from_training_args(verifier_config=decoder, **options)
+    assert model.low_rank_main
+    assert model.config.candidate_head_rank == expected
+    assert model.candidate_head.down_proj.weight.shape == (expected, width)
+    assert model.candidate_head.up_proj.weight.shape == (decoder.vocab_size, expected)
+
+
+@pytest.mark.parametrize(
+    "saved", [{}, {"candidate_head": True, "candidate_head_rank": 64}]
+)
+def test_resume_without_pretrained_inherits_legacy_head(tmp_path, saved):
+    (tmp_path / "config.json").write_text(json.dumps(saved))
+    cfg = TrainConfig.resolve(FLAGS[:4])
+    cli._resolve_checkpoint_rollout(cfg, resume_checkpoint=tmp_path)
+    assert cfg.draft.candidate_head == saved.get("candidate_head", False)
+    assert cfg.draft.candidate_rerank
+    assert cfg.draft.candidate_head_rank == saved.get("candidate_head_rank", 256)
+
+
+@pytest.mark.parametrize("flag", ["--no-candidate-head", "--candidate-rerank"])
+def test_flat_config_retains_explicit_head_mode(tmp_path, flag):
+    config = TrainConfig.resolve([*FLAGS[:4], flag])
+    rebuilt = TrainConfig.from_flat(config.flatten())
+    path = tmp_path / "run.yaml"
+    path.write_text(rebuilt.dump_yaml(), encoding="utf-8")
+    restored = TrainConfig.resolve(["--config", str(path)])
+    assert restored.speculator_type == "leagle"
+    assert restored.draft == config.draft
 
 
 @pytest.mark.parametrize("rerank", [True, False])

@@ -15,6 +15,15 @@ TRAIN_NPUS="${TRAIN_NPUS:-0,1,2,3,4,5,6,7}"
 EPOCHS="${EPOCHS:-5}"
 LR="${LR:-6e-4}"
 SEED="${SEED:-42}"
+# SlimSpec defaults for new drafts. Existing weights keep their saved layout.
+head_settings=(
+    CANDIDATE_HEAD=1
+    CANDIDATE_RERANK=0
+    CANDIDATE_HEAD_RANK=""  # hidden_size // 8 (320 for Qwen3-4B)
+    CANDIDATE_TOP_K=128
+    CANDIDATE_HEAD_LOSS_WEIGHT=1.0
+    CANDIDATE_HEAD_CHUNK_SIZE=32
+)
 NOISE_STD="${NOISE_STD:-0.05}"
 MAX_ANCHORS="${MAX_ANCHORS:-3072}"
 NUM_WORKERS="${NUM_WORKERS:-16}"
@@ -95,12 +104,10 @@ LEAGLE_DDP_BATCHED_GRAD_COPY="${LEAGLE_DDP_BATCHED_GRAD_COPY:-}"
 
 # Keep a trained draft's output head and rank unless explicitly specified.
 if [[ "$RESUME" == 0 && -z "$DRAFT_MODEL" ]]; then
-    CANDIDATE_HEAD="${CANDIDATE_HEAD:-1}"
-    CANDIDATE_RERANK="${CANDIDATE_RERANK:-0}"
-    CANDIDATE_HEAD_RANK="${CANDIDATE_HEAD_RANK:-320}"
-    CANDIDATE_TOP_K="${CANDIDATE_TOP_K:-128}"
-    CANDIDATE_HEAD_LOSS_WEIGHT="${CANDIDATE_HEAD_LOSS_WEIGHT:-1.0}"
-    CANDIDATE_HEAD_CHUNK_SIZE="${CANDIDATE_HEAD_CHUNK_SIZE:-32}"
+    for entry in "${head_settings[@]}"; do
+        key=${entry%%=*}
+        if [[ -z "${!key:-}" ]]; then declare "$entry"; fi
+    done
     if [[ "$INDEPENDENT_FUSION" == 1 && "$CANDIDATE_HEAD" == 1 && "$CANDIDATE_RERANK" == 0 ]]; then
         INDEPENDENT_HEADS="${INDEPENDENT_HEADS:-1}"
     fi

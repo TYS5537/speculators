@@ -51,6 +51,7 @@ def test_optimization_defaults_are_off_and_flags_roundtrip(tmp_path):
         assert {name: actual[name] for name in expected} == expected
     assert {name: signature.parameters[name].default for name in expected} == expected
     flags = [
+        "--no-candidate-head",
         "--activation-checkpointing",
         *("--" + name.replace("_", "-") for name in NAMES),
     ]

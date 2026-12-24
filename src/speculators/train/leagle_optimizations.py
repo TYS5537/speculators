@@ -39,6 +39,11 @@ _CANDIDATE_OPTIONS = (
     "leagle_candidate_grad_addmm",
     "leagle_align_candidate_chunks",
 )
+_DISABLED_FOR_LOW_RANK_MAIN = (
+    *_CANDIDATE_OPTIONS,
+    "leagle_candidate_backward_recompute",
+    "leagle_stream_main_loss",
+)
 _CHUNKED_OPTIONS = (
     "leagle_chunked_loss",
     "leagle_masked_head",
@@ -148,10 +153,13 @@ def resolve_optimization_groups(options: Mapping[str, object]) -> dict[str, obje
             updates["leagle_ddp_bucket_cap_mb"] = None
     if low_rank_main:
         # The main head uses ordinary autograd for both trainable factors.
-        updates.update(dict.fromkeys(_CANDIDATE_OPTIONS, False))
+        # With no numerical group keep already-disabled defaults out of run.yaml.
         updates.update(
-            leagle_candidate_backward_recompute=False,
-            leagle_stream_main_loss=False,
+            {
+                key: False
+                for key in _DISABLED_FOR_LOW_RANK_MAIN
+                if numerical is not None or options.get(key)
+            }
         )
 
     effective = {**options, **updates}

@@ -21,6 +21,7 @@ from speculators.train.leagle_optimizations import (
 from speculators.train.model_config import (
     DECODER_SHAPING_FLAGS,
     PRETRAINED_MODEL_CONFIG_FLAGS,
+    apply_leagle_head_defaults,
     validate_draft_init_args,
     validate_leagle_training_options,
 )
@@ -223,6 +224,7 @@ def _apply_training_defaults(args: argparse.Namespace, provided: set[str]) -> No
 
 def _apply_leagle_defaults(args: argparse.Namespace, provided: set[str]) -> None:
     if args.speculator_type == "leagle":
+        apply_leagle_head_defaults(args, provided)
         if "ttt_steps" not in provided:
             args.ttt_steps = 1 if args.independent_decoders else 7
         if "max_anchors" not in provided:
@@ -242,15 +244,11 @@ def _validate_leagle_args(parser, args) -> None:
         )
     except ValueError as exc:
         parser.error(str(exc))
-    if (
-        min(
-            args.candidate_head_rank,
-            args.candidate_head_top_k,
-            args.candidate_head_chunk_size,
-            args.candidate_head_train_stride,
-        )
-        < 1
-    ):
+    if (args.candidate_head_rank is not None and args.candidate_head_rank < 1) or min(
+        args.candidate_head_top_k,
+        args.candidate_head_chunk_size,
+        args.candidate_head_train_stride,
+    ) < 1:
         parser.error(
             "Candidate head rank, top-k, chunk-size and train-stride must be positive"
         )
@@ -327,7 +325,7 @@ def finalize_train_args(
         "num_layers",
     }
     dspark_provided = explicitly_provided_dests(parser, dspark_default_dests, argv=argv)
-    _apply_training_defaults(args, dspark_provided)
+    _apply_training_defaults(args, dspark_provided | args._provided_model_config_dests)  # noqa: SLF001
 
     provided = explicitly_provided_dests(parser, DECODER_SHAPING_FLAGS, argv=argv)
     _validate_training_args(parser, args, provided)
