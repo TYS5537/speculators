@@ -7,6 +7,7 @@ MODEL="${MODEL:-../../Qwen3-4B}"
 DATA_PATH="${DATA_PATH:-../../datasets/open_perfectblend_qwen3_4b_700k}"
 DRAFT_MODEL="${DRAFT_MODEL:-}"      # Set to warm-start from a saved draft.
 NUM_LAYERS="${NUM_LAYERS:-1}"
+SLIDING_WINDOW="${SLIDING_WINDOW:-0}"  # New drafts: 0 = full attention, positive = window in tokens.
 NUM_LOOPS="${NUM_LOOPS:-1}"
 LOOP_MODE="${LOOP_MODE:-full}"      # full, attn or ffn
 TTT_STEPS="${TTT_STEPS:-}"          # New draft: 7. Existing draft: inherit.
@@ -69,6 +70,10 @@ fail() {
     echo "$*" >&2
     exit 2
 }
+[[ "$SLIDING_WINDOW" =~ ^(0|[1-9][0-9]*)$ ]] || fail 'SLIDING_WINDOW must be 0 or a positive integer.'
+if [[ "$SLIDING_WINDOW" != 0 && ( "$RESUME" == 1 || -n "$DRAFT_MODEL" ) ]]; then
+    echo 'Ignoring SLIDING_WINDOW for an existing draft. Using saved attention settings.' >&2
+fi
 [[ "${LEAGLE_LATENT_ROLLOUT:-0}" == 0 ]] ||
     fail 'LEAGLE_LATENT_ROLLOUT was removed. Unset it to train an autoregressive draft.'
 case "$LOOP_MODE" in
@@ -184,12 +189,16 @@ else
             TRAIN_ARGS+=(--candidate-head-only --candidate-head-init "$CANDIDATE_HEAD_INIT")
         fi
     else
-        FULL_ATTENTION_INDICES=()
-        for ((i=0; i<NUM_LAYERS; i++)); do FULL_ATTENTION_INDICES+=("$i"); done
         TRAIN_ARGS+=(--num-layers "$NUM_LAYERS" --num-loops "$NUM_LOOPS" --loop-mode "$LOOP_MODE"
             --draft-arch qwen3 --draft-vocab-size "$DRAFT_VOCAB_SIZE" --token-freq-path "$TOKEN_FREQ_PATH"
-            --target-layer-ids "${TARGET_LAYER_IDS[@]}" --full-attention-indices "${FULL_ATTENTION_INDICES[@]}"
+            --target-layer-ids "${TARGET_LAYER_IDS[@]}"
             --no-norm-before-fc --norm-output --no-embed-requires-grad)
+        if [[ "$SLIDING_WINDOW" == 0 ]]; then
+            TRAIN_ARGS+=(--full-attention-indices)
+            for ((i=0; i<NUM_LAYERS; i++)); do TRAIN_ARGS+=("$i"); done
+        else
+            TRAIN_ARGS+=(--sliding-window "$SLIDING_WINDOW")
+        fi
     fi
     if [[ "${CANDIDATE_HEAD:-}" == 0 ]]; then
         TRAIN_ARGS+=(--no-candidate-head)

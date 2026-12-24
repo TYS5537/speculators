@@ -112,6 +112,14 @@ The Qwen3-4B LEAGLE launcher defaults to `MAX_ANCHORS=3072`, `NUM_WORKERS=16` an
 
 Set `MAX_ANCHORS=0` to use every eligible position for training and validation. When invoked directly, the LEAGLE training CLI defaults `--max-anchors` to `0`. The YAML field is `train.data.max_anchors`. The launcher inherits the saved setting on resume unless `MAX_ANCHORS` is explicitly set.
 
+For new LEAGLE drafts, the Qwen3-4B training script uses full attention by default (`SLIDING_WINDOW=0`). Set a positive window in tokens to enable sliding window attention (SWA) on every draft layer. The target model and TTT step count stay unchanged. This example uses a 2048-token window and requires the target service to be running.
+
+```bash
+SLIDING_WINDOW=2048 OUTPUT_DIR=./output/leagle_swa2048 bash examples/train/leagle_qwen3_4b_700k/train.sh
+```
+
+`RESUME=1` and `DRAFT_MODEL` keep the saved attention settings. Use a new output directory for each experiment. With the training CLI, pass `--sliding-window 2048` and omit `--full-attention-indices` for SWA on all layers.
+
 ### Comparing standard EAGLE-3 and LEAGLE
 
 Each experiment has its own `server.sh` and `train.sh`. Start the target service in one terminal and wait for it to report ready before starting training in another. The service runs in the foreground. The training script starts the trainer in the background with `nohup` and prints its PID and log path. The target service stays up when training exits. Stop it with Ctrl+C in the service terminal.

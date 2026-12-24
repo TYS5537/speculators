@@ -55,6 +55,28 @@ def test_leagle_loader_and_vector_loss_defaults_and_overrides():
         assert (data.num_workers, data.prefetch_factor) == (workers, prefetch)
 
 
+def test_leagle_sliding_window_only_shapes_new_drafts(tmp_path):
+    full = launch_args("leagle", NUM_LAYERS="2", SLIDING_WINDOW="0")
+    assert "--sliding-window" not in full
+    assert TrainConfig.resolve(full).draft.full_attention_indices == [0, 1]
+
+    flags = launch_args("leagle", NUM_LAYERS="2", SLIDING_WINDOW="1024")
+    assert "--full-attention-indices" not in flags
+    cfg = TrainConfig.resolve(flags)
+    assert cfg.draft.sliding_window == 1024
+    assert cfg.draft.full_attention_indices == []
+    assert cfg.loss.ttt_steps == 7
+
+    path = tmp_path / "checkpoints"
+    path.mkdir()
+    (path / "run.yaml").write_text(cfg.dump_yaml(), encoding="utf-8")
+    resume = launch_args("leagle", RESUME="1", OUTPUT_DIR=tmp_path.as_posix())
+    assert TrainConfig.resolve(resume).draft == cfg.draft
+    warm = launch_args("leagle", DRAFT_MODEL="existing", SLIDING_WINDOW="512")
+    for args in (resume, warm):
+        assert {"--sliding-window", "--full-attention-indices"}.isdisjoint(args)
+
+
 def test_leagle_anchor_budget_reloads_or_overrides_saved_recipe(tmp_path):
     config = TrainConfig.resolve(launch_args("leagle", MODEL="model", MAX_ANCHORS="32"))
     assert config.data.max_anchors == 32
