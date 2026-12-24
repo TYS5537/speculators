@@ -66,6 +66,12 @@ def test_fresh_draft_keeps_token_horizon_separate_from_block_width(tmp_path):
     )
     cli.main(cfg)
     config = json.loads((stage / "config.json").read_text(encoding="utf-8"))
+    rank = target.config.hidden_size // 8
+    assert config["candidate_head"]
+    assert not config["candidate_rerank"]
+    assert config["candidate_head_rank"] == rank
+    restored = TrainConfig.resolve(["--config", str(stage / "run.yaml")])
+    assert restored.draft.candidate_head_rank == rank
     assert config["leagle_block_size"] == 3
     assert (
         config["speculators_config"]["proposal_methods"][0]["speculative_tokens"] == 7

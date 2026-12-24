@@ -13,6 +13,7 @@ from speculators.config import SpeculatorModelConfig
 from speculators.model import SpeculatorModel
 from speculators.models.eagle3.data import shift_batch
 from speculators.models.eagle3.rotary_partial import install_partial_neox_rotary
+from speculators.models.leagle.config import LEagleSpeculatorConfig
 from speculators.models.mtp.data import shift_batch_mtp
 from speculators.models.utils import get_verifier_config
 from speculators.proposals import GreedyTokenProposalConfig
@@ -258,6 +259,24 @@ def _resolve_leagle_block_size(
             cfg._provenance["speculator_type"] = "checkpoint"  # noqa: SLF001
 
 
+def _restore_leagle_head(cfg: TrainConfig, checkpoint: Path) -> None:
+    """Older run.yaml files omitted the head settings when using dense defaults."""
+    saved = json.loads((checkpoint / "config.json").read_text(encoding="utf-8"))
+    for name in ("candidate_head", "candidate_rerank", "candidate_head_rank"):
+        value = saved.get(name, LEagleSpeculatorConfig.model_fields[name].default)
+        if cfg.provenance.get(name, "default") != "default":
+            if getattr(cfg.draft, name) != value and (
+                name == "candidate_head" or saved.get("candidate_head", False)
+            ):
+                flag = name.replace("_", "-")
+                raise ValueError(
+                    f"Cannot resume {checkpoint} with a different --{flag}"
+                )
+            continue
+        setattr(cfg.draft, name, value)
+        cfg._provenance[name] = "checkpoint"  # noqa: SLF001
+
+
 def _resolve_checkpoint_rollout(
     cfg: TrainConfig,
     pretrained: SpeculatorModelConfig | None = None,
@@ -277,6 +296,8 @@ def _resolve_checkpoint_rollout(
             resume_checkpoint or SingleGPUCheckpointer(cfg.trainer.save_path).prev_path
         )
     if algorithm == "leagle":
+        if checkpoint is not None and pretrained is None:
+            _restore_leagle_head(cfg, checkpoint)
         _resolve_leagle_block_size(cfg, pretrained, checkpoint)
         return
     name = "correction_logit_feedback"

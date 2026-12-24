@@ -85,6 +85,7 @@ def test_numerical_off_overrides_all_members_and_implicit_dependencies(
             "--leagle-safe-optimizations" if safe else "--no-leagle-safe-optimizations",
             "--no-leagle-numerical-optimizations",
             "--candidate-head" if candidate else "--no-candidate-head",
+            "--candidate-rerank",
         ]
     )
     assert not any(result[name] for name in NUMERICAL_OPTIONS)
@@ -112,6 +113,7 @@ def test_numerical_on_expands_only_existing_capabilities(parse, candidate, safe)
             "--no-leagle-reuse-training-kv",
             "--leagle-safe-optimizations" if safe else "--no-leagle-safe-optimizations",
             "--candidate-head" if candidate else "--no-candidate-head",
+            "--candidate-rerank",
         ]
     )
     assert result["leagle_reuse_training_kv"]
@@ -191,6 +193,7 @@ def test_master_off_during_resume_disables_inherited_members_and_roundtrips(tmp_
             "--fsdp-shard",
             "--activation-checkpointing",
             "--candidate-head",
+            "--candidate-rerank",
             "--leagle-safe-optimizations",
             "--leagle-numerical-optimizations",
         ]
@@ -251,6 +254,7 @@ def test_old_individual_run_can_be_switched_off_without_inherited_dependencies(
         [
             *BASE,
             "--candidate-head",
+            "--candidate-rerank",
             "--activation-checkpointing",
             "--leagle-chunked-loss",
             "--leagle-teacher-cache",
@@ -277,6 +281,8 @@ def test_checkpoint_candidate_capability_is_resolved_before_trainer_kwargs(numer
     config = TrainConfig.resolve(
         [
             *BASE,
+            "--from-pretrained",
+            "draft",
             "--loss-implementation",
             "eager",
             "--leagle-numerical-optimizations"

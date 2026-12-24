@@ -39,6 +39,11 @@ _CANDIDATE_OPTIONS = (
     "leagle_candidate_grad_addmm",
     "leagle_align_candidate_chunks",
 )
+_DISABLED_FOR_LOW_RANK_MAIN = (
+    *_CANDIDATE_OPTIONS,
+    "leagle_candidate_backward_recompute",
+    "leagle_stream_main_loss",
+)
 _CHUNKED_OPTIONS = (
     "leagle_chunked_loss",
     "leagle_masked_head",
@@ -120,7 +125,10 @@ def resolve_optimization_groups(options: Mapping[str, object]) -> dict[str, obje
     Calling again after checkpoint architecture resolution is intentional/idempotent.
     """
     safe, numerical = (options.get(name) for name in GROUP_DEFAULTS)
-    if safe is None and numerical is None:
+    low_rank_main = bool(options.get("candidate_head", False)) and not options.get(
+        "candidate_rerank", True
+    )
+    if safe is None and numerical is None and not low_rank_main:
         return _candidate_only_options(options)
     if any(
         value is not None and not isinstance(value, bool) for value in (safe, numerical)
@@ -130,9 +138,6 @@ def resolve_optimization_groups(options: Mapping[str, object]) -> dict[str, obje
         raise ValueError("LEAGLE optimization groups require --speculator-type leagle")
 
     updates = {}
-    low_rank_main = bool(options.get("candidate_head", False)) and not options.get(
-        "candidate_rerank", True
-    )
     candidate = (
         bool(options.get("candidate_head", False))
         or bool(options.get("candidate_head_only", False))
@@ -148,10 +153,13 @@ def resolve_optimization_groups(options: Mapping[str, object]) -> dict[str, obje
             updates["leagle_ddp_bucket_cap_mb"] = None
     if low_rank_main:
         # The main head uses ordinary autograd for both trainable factors.
-        updates.update(dict.fromkeys(_CANDIDATE_OPTIONS, False))
+        # With no numerical group keep already-disabled defaults out of run.yaml.
         updates.update(
-            leagle_candidate_backward_recompute=False,
-            leagle_stream_main_loss=False,
+            {
+                key: False
+                for key in _DISABLED_FOR_LOW_RANK_MAIN
+                if numerical is not None or options.get(key)
+            }
         )
 
     effective = {**options, **updates}
@@ -201,7 +209,7 @@ def apply_runtime_optimization_groups(config, args, model):
             # from the typed config. Preserve recurrence there too, otherwise
             # a resumed head-only run could request the parser's full/1 defaults.
             names += ["num_loops", "loop_mode"]
-        if getattr(args, "candidate_head_only", False):
+        if getattr(model.config, "candidate_head", False):
             names += [
                 "candidate_head_rank",
                 "candidate_head_top_k",
@@ -209,13 +217,11 @@ def apply_runtime_optimization_groups(config, args, model):
                 "candidate_head_chunk_size",
             ]
         for name in names:
-            value = getattr(model.config, name, name == "candidate_rerank")
+            value = getattr(model.config, name, getattr(config.draft, name))
             architecture_updated |= getattr(config.draft, name) != value
             setattr(args, name, value)
             setattr(config.draft, name, value)
             config._provenance[name] = "checkpoint"  # noqa: SLF001
-    if all(getattr(args, name, None) is None for name in GROUP_DEFAULTS):
-        return architecture_updated
     candidate = bool(getattr(model.config, "candidate_head", False))
     updates = resolve_optimization_groups(
         {
@@ -225,6 +231,7 @@ def apply_runtime_optimization_groups(config, args, model):
         }
     )
     for name, value in updates.items():
+        architecture_updated |= getattr(config.trainer, name) != value
         setattr(args, name, value)
         setattr(config.trainer, name, value)
         config._provenance[name] = "group"  # noqa: SLF001 -- resolved run manifest.

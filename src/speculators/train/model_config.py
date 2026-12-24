@@ -11,6 +11,23 @@ from transformers import PretrainedConfig
 from speculators.models.mmuse.config import MMUSE_OPTION_FIELDS, validate_mmuse_options
 
 
+def apply_leagle_head_defaults(draft, provided: set[str]) -> None:
+    """New LEAGLE drafts train a low-rank main head. Saved drafts own their layout."""
+    if draft.from_pretrained or draft.candidate_head_only:
+        return
+    if "candidate_head" not in provided:
+        draft.candidate_head = True
+    if draft.candidate_head and "candidate_rerank" not in provided:
+        draft.candidate_rerank = False
+    if (
+        draft.candidate_head
+        and not draft.candidate_rerank
+        and "candidate_head_rank" not in provided
+    ):
+        # The decoder width is only known when building the draft.
+        draft.candidate_head_rank = None
+
+
 def validate_leagle_block_size(
     width: int, steps: int | None, *, saved: int | None = None, upgrade: bool = False
 ) -> None:

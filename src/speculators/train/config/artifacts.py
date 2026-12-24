@@ -45,7 +45,10 @@ def dump_yaml(cfg: "TrainConfig") -> str:
     else:
         # A from_flat config carries no layer provenance, so "customized" is
         # defined as "differs from the default-constructed config".
-        baseline = type(cfg)().flatten()
+        # A dense LEAGLE head may match another algorithm's defaults. Compare
+        # against the selected algorithm, while still emitting its name.
+        baseline = type(cfg)(speculator_type=cfg.speculator_type).flatten()
+        baseline["speculator_type"] = type(cfg).model_fields["speculator_type"].default
         baseline["max_anchors"] = default_max_anchors(
             cfg.speculator_type, cfg.training_recipe
         )

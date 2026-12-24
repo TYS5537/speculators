@@ -39,7 +39,10 @@ from speculators.train.leagle_optimizations import (
     validate_cache_dependencies,
     validate_optimization_options,
 )
-from speculators.train.model_config import validate_leagle_training_options
+from speculators.train.model_config import (
+    apply_leagle_head_defaults,
+    validate_leagle_training_options,
+)
 
 # A bool that must render as an argparse ``--x/--no-x`` (``BooleanOptionalAction``)
 # even though it defaults to False. Bools defaulting to True or None get that form
@@ -135,16 +138,22 @@ class DraftArgs(_Group):
     )
     candidate_head: bool = Field(
         default=False,
-        description="LEAGLE: jointly train a low-rank candidate output head.",
+        description="Train a low-rank output head (default for new LEAGLE drafts). "
+        "Use --no-candidate-head for the frozen dense head.",
         json_schema_extra=_CLI_BOOL_OPTIONAL,
     )
     candidate_rerank: bool = Field(
         default=True,
-        description="LEAGLE: train auxiliary retrieval for exact rescoring. "
-        "Use --no-candidate-rerank with --candidate-head for a low-rank main loss.",
+        description="LEAGLE: train auxiliary retrieval for exact rescoring "
+        "instead of the default low-rank main head.",
         json_schema_extra=_CLI_BOOL_OPTIONAL,
     )
-    candidate_head_rank: int = Field(default=256, gt=0)
+    candidate_head_rank: int | None = Field(
+        default=256,
+        gt=0,
+        description="SlimSpec rank defaults to decoder hidden_size // 8. "
+        "Auxiliary reranking defaults to 256.",
+    )
     candidate_head_top_k: int = Field(default=128, gt=0)
     candidate_head_loss_weight: float = Field(
         default=1.0,
@@ -1116,6 +1125,7 @@ class TrainConfig(BaseSettings):
         if self.draft.norm_output is None:
             self.draft.norm_output = is_eagle3 or is_leagle
         if is_leagle:
+            apply_leagle_head_defaults(self.draft, self.draft.model_fields_set)
             if "ttt_steps" not in self.loss.model_fields_set:
                 self.loss.ttt_steps = 7
             if self.draft.draft_arch != "qwen3":

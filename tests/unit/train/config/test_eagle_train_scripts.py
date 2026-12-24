@@ -41,6 +41,20 @@ def launch_args(algorithm, **overrides):
     return command[command.index("speculators.train") + 1 :]
 
 
+def test_leagle_loader_and_vector_loss_defaults_and_overrides():
+    custom = {
+        "NUM_WORKERS": "8",
+        "PREFETCH_FACTOR": "2",
+        "LEAGLE_ASCEND_VECTOR_LOSS": "1",
+    }
+    for env, workers, prefetch, vector in (({}, 16, 4, 0), (custom, 8, 2, 1)):
+        command = launch_command("leagle", **env)
+        assert f"LEAGLE_ASCEND_VECTOR_LOSS={vector}" in command
+        flags = command[command.index("speculators.train") + 1 :]
+        data = TrainConfig.resolve(flags).data
+        assert (data.num_workers, data.prefetch_factor) == (workers, prefetch)
+
+
 def test_leagle_anchor_budget_reloads_or_overrides_saved_recipe(tmp_path):
     config = TrainConfig.resolve(launch_args("leagle", MODEL="model", MAX_ANCHORS="32"))
     assert config.data.max_anchors == 32
@@ -91,6 +105,7 @@ def test_leagle_launcher_uses_existing_draft_for_backbone_training(tmp_path):
         "checkpoints",
     )
     assert {"--num-layers", "--draft-vocab-size", "--token-freq-path"}.isdisjoint(flags)
+    assert not any("candidate-" in flag for flag in flags)
 
     checkpoint_dir = tmp_path / "checkpoints"
     checkpoint_dir.mkdir()
@@ -102,6 +117,41 @@ def test_leagle_launcher_uses_existing_draft_for_backbone_training(tmp_path):
     assert resumed.draft.from_pretrained == "ar-draft"
     assert resumed.loss.ttt_steps == 15
     assert resumed.trainer.epochs == 2
+
+
+def test_leagle_slimspec_defaults_and_explicit_dense_head():
+    flags = launch_args("leagle", MODEL="model")
+    assert "--candidate-head" in flags
+    assert "--no-candidate-rerank" in flags
+    assert "--candidate-head-rank" not in flags
+    cfg = TrainConfig.resolve(flags)
+    assert cfg.draft.candidate_head
+    assert not cfg.draft.candidate_rerank
+    assert not cfg.draft.candidate_head_only
+    assert cfg.draft.candidate_head_rank is None
+    assert not cfg.trainer.leagle_stream_main_loss
+
+    dense = launch_args("leagle", MODEL="model", CANDIDATE_HEAD="0")
+    assert "--no-candidate-head" in dense
+    assert not TrainConfig.resolve(dense).draft.candidate_head
+    assert not any(flag.startswith("--candidate-") for flag in dense)
+
+
+def test_leagle_existing_head_overrides_and_candidate_only_mode():
+    flags = launch_args("leagle", DRAFT_MODEL="draft", CANDIDATE_HEAD_RANK="192")
+    assert flags[flags.index("--candidate-head-rank") + 1] == "192"
+    assert {
+        "--candidate-head",
+        "--candidate-rerank",
+        "--no-candidate-rerank",
+    }.isdisjoint(flags)
+    flags = launch_args("leagle", DRAFT_MODEL="draft", CANDIDATE_HEAD_ONLY="1")
+    assert "--candidate-rerank" in flags
+    assert "--candidate-head-rank" not in flags
+    cfg = TrainConfig.resolve(flags)
+    assert cfg.draft.candidate_head_only
+    assert cfg.draft.candidate_rerank
+    assert cfg.draft.candidate_head_rank == 256
 
 
 def probe_leagle_server(tmp_path, **settings):
@@ -259,7 +309,11 @@ def test_eagle_script_ignores_leagle_candidate_environment():
 def test_candidate_training_stride_new_run_resume_and_explicit_override(tmp_path):
     config = TrainConfig.resolve(
         launch_args(
-            "leagle", MODEL="model", CANDIDATE_HEAD="1", CANDIDATE_HEAD_TRAIN_STRIDE="8"
+            "leagle",
+            MODEL="model",
+            CANDIDATE_HEAD="1",
+            CANDIDATE_RERANK="1",
+            CANDIDATE_HEAD_TRAIN_STRIDE="8",
         )
     )
     assert config.draft.candidate_head_train_stride == 8
@@ -286,6 +340,7 @@ def test_leagle_master_script_switches_and_resume(tmp_path):
             "leagle",
             MODEL="model",
             CANDIDATE_HEAD="1",
+            CANDIDATE_RERANK="1",
             LEAGLE_SAFE_OPTIMIZATIONS="1",
             LEAGLE_NUMERICAL_OPTIMIZATIONS="1",
         )
@@ -379,10 +434,10 @@ def test_ddp_script_options_and_resume(tmp_path):
 
 def test_leagle_script_reapplies_optimization_defaults_on_resume(tmp_path):
     sizes = {
-        "LEAGLE_LOSS_CHUNK_SIZE": "2048",
-        "LEAGLE_ATTN_CHUNK_SIZE": "2048",
+        "LEAGLE_LOSS_CHUNK_SIZE": "4096",
+        "LEAGLE_ATTN_CHUNK_SIZE": "4096",
         "LEAGLE_TEACHER_CACHE_MB": "4096",
-        "LEAGLE_ATTENTION_MASK_CACHE_MB": "2048",
+        "LEAGLE_ATTENTION_MASK_CACHE_MB": "4096",
     }
     original_sizes = {
         "LEAGLE_LOSS_CHUNK_SIZE": "256",
@@ -450,6 +505,8 @@ def test_default_recipes_resolve_without_changing_training_budget(algorithm):
         assert args["scheduler_warmup_ratio"] == 0.015
     else:
         dspark = TrainConfig.resolve(training_arguments("train_dspark.sh")).flatten()
+        assert args["max_anchors"] == 3072
+        assert dspark["max_anchors"] == 512
         for key in (
             "optimizer",
             "lr",
@@ -467,7 +524,6 @@ def test_default_recipes_resolve_without_changing_training_budget(algorithm):
             "noise_std",
             "train_data_ratio",
             "total_seq_len",
-            "max_anchors",
         ):
             assert args[key] == dspark[key], key
         # Explicit legacy CE/TV must reach the model despite upstream data handling.
@@ -588,7 +644,11 @@ def test_priority_switches_keep_delete_policy_and_resume_overrides(tmp_path):
     )
     config = TrainConfig.resolve(
         launch_args(
-            "leagle", MODEL="model", FSDP_SHARD="1", **dict.fromkeys(flags, "1")
+            "leagle",
+            MODEL="model",
+            FSDP_SHARD="1",
+            CANDIDATE_HEAD="0",  # Streaming the main loss requires a frozen head.
+            **dict.fromkeys(flags, "1"),
         )
     )
     assert all(config.flatten()[name.lower()] for name in flags)
