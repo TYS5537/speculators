@@ -2,89 +2,116 @@
 # Run the offline LEAGLE recipe sequentially. TTT changes, decoder width stays 1.
 set -euo pipefail
 
-# TTT schedule and output. Environment variables override the defaults below.
-TTT_EPOCHS="${TTT_EPOCHS:-${EPOCHS:-1}}"  # One count or seven, e.g. 1,1,1,1,1,1,3
-JOINT_EPOCHS="${JOINT_EPOCHS:-0}"         # 1 adds a final joint epoch at TTT=7
-# New runs default to independent decoders, fusion and low-rank heads.
-# Set INDEPENDENT_DECODERS=0 for the shared recipe, or 1 alone for decoder-only.
-fusion_default=1
-if [[ -n "${INDEPENDENT_DECODERS:-}" ]]; then fusion_default=0; fi
-export INDEPENDENT_FUSION="${INDEPENDENT_FUSION:-$fusion_default}"
-export INDEPENDENT_DECODERS="${INDEPENDENT_DECODERS:-$INDEPENDENT_FUSION}"
-export INDEPENDENT_HEADS="${INDEPENDENT_HEADS:-}"  # Empty inherits or follows fusion for new low-rank heads
-default_name=qwen3_4b_700k_leagle_ttt1_7
-if [[ "$INDEPENDENT_DECODERS" == 1 ]]; then default_name+="_independent"; fi
-if [[ "$INDEPENDENT_FUSION" == 1 ]]; then default_name+="_full"; fi
-RUN_NAME="${RUN_NAME:-$default_name}"
-OUTPUT_DIR="${OUTPUT_DIR:-./output/$RUN_NAME}"
-DRY_RUN="${DRY_RUN:-0}"
-RESUME="${RESUME:-0}"
-export PYTHON="${PYTHON:-python}"
+# Edit these values directly. Environment variables take precedence.
+settings=(
+    TTT_EPOCHS=1       # One count or seven, e.g. 1,1,1,1,1,1,3
+    JOINT_EPOCHS=0     # Extra joint epochs after TTT=7
+    RUN_NAME=qwen3_4b_700k_leagle_ttt1_7
+    OUTPUT_DIR=""      # Empty uses ./output/<RUN_NAME>
+    RESUME=0
+    DRY_RUN=0
+    PYTHON=python
 
-# Model, dataset and offline hidden states
-export MODEL="${MODEL:-../../Qwen3-4B}"
-DRAFT_MODEL="${DRAFT_MODEL:-}"       # Optional initializer for TTT=1
-export DATA_PATH="${DATA_PATH:-../../datasets/open_perfectblend_qwen3_4b_700k}"
-export SPECZIP_CACHE="${SPECZIP_CACHE:-}"   # Empty uses ./zipped_hs/qwen3_4b_700k
-export RESAMPLED_DIR="${RESAMPLED_DIR:-}"   # Alternative to SPECZIP_CACHE
-export MAX_SAMPLES="${MAX_SAMPLES:-}"       # Empty selects all rows
-export SEQ_LENGTH="${SEQ_LENGTH:-auto}"     # 3072, extended for long resampled rows
-export TRAIN_DATA_RATIO="${TRAIN_DATA_RATIO:-0.9}"
+    # Model, dataset and offline hidden states
+    MODEL=../../Qwen3-4B
+    DRAFT_MODEL=""     # Optional initializer for TTT=1
+    DATA_PATH=../../datasets/open_perfectblend_qwen3_4b_700k
+    SPECZIP_CACHE=""   # Empty uses ./zipped_hs/qwen3_4b_700k
+    RESAMPLED_DIR=""   # Alternative to SPECZIP_CACHE
+    MAX_SAMPLES=""     # Empty selects all rows
+    SEQ_LENGTH=auto    # 3072, extended for long resampled rows
+    TRAIN_DATA_RATIO=0.9
 
-# Devices, CPU decompression and logging
-export TRAIN_NPUS="${TRAIN_NPUS:-0,1,2,3,4,5,6,7}"
-export NUM_WORKERS="${NUM_WORKERS:-16}"
-export PREFETCH_FACTOR="${PREFETCH_FACTOR:-4}"
-export LOG_FREQ="${LOG_FREQ:-10}"
-export PROFILE_FREQ="${PROFILE_FREQ:-}"
-export LEAGLE_ASCEND_VECTOR_LOSS="${LEAGLE_ASCEND_VECTOR_LOSS:-0}"
+    # Per-position layers. Use 1,1,1 for all independent, 1,0,0 for decoder only,
+    # or 0,0,0 for all shared. Existing weights supply their own head layout.
+    INDEPENDENT_DECODERS=1
+    INDEPENDENT_FUSION=1
+    INDEPENDENT_HEADS=1
 
-# Training settings for new stages. Joint training uses the saved TTT=7 base LR.
-LR="${LR:-6e-4}"
-export SEED="${SEED:-42}"
-export MAX_ANCHORS="${MAX_ANCHORS:-3072}"
-export NOISE_STD="${NOISE_STD:-0.05}"
-export NUM_LAYERS="${NUM_LAYERS:-1}"
-export NUM_LOOPS="${NUM_LOOPS:-1}"
-export LOOP_MODE="${LOOP_MODE:-full}"
-export LEAGLE_LOOP_HS_LOSS="${LEAGLE_LOOP_HS_LOSS:-0}"
-export LEAGLE_LOOP_HS_LOSS_WEIGHT="${LEAGLE_LOOP_HS_LOSS_WEIGHT:-0.1}"
-export FSDP_SHARD="${FSDP_SHARD:-0}"
-export ACTIVATION_CHECKPOINTING="${ACTIVATION_CHECKPOINTING:-0}"
+    # Devices, CPU decompression and logging
+    TRAIN_NPUS=0,1,2,3,4,5,6,7
+    NUM_WORKERS=16
+    PREFETCH_FACTOR=4
+    LOG_FREQ=10
+    PROFILE_FREQ=""
+    LEAGLE_ASCEND_VECTOR_LOSS=0
 
-# Leave an existing model's head layout untouched unless explicitly requested.
-initial_head="${CANDIDATE_HEAD:-1}"
-initial_rerank="${CANDIDATE_RERANK:-0}"
-if [[ -z "$INDEPENDENT_HEADS" && -z "$DRAFT_MODEL" && ! -e "$OUTPUT_DIR/ttt_1/checkpoints" ]]; then
-    INDEPENDENT_HEADS=0
-    if [[ "$INDEPENDENT_FUSION" == 1 && "$initial_head" == 1 && "$initial_rerank" == 0 ]]; then
-        INDEPENDENT_HEADS=1
+    # Training
+    LR=6e-4
+    SEED=42
+    MAX_ANCHORS=3072
+    NOISE_STD=0.05
+    NUM_LAYERS=1
+    NUM_LOOPS=1
+    LOOP_MODE=full
+    LEAGLE_LOOP_HS_LOSS=0
+    LEAGLE_LOOP_HS_LOSS_WEIGHT=0.1
+    FSDP_SHARD=0
+    ACTIVATION_CHECKPOINTING=0
+)
+
+# Only used when creating a new head at TTT=1.
+head_settings=(
+    CANDIDATE_HEAD=1
+    CANDIDATE_RERANK=0
+    CANDIDATE_HEAD_RANK=320
+    CANDIDATE_TOP_K=128
+    CANDIDATE_HEAD_LOSS_WEIGHT=1.0
+    CANDIDATE_HEAD_CHUNK_SIZE=32
+)
+
+# New stages only. A resumed stage uses its saved settings.
+stage_settings=(
+    LEAGLE_SAFE_OPTIMIZATIONS=1
+    LEAGLE_NUMERICAL_OPTIMIZATIONS=1
+    LEAGLE_ATTN_CHUNK_SIZE=4096
+    LEAGLE_LOSS_CHUNK_SIZE=4096
+    LEAGLE_ATTENTION_MASK_CACHE_MB=4096
+    LEAGLE_TEACHER_CACHE_MB=4096
+    LEAGLE_CHECKPOINT_ATTN_CHUNKS=""
+    LEAGLE_CHECKPOINT_LOSS_CHUNKS=""
+    LEAGLE_DDP_BUCKET_CAP_MB=""
+)
+
+# Apply only missing settings. An explicitly empty optimization group enables manual flags.
+new_head_keys=()
+apply_settings() {
+    local entry key
+    for entry in "$@"; do
+        key=${entry%%=*}
+        if [[ -n "${!key:-}" || ( "$key" == LEAGLE_*_OPTIMIZATIONS && -v "$key" ) ]]; then
+            continue
+        fi
+        export "$entry"
+        if [[ "$key" == CANDIDATE_* ]]; then new_head_keys+=("$key"); fi
+    done
+}
+
+# Keep the original command-line shortcuts for existing launch commands.
+if [[ -z "${TTT_EPOCHS:-}" && -n "${EPOCHS:-}" ]]; then TTT_EPOCHS="$EPOCHS"; fi
+if [[ -n "${INDEPENDENT_DECODERS:-}" && -z "${INDEPENDENT_FUSION:-}" ]]; then
+    export INDEPENDENT_FUSION=0
+elif [[ "${INDEPENDENT_FUSION:-}" == 0 && -z "${INDEPENDENT_DECODERS:-}" ]]; then
+    export INDEPENDENT_DECODERS=0
+fi
+explicit_heads=false
+if [[ -n "${INDEPENDENT_HEADS:-}" ]]; then explicit_heads=true; fi
+apply_settings "${settings[@]}"
+if [[ -z "$OUTPUT_DIR" ]]; then OUTPUT_DIR="./output/$RUN_NAME"; fi
+
+# Existing weights supply the head layout unless overridden explicitly.
+if [[ -n "$DRAFT_MODEL" || -e "$OUTPUT_DIR/ttt_1/checkpoints" ]]; then
+    if [[ "$explicit_heads" == false ]]; then INDEPENDENT_HEADS=""; fi
+else
+    apply_settings "${head_settings[@]}"
+    if [[ "$explicit_heads" == false && ( "$INDEPENDENT_FUSION" == 0 || "$CANDIDATE_HEAD" == 0 || "$CANDIDATE_RERANK" == 1 ) ]]; then
+        INDEPENDENT_HEADS=0
     fi
 fi
 
-# Each stage runs in its own process so defaults never leak to the next stage.
 launch_stage() {
-    # Only create the output head from scratch. Later stages inherit the weights and rank.
-    if [[ "$RESUME" == 0 && -z "$DRAFT_MODEL" ]]; then
-        export CANDIDATE_HEAD="$initial_head"
-        export CANDIDATE_RERANK="$initial_rerank"
-        export CANDIDATE_HEAD_RANK="${CANDIDATE_HEAD_RANK:-320}"
-        export CANDIDATE_TOP_K="${CANDIDATE_TOP_K:-128}"
-        export CANDIDATE_HEAD_LOSS_WEIGHT="${CANDIDATE_HEAD_LOSS_WEIGHT:-1.0}"
-        export CANDIDATE_HEAD_CHUNK_SIZE="${CANDIDATE_HEAD_CHUNK_SIZE:-32}"
-    fi
-
-    # Keep saved settings on resume. An empty group switch allows individual overrides.
     if [[ "$RESUME" == 0 ]]; then
-        export LEAGLE_SAFE_OPTIMIZATIONS="${LEAGLE_SAFE_OPTIMIZATIONS-1}"
-        export LEAGLE_NUMERICAL_OPTIMIZATIONS="${LEAGLE_NUMERICAL_OPTIMIZATIONS-1}"
-        export LEAGLE_ATTN_CHUNK_SIZE="${LEAGLE_ATTN_CHUNK_SIZE:-4096}"
-        export LEAGLE_LOSS_CHUNK_SIZE="${LEAGLE_LOSS_CHUNK_SIZE:-4096}"
-        export LEAGLE_ATTENTION_MASK_CACHE_MB="${LEAGLE_ATTENTION_MASK_CACHE_MB:-4096}"
-        export LEAGLE_TEACHER_CACHE_MB="${LEAGLE_TEACHER_CACHE_MB:-4096}"
-        export LEAGLE_CHECKPOINT_ATTN_CHUNKS="${LEAGLE_CHECKPOINT_ATTN_CHUNKS:-}"
-        export LEAGLE_CHECKPOINT_LOSS_CHUNKS="${LEAGLE_CHECKPOINT_LOSS_CHUNKS:-}"
-        export LEAGLE_DDP_BUCKET_CAP_MB="${LEAGLE_DDP_BUCKET_CAP_MB:-}"
+        apply_settings "${stage_settings[@]}"
     fi
     exec bash "$here/train_leagle.sh"
 }
@@ -201,7 +228,13 @@ run_stage() {
 
 previous="$DRAFT_MODEL"
 for ttt in {1..7}; do
-    run_stage "$ttt" "${counts[ttt-1]:-${counts[0]}}"
+    if (( ${#counts[@]} == 1 )); then
+        run_stage "$ttt" "$TTT_EPOCHS"
+    else
+        run_stage "$ttt" "${counts[ttt-1]}"
+    fi
+    # Later stages inherit the trained head. Keep explicit command-line overrides.
+    if (( ttt == 1 )); then unset "${new_head_keys[@]}"; fi
 done
 if [[ "$JOINT_EPOCHS" != 0 ]]; then run_stage 7 "$JOINT_EPOCHS" 1; fi
 echo "TTT=7 final checkpoint: $previous" >&2

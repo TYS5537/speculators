@@ -53,7 +53,7 @@ LEAGLE 单阶段训练直接编辑 [train_leagle.sh](train_leagle.sh)，逐步�
 
 [train_leagle_ttt.sh](train_leagle_ttt.sh) 在前台依次执行 TTT 1、2、3、4、5、6、7，默认每阶段训练 1 个 epoch。**从头启动 TTT 脚本时，七个位置各自训练 Decoder、融合层、RMSNorm 和 Rank 320 低秩主输出头。** 每次解码器调用仍预测 1 个 token。所有阶段共用离线 HS。单独运行 `train_leagle.sh` 仍默认共享 Decoder。
 
-在脚本顶部设置 `RUN_NAME`、`OUTPUT_DIR`、训练轮数、数据路径、设备、解压并发数、学习率和起点上限。下方可调整低秩输出头、优化开关、分块和缓存大小。脚本会自动调用同目录的 `train_leagle.sh`，无需在两个文件里重复修改。
+直接修改脚本顶部的 `参数=值` 即可，启动时传入的环境变量优先。脚本会自动调用同目录的 `train_leagle.sh`，无需在两个文件里重复修改。直接编辑时，`INDEPENDENT_DECODERS`、`INDEPENDENT_FUSION`、`INDEPENDENT_HEADS` 三行分别填 `1,1,1` 表示全独立，`1,0,0` 表示仅 Decoder 独立，`0,0,0` 表示全部共享。
 
 已生成前 10 万条 HS 时，可这样预览和启动。
 
@@ -65,7 +65,9 @@ bash examples/train/hs_compression/train_leagle_ttt.sh
 
 可用 `TTT_EPOCHS=1,1,1,1,1,1,3` 把第七阶段改为 3 轮。单个整数表示每阶段的轮数，未设置时取 `EPOCHS` 或 1。从头训练普通输出头时设置 `CANDIDATE_HEAD=0`。
 
-每阶段的日志、TensorBoard 和检查点分开保存在 `./output/qwen3_4b_700k_leagle_ttt1_7_independent_full/ttt_<步数>/`。首阶段默认从头训练，也可用 `DRAFT_MODEL` 指定已有的本地 LEAGLE 权重。验证完成后，脚本用本阶段最后一轮的权重启动下一阶段，重新初始化优化器和学习率调度器。默认最终权重在 `ttt_7/checkpoints/0/`。
+每阶段的日志、TensorBoard 和检查点分开保存在 `./output/qwen3_4b_700k_leagle_ttt1_7/ttt_<步数>/`。所有 TTT 模式共用这个默认根目录。对比多组实验时，分别设置 `RUN_NAME` 或 `OUTPUT_DIR`。续训旧版本的实验时，用 `OUTPUT_DIR` 指向原来的根目录。
+
+首阶段默认从头训练，也可用 `DRAFT_MODEL` 指定已有的本地 LEAGLE 权重。验证完成后，脚本用本阶段最后一轮的权重启动下一阶段，重新初始化优化器和学习率调度器。默认最终权重在 `ttt_7/checkpoints/0/`。
 
 需要中断时使用当前阶段打印的 `kill <PID>`。待进程退出并保存断点后，保持原启动参数，加 `RESUME=1` 重新运行。脚本跳过已完成的阶段，在未完成的阶段从其自身断点恢复。若尚无有效断点，先查看对应的 `logs/`。脚本不会覆盖已有的训练目录。
 
@@ -83,12 +85,12 @@ INDEPENDENT_DECODERS=1 MAX_SAMPLES=100000 \
 - TTT=1 按普通 LEAGLE 训练第一个 Decoder 和可训练的共享层。从 TTT=2 开始，每阶段复制上一个 Decoder，冻结已有 Decoder、输入融合层、归一化层和输出头，只对新位置的 token 损失反向传播。各 Decoder 内部的归一化层随本 Decoder 训练。
 - 前面的位置仍按顺序计算隐藏状态和草稿 KV。训练沿用数据集中的真实 token，评估时使用草稿自己生成的 token。每个 Decoder 都用自己的权重投影已验证前缀的 KV。TTT=7 时会保存七组 Decoder 参数，输入和输出层只保存一份。缓存已验证前缀所需的空间也随 Decoder 数量增长。
 - 独立 Decoder 要求 Block Size 为 1，关闭候选重排训练和 `LEAGLE_LOOP_HS_LOSS`。普通 Teacher HS 和 SpecZip Top-K 监督可沿用。
-- 默认输出到 `./output/qwen3_4b_700k_leagle_ttt1_7_independent/ttt_<步数>/`。保持设置不变并加 `RESUME=1` 可从中断阶段恢复。独立模式只能从头开始或加载同模式权重。单阶段使用 `train_leagle.sh` 时，指定 `DRAFT_MODEL` 和 `TTT_STEPS`，步数只能保持不变或加 1。
+- 保持设置不变并加 `RESUME=1` 可从中断阶段恢复。独立模式只能从头开始或加载同模式权重。单阶段使用 `train_leagle.sh` 时，指定 `DRAFT_MODEL` 和 `TTT_STEPS`，步数只能保持不变或加 1。
 
 用仓库的离线评估检查最终权重，以下示例假定最后一阶段只训练一轮。评估默认读取检查点的 Decoder 数量，设置 `SPEC_TOKENS` 可以缩短投机长度。当前尚未接入 vLLM 的独立 Decoder 推理路径。
 
 ```bash
-DRAFT_MODEL=./output/qwen3_4b_700k_leagle_ttt1_7_independent/ttt_7/checkpoints/0 \
+DRAFT_MODEL=./output/qwen3_4b_700k_leagle_ttt1_7/ttt_7/checkpoints/0 \
   OUTPUT_DIR=./output/eval_leagle_independent TEMPERATURE=0 CHECK_GREEDY=1 \
   DATASETS=gsm8k MAX_SAMPLES=32 bash examples/evaluate/leagle_qwen3_4b_700k.sh
 ```
@@ -102,16 +104,16 @@ INDEPENDENT_FUSION=1 INDEPENDENT_HEADS=1 MAX_SAMPLES=100000 \
   bash examples/train/hs_compression/train_leagle_ttt.sh
 ```
 
-| 模式 | 额外开关 | 默认输出目录名 |
-| --- | --- | --- |
-| 共享 Decoder | `INDEPENDENT_DECODERS=0` | `qwen3_4b_700k_leagle_ttt1_7` |
-| 仅 Decoder 独立 | `INDEPENDENT_DECODERS=1` | `qwen3_4b_700k_leagle_ttt1_7_independent` |
-| Decoder、融合层和 RMSNorm 独立，低秩头共享 | `INDEPENDENT_FUSION=1 INDEPENDENT_HEADS=0` | `qwen3_4b_700k_leagle_ttt1_7_independent_full` |
-| 全独立，含低秩主输出头 | 无 | `qwen3_4b_700k_leagle_ttt1_7_independent_full` |
+| 模式 | 额外开关 |
+| --- | --- |
+| 共享 Decoder | `INDEPENDENT_DECODERS=0` |
+| 仅 Decoder 独立 | `INDEPENDENT_DECODERS=1` |
+| Decoder、融合层和 RMSNorm 独立，低秩头共享 | `INDEPENDENT_FUSION=1 INDEPENDENT_HEADS=0` |
+| 全独立，含低秩主输出头 | 无 |
 
 全独立模式下，位置 k 复制位置 k−1 的 Decoder、`fc`、`hidden_norm`、`embed_norm`、`state_norm`、`input_fc`、输出 `norm` 和低秩头的 `down_proj`、`up_proj`，随后只更新这些新副本。七个位置拥有七套低秩投影，离线推理按位置选择对应权重。Embedding、原始稠密词表矩阵和 Teacher 监督层保持冻结。`LEAGLE_SHARE_OUTPUT_HEAD` 只控制冻结的原始词表矩阵与 Teacher 的权重共享，不会合并低秩头。
 
-`INDEPENDENT_HEADS` 留空时，从头训练的独立融合模型默认使用独立低秩主头。`CANDIDATE_HEAD=0` 时沿用冻结的稠密头。独立低秩头要求 `CANDIDATE_HEAD=1` 和 `CANDIDATE_RERANK=0`。比较共享头和独立头时请指定不同的 `RUN_NAME` 或 `OUTPUT_DIR`，两种模式沿用相同的默认根目录。
+`INDEPENDENT_HEADS` 留空时，从头训练的独立融合模型默认使用独立低秩主头。`CANDIDATE_HEAD=0` 时沿用冻结的稠密头。独立低秩头要求 `CANDIDATE_HEAD=1` 和 `CANDIDATE_RERANK=0`。
 
 恢复时保留原来的模式和输出目录，增加 `RESUME=1`。加载已有权重时，留空的 `INDEPENDENT_HEADS` 会继承检查点设置，旧权重缺少标记时按共享头处理。已有单步独立 Decoder 和低秩主头的权重可在新目录用 `INDEPENDENT_HEADS=1` 开始扩训。已有多位置权重和同阶段断点恢复都必须保持原结构。
 
@@ -131,7 +133,7 @@ INDEPENDENT_FUSION=1 TTT_EPOCHS=1 JOINT_EPOCHS=1 MAX_SAMPLES=100000 \
 联合训练一轮后权重位于 `ttt_7_joint/checkpoints/0/`。在父目录启动 TensorBoard，勾选 `ttt_7`、`ttt_7_joint` 两组日志即可对比。
 
 ```bash
-tensorboard --logdir ./output/qwen3_4b_700k_leagle_ttt1_7_independent_full
+tensorboard --logdir ./output/qwen3_4b_700k_leagle_ttt1_7
 ```
 
 逐步训练的 `val/loss_epoch` 只统计最新位置，联合训练则求和。跨阶段比较用 `val/mean_position_loss_epoch` 和 `val/position_0_loss_epoch` 到 `val/position_6_loss_epoch`，也可查看逐位置准确率。均值按每个有效批次和位置组合等权计算，忽略无监督的位置。逐步训练只在记录指标时额外计算冻结位置的损失。旧日志不会自动补上新指标。

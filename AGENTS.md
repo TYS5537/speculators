@@ -1,5 +1,9 @@
 # Speculators — Agent Guide
 
+## Script configuration
+
+Keep editable settings together at the top of launch scripts as plain `NAME=value` lines. Avoid nested parameter expansions and intermediate variables that only supply a default. Handle environment overrides and checkpoint inheritance separately.
+
 ## Provenance
 
 Training, eval, and vLLM-launch scripts write reproducibility artifacts so runs can be recreated later.

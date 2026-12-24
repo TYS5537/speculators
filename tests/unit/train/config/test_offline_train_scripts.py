@@ -314,7 +314,8 @@ def test_ttt_edited_defaults_reach_every_stage(tmp_path):
         ("CANDIDATE_HEAD_RANK", "320", "192"),
         ("LR", "6e-4", "3e-4"),
     ]:
-        source = source.replace(f"${{{key}:-{original}}}", f"${{{key}:-{edited}}}", 1)
+        assert source.count(f"    {key}={original}") == 1
+        source = source.replace(f"    {key}={original}", f"    {key}={edited}", 1)
     (tmp_path / schedule).write_text(source, encoding="utf-8", newline="\n")
     env = {
         "cwd": tmp_path,
@@ -335,6 +336,8 @@ def test_ttt_edited_defaults_reach_every_stage(tmp_path):
             assert cfg.trainer.leagle_loss_chunk_size == 2048
             if i == 0:
                 assert cfg.draft.candidate_head_rank == (128 if overrides else 192)
+            elif not overrides:
+                assert "--candidate-head-rank" not in args
 
     for args in _ttt_commands(**env, DRAFT_MODEL="older draft"):
         assert {
@@ -343,6 +346,31 @@ def test_ttt_edited_defaults_reach_every_stage(tmp_path):
             "--independent-heads",
             "--no-independent-heads",
         }.isdisjoint(args)
+
+
+def test_ttt_edited_layout_and_run_name(tmp_path):
+    recipe = "train_leagle.sh"
+    (tmp_path / recipe).write_bytes((RECIPES / recipe).read_bytes())
+    schedule = "train_leagle_ttt.sh"
+    source = (RECIPES / schedule).read_text(encoding="utf-8")
+    source = source.replace("RUN_NAME=qwen3_4b_700k_leagle_ttt1_7", "RUN_NAME=trial")
+    source = source.replace("INDEPENDENT_HEADS=1", "INDEPENDENT_HEADS=0", 1)
+    (tmp_path / schedule).write_text(source, encoding="utf-8", newline="\n")
+    env = {"cwd": tmp_path, "recipes": tmp_path, "EPOCHS": "2"}
+    cfg = TrainConfig.resolve(next(_ttt_commands(**env)))
+    assert cfg.draft.independent_decoders
+    assert cfg.draft.independent_fusion
+    assert not cfg.draft.independent_heads
+    assert cfg.trainer.epochs == 2
+    assert cfg.trainer.save_path == "./output/trial/ttt_1/checkpoints"
+
+    command = next(
+        _ttt_commands(**env, RUN_NAME="override", INDEPENDENT_HEADS="1", TTT_EPOCHS="3")
+    )
+    cfg = TrainConfig.resolve(command)
+    assert cfg.draft.independent_heads
+    assert cfg.trainer.epochs == 3
+    assert cfg.trainer.save_path == "./output/override/ttt_1/checkpoints"
 
 
 @pytest.mark.parametrize(
@@ -508,7 +536,7 @@ def test_leagle_joint_rejects_invalid_schedule(method, settings, message):
 
 
 @pytest.mark.parametrize("fusion", [False, True])
-def test_independent_ttt_default_output_is_separate(tmp_path, fusion):
+def test_independent_leagle_default_output_names(tmp_path, fusion):
     switch = "INDEPENDENT_FUSION" if fusion else "INDEPENDENT_DECODERS"
     suffix = "_independent_full" if fusion else "_independent"
     env = {"cwd": tmp_path, switch: "1"}
@@ -524,8 +552,9 @@ def test_independent_ttt_default_output_is_separate(tmp_path, fusion):
     cfg = TrainConfig.resolve(args)
     assert cfg.draft.independent_decoders
     assert cfg.draft.independent_fusion is fusion
+    assert cfg.logging.run_name == "qwen3_4b_700k_leagle_ttt1_7_ttt_1"
     assert cfg.trainer.save_path == (
-        f"./output/qwen3_4b_700k_leagle_ttt1_7{suffix}/ttt_1/checkpoints"
+        "./output/qwen3_4b_700k_leagle_ttt1_7/ttt_1/checkpoints"
     )
 
 
