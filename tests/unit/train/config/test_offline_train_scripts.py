@@ -45,6 +45,7 @@ def _script(method, *, preview=True, cwd=ROOT, recipes=RECIPES, **env):
         "PREFETCH_FACTOR",
         "MAX_ANCHORS",
         "SEQ_LENGTH",
+        "SLIDING_WINDOW",
         "INDEPENDENT_HEADS",
         "CANDIDATE_HEAD",
         "CANDIDATE_RERANK",
@@ -156,6 +157,22 @@ def test_recipe_runs_alone_with_editable_sequence_length(method, tmp_path):
         assert config.flatten()["total_seq_len"] == expected
 
 
+def test_leagle_offline_sliding_window():
+    full, cfg = _preview("leagle", NUM_LAYERS="2")
+    assert "--sliding-window" not in full
+    assert cfg.draft.full_attention_indices == [0, 1]
+
+    swa, cfg = _preview("leagle", NUM_LAYERS="2", SLIDING_WINDOW="1024")
+    assert "--full-attention-indices" not in swa
+    assert cfg.draft.full_attention_indices == []
+    assert cfg.draft.sliding_window == 1024
+    assert cfg.loss.ttt_steps == 7
+    assert cfg.data.hidden_states_backend == "speczip"
+
+    warm, _ = _preview("leagle", DRAFT_MODEL="existing", SLIDING_WINDOW="1024")
+    assert {"--sliding-window", "--full-attention-indices"}.isdisjoint(warm)
+
+
 def test_leagle_offline_ascend_and_memory_options(monkeypatch):
     monkeypatch.delenv("LEAGLE_ASCEND_VECTOR_LOSS", raising=False)
     command, config = _preview(
@@ -215,6 +232,7 @@ def test_leagle_offline_resume_inherits_optimization_policy(tmp_path, monkeypatc
     command, initial = _preview(
         "leagle",
         OUTPUT_DIR=output,
+        SLIDING_WINDOW="1024",
         LEAGLE_ASCEND_VECTOR_LOSS="1",
         LEAGLE_SAFE_OPTIMIZATIONS="0",
         LEAGLE_NUMERICAL_OPTIMIZATIONS="0",
@@ -234,6 +252,8 @@ def test_leagle_offline_resume_inherits_optimization_policy(tmp_path, monkeypatc
     checkpoint.mkdir()
     (checkpoint / "run.yaml").write_text(initial.dump_yaml(), encoding="utf-8")
     command, resumed = _preview("leagle", OUTPUT_DIR=output, RESUME="1")
+    assert resumed.draft.sliding_window == 1024
+    assert resumed.draft.full_attention_indices == []
     assert "LEAGLE_ASCEND_VECTOR_LOSS=0" in command
     for key, value in initial.trainer.model_dump().items():
         if key.startswith("leagle_") or key == "activation_checkpointing":
@@ -731,6 +751,7 @@ def test_leagle_ttt_invalid_schedule(counts):
 @pytest.mark.parametrize(
     "name",
     [
+        "SLIDING_WINDOW",
         "LEAGLE_ASCEND_VECTOR_LOSS",
         "LEAGLE_SAFE_OPTIMIZATIONS",
         "ACTIVATION_CHECKPOINTING",

@@ -53,6 +53,7 @@ PYTHON="${PYTHON:-python}"
 
 # LEAGLE draft and loss settings
 NUM_LAYERS="${NUM_LAYERS:-1}"
+SLIDING_WINDOW="${SLIDING_WINDOW:-0}"  # New drafts: 0 = full attention, positive = window in tokens.
 NUM_LOOPS="${NUM_LOOPS:-1}"
 LOOP_MODE="${LOOP_MODE:-full}"
 LEAGLE_LOOP_HS_LOSS="${LEAGLE_LOOP_HS_LOSS:-0}"
@@ -120,6 +121,10 @@ LEAGLE_ALIGN_CANDIDATE_CHUNKS="${LEAGLE_ALIGN_CANDIDATE_CHUNKS:-}"
 fail() { echo "$*" >&2; exit 2; }
 (( $# == 0 )) || fail "Use environment variables, e.g. SEQ_LENGTH=8192 bash $0"
 [[ "$RESUME" =~ ^[01]$ && "$DRY_RUN" =~ ^[01]$ ]] || fail "RESUME and DRY_RUN must be 0 or 1."
+[[ "$SLIDING_WINDOW" =~ ^(0|[1-9][0-9]*)$ ]] || fail 'SLIDING_WINDOW must be 0 or a positive integer.'
+if [[ "$SLIDING_WINDOW" != 0 && ( "$RESUME" == 1 || -n "$DRAFT_MODEL" ) ]]; then
+    echo 'Ignoring SLIDING_WINDOW for an existing draft. Using saved attention settings.' >&2
+fi
 [[ "$LEAGLE_FOREGROUND" =~ ^[01]$ ]] || fail "LEAGLE_FOREGROUND must be 0 or 1."
 [[ "$INDEPENDENT_FUSION" =~ ^[01]$ ]] || fail "INDEPENDENT_FUSION must be 0 or 1."
 [[ "$INDEPENDENT_DECODERS" =~ ^[01]$ ]] || fail "INDEPENDENT_DECODERS must be 0 or 1."
@@ -212,12 +217,15 @@ else
         args+=(--from-pretrained "$DRAFT_MODEL")
     else
         [[ "$NUM_LAYERS" =~ ^[1-9][0-9]*$ ]] || fail "NUM_LAYERS must be a positive integer."
-        FULL_ATTENTION_INDICES=()
-        for ((i=0; i<NUM_LAYERS; i++)); do FULL_ATTENTION_INDICES+=("$i"); done
         args+=(--num-layers "$NUM_LAYERS" --num-loops "$NUM_LOOPS" --loop-mode "$LOOP_MODE"
-            --full-attention-indices "${FULL_ATTENTION_INDICES[@]}" --draft-arch qwen3
-            --draft-vocab-size 151936 --token-freq-path "$DATA_PATH/token_freq.pt"
+            --draft-arch qwen3 --draft-vocab-size 151936 --token-freq-path "$DATA_PATH/token_freq.pt"
             --no-norm-before-fc --norm-output --no-embed-requires-grad)
+        if [[ "$SLIDING_WINDOW" == 0 ]]; then
+            args+=(--full-attention-indices)
+            for ((i=0; i<NUM_LAYERS; i++)); do args+=("$i"); done
+        else
+            args+=(--sliding-window "$SLIDING_WINDOW")
+        fi
     fi
     if [[ -n "$MAX_SAMPLES" ]]; then args+=(--max-samples "$MAX_SAMPLES"); fi
     if [[ "$SEQ_LENGTH" != auto ]]; then args+=(--total-seq-len "$SEQ_LENGTH"); fi

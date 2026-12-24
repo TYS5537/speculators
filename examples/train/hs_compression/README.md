@@ -34,6 +34,12 @@ bash examples/train/hs_compression/train_leagle.sh
 DRY_RUN=1 MAX_SAMPLES=100000 SEQ_LENGTH=8192 bash examples/train/hs_compression/train_leagle.sh
 ```
 
+LEAGLE 直训默认使用全注意力（`SLIDING_WINDOW=0`）。新建模型时，设为正整数可让所有草稿层使用对应 token 数的滑动窗口。可复用已有的 SpecZip 缓存。加载 `DRAFT_MODEL` 或用 `RESUME=1` 续训时沿用保存的注意力配置。
+
+```bash
+SLIDING_WINDOW=2048 OUTPUT_DIR=./output/leagle_offline_swa2048 bash examples/train/hs_compression/train_leagle.sh
+```
+
 [LEAGLE](train_leagle.sh) 脚本顶部可调两个优化总开关、分块重计算、缓存、FSDP 和 Ascend C 融合损失。新训练默认开启两个优化组，关闭 FSDP 和全局激活重计算。要手动选择组内单项，请把对应总开关显式设为空字符串。
 
 LEAGLE 单阶段训练直接编辑 [train_leagle.sh](train_leagle.sh)，逐步扩训和最后的联合训练直接编辑 [train_leagle_ttt.sh](train_leagle_ttt.sh)。两份脚本的初始默认值如下。启动时指定的环境变量优先。加载已有权重时保留其输出头结构，恢复同阶段断点时沿用 `run.yaml` 的训练配置。
