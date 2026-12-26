@@ -13,7 +13,11 @@ from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm, Qwen3RotaryEm
 from speculators.config import SpeculatorsConfig
 from speculators.model import DraftVocabMixin, SpeculatorModel
 from speculators.models.attention import create_float_mask
-from speculators.models.leagle.attention import rollout_mask, trajectory_mask
+from speculators.models.leagle.attention import (
+    DecodePlan,
+    rollout_mask,
+    trajectory_mask,
+)
 from speculators.models.leagle.block import BlockHead, pool_block_embeddings
 from speculators.models.leagle.cache import ReusableDraftKV, StaticDraftKV
 from speculators.models.leagle.candidate_head import LowRankCandidateHead
@@ -26,6 +30,7 @@ from speculators.models.leagle.output_head import (
     share_output_head,
     validate_shared_output_head,
 )
+from speculators.models.leagle.proposal_probs import DraftProbabilities
 from speculators.models.leagle.sparse_attention import (
     TrajectoryAttention,
     TrajectoryMaskCache,
@@ -110,6 +115,19 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
         self.sparse_candidates = False
         self.static_kv = False
         self.reuse_rollout_buffers = False
+        self.shared_rollout = False
+        self.swa_window_kv = False
+        self.swa_ring_kv = False
+        self.decode_attention = False
+        self.fused_input = False
+        self.fast_temp_one = False
+        self.fused_sampling = False
+        self.skip_prob_diagnostics = False
+        self.fused_ffn = False
+        self.fused_qk_rope = False
+        self.fused_add_rms_norm = False
+        self.reuse_draft_probs = False
+        self.reduce_host_sync = False
         self.static_target_kv = False
         self.selective_target_hidden_states = False
         self._inference_shared_output = False
@@ -151,6 +169,19 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
         sparse_candidates=False,
         static_kv=False,
         reuse_rollout_buffers=False,
+        shared_rollout=False,
+        swa_window_kv=False,
+        swa_ring_kv=False,
+        decode_attention=False,
+        fused_input=False,
+        fast_temp_one=False,
+        fused_sampling=False,
+        skip_prob_diagnostics=False,
+        fused_ffn=False,
+        fused_qk_rope=False,
+        fused_add_rms_norm=False,
+        reuse_draft_probs=False,
+        reduce_host_sync=False,
         static_target_kv=False,
         selective_target_hidden_states=False,
         share_output_head=False,
@@ -159,6 +190,9 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
             raise ValueError("Sparse candidates require an enabled candidate head")
         if sparse_candidates and not self.candidate_rerank:
             raise ValueError("Sparse candidates require candidate reranking")
+        shared_rollout = shared_rollout or fused_qk_rope or swa_ring_kv
+        static_kv = static_kv or shared_rollout
+        reuse_rollout_buffers = reuse_rollout_buffers or swa_ring_kv
         if static_kv:
             validate_kv_reuse_rope(self.rotary_emb)
         if reuse_rollout_buffers and not static_kv:
@@ -166,6 +200,20 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
         self.sparse_candidates = sparse_candidates
         self.static_kv = static_kv
         self.reuse_rollout_buffers = reuse_rollout_buffers
+        self.reduce_host_sync = reduce_host_sync
+        self.reuse_draft_probs = reuse_draft_probs or fused_sampling
+        self.swa_window_kv = swa_window_kv or swa_ring_kv or decode_attention
+        self.swa_ring_kv = swa_ring_kv
+        self.decode_attention = decode_attention
+        self.fused_input = fused_input
+        self.fast_temp_one = fast_temp_one
+        self.fused_sampling = fused_sampling
+        self.skip_prob_diagnostics = skip_prob_diagnostics
+        self.shared_rollout = shared_rollout
+        self.fused_ffn = fused_ffn
+        self.fused_qk_rope = fused_qk_rope
+        self.fused_add_rms_norm = fused_add_rms_norm
+        self._configure_inference_projections()
         self.static_target_kv = static_target_kv
         self.selective_target_hidden_states = selective_target_hidden_states
         if share_output_head:
@@ -185,8 +233,21 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
         """Training architecture, independent of inference-time scoring overrides."""
         return self.config.candidate_head and not self.config.candidate_rerank
 
+    def _configure_inference_projections(self):
+        for layer in self.layers:
+            layer.set_fused_ffn(self.fused_ffn and not self.training)
+            layer.set_fused_qkv(self.shared_rollout and not self.training)
+            layer.self_attn.fused_qk_rope = self.fused_qk_rope and not self.training
+            layer.set_fused_add_rms_norm(self.fused_add_rms_norm and not self.training)
+
     def train(self, mode=True):
         super().train(mode)
+        if (
+            getattr(self, "fused_ffn", False)
+            or getattr(self, "shared_rollout", False)
+            or getattr(self, "fused_add_rms_norm", False)
+        ):
+            self._configure_inference_projections()
         if getattr(self, "candidate_head_only", False):
             for name, module in self.named_children():
                 if name != "candidate_head":
@@ -335,6 +396,17 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
         return self.rotary_emb(hidden, positions)
 
     def _fuse_input(self, token_ids, state):
+        if (
+            self.fused_input
+            and not self.training
+            and not torch.is_grad_enabled()
+            and token_ids.shape == (1, 1)
+            and state.shape[:2] == (1, 1)
+            and (self._inference_block_size or self.config.leagle_block_size) == 1
+        ):
+            from .fused_input import fused_input  # noqa: PLC0415
+
+            return self.input_fc(fused_input(token_ids, state, self.embed_tokens, self))
         embeddings = self.embed_tokens(token_ids)
         if embeddings.ndim > state.ndim:
             embeddings = pool_block_embeddings(embeddings)
@@ -361,9 +433,11 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
         ttt_step=0,
         sampled=False,
         block_width=1,
+        position_embeddings=None,
+        fuse_output_norm=False,
     ):
         hidden = self._fuse_input(token_ids, state)
-        position_embeddings = self._position_embeddings(
+        position_embeddings = position_embeddings or self._position_embeddings(
             hidden, context_positions, query_positions, context_kv, sampled, ttt_step
         )
         next_caches: list[DraftKV | StaticDraftKV] = []
@@ -380,6 +454,8 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
                 "return_loop_hidden": loop_hs_loss is not None,
             }
         )
+        # Only the last full-stack visit feeds the output norm directly.
+        final_depth = self.config.attention_depth - 1 if fuse_output_norm else -1
         for loop in range(self.config.num_loops if full_loop else 1):
             for index, layer in enumerate(self.layers):
                 logical_depth = loop * len(self.layers) + index
@@ -401,8 +477,13 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
                     layer_args = (*layer_args, context_kv[index])
                 elif training_context_cache is not None:
                     layer_args = (*layer_args, training_context_cache[index], True)
+                options = (
+                    {"output_norm": self.norm}
+                    if logical_depth == final_depth
+                    else layer_options
+                )
                 result = self._run_layer(
-                    index, layer_args, selective_checkpoint, layer_options
+                    index, layer_args, selective_checkpoint, options
                 )
                 hidden, present = result[:2]
                 if training_context_cache is not None:
@@ -422,7 +503,7 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
                 loop_hs_loss.add(hidden, ttt_step)
         rows = hidden.shape[1]
         hidden = self.block_head(hidden, block_width) if block_width > 1 else hidden
-        normalized = self.norm(hidden)
+        normalized = result[-1] if fuse_output_norm else self.norm(hidden)
         logits = (
             self.candidate_head.coarse_logits(normalized)
             if compute_logits and low_rank_output
@@ -917,6 +998,61 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
             raise ValueError("position_ids must match the target prefix")
         return position_ids
 
+    def _shared_rollout_inputs(
+        self, context, context_kv, position_ids, num_tokens, block_size
+    ):
+        """Only the positions and verified KV are independent of sampled tokens."""
+        query_positions = position_ids[:, -1:] + torch.arange(
+            1,
+            num_tokens + 1,
+            block_size,
+            device=position_ids.device,
+            dtype=position_ids.dtype,
+        )
+        if context_kv is not None:
+            # A request-local proposer already projected the new verified rows.
+            return (
+                context_kv,
+                query_positions,
+                self.rotary_emb(context, query_positions),
+            )
+
+        # Standalone propose() has no cross-round cache. Project each physical
+        # layer once here, even when the same layer is visited in several loops.
+        length = position_ids.shape[1]
+        positions = torch.cat((position_ids, query_positions), dim=1)
+        rope = self.rotary_emb(context, positions)
+        prefix_rope = tuple(value[:, :length] for value in rope)
+        context_kv = [
+            layer.self_attn.project_context(context, prefix_rope)
+            for layer in self.layers
+        ]
+        return context_kv, query_positions, tuple(value[:, length:] for value in rope)
+
+    def _rollout_plans(self, position_ids, contiguous, block_size):
+        """Plan constant masks once per round, leaving irregular masks per step."""
+        windows = {layer.self_attn.sliding_window for layer in self.layers}
+        plans = {}
+        if contiguous and block_size == 1 and self.swa_window_kv:
+            for window in windows:
+                if window is not None or self.decode_attention:
+                    plans[window] = DecodePlan(window, self.decode_attention)
+        # Only the native evaluator and internally built positions are trusted.
+        # An arbitrary prefix may have gaps or even contain future positions.
+        if (
+            None in windows
+            and None not in plans
+            and (
+                (contiguous and (self.reduce_host_sync or self.shared_rollout))
+                or (
+                    self.static_kv
+                    and bool((position_ids <= position_ids[:, -1:] + 1).all())
+                )
+            )
+        ):
+            plans[None] = None
+        return plans, windows.difference(plans)
+
     @torch.no_grad()
     def propose(
         self,
@@ -929,6 +1065,8 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
         prepared_context=None,
         rollout_buffers=None,
         return_logits=True,
+        contiguous_positions=False,
+        probability_buffer: DraftProbabilities | None = None,
     ):
         """Greedy or sampled proposals for one prefix, without teacher forcing.
 
@@ -939,12 +1077,17 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
         local to this round. An inference caller may supply prepared_context as
         (last fused target state, per-physical-layer target KV) to reuse confirmed
         context across rounds. It must cover exactly the supplied verified prefix.
+        Set contiguous_positions only for a known ascending range of positions.
+        Native sampled evaluation may supply request-local probability storage.
+        In that case scores are the exact FP32 distribution used for sampling,
+        valid until the next proposal writes the same buffer.
         """
         validate_temperature(temperature)
         if not return_logits and temperature > 0:
             raise ValueError("Sampled proposals must retain logits for verification")
         if self.training:
             raise ValueError("Call model.eval() before proposing tokens")
+        contiguous_positions = contiguous_positions or position_ids is None
         position_ids = self._proposal_positions(
             hidden_states, anchor_token, position_ids, num_tokens
         )
@@ -958,21 +1101,27 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
         caches = self._proposal_caches(
             length, num_tokens, prepared_context, rollout_buffers
         )
-        windows = {layer.self_attn.sliding_window for layer in self.layers}
         tokens = anchor_token
         proposals, all_logits = [], []
-        skip_full_mask = self.static_kv and bool(
-            (position_ids <= position_ids[:, -1:] + 1).all()
-        )
         block_size = self._inference_block_size or self.config.leagle_block_size
+        masks, dynamic_windows = self._rollout_plans(
+            position_ids, contiguous_positions, block_size
+        )
         offsets = tuple(range(0, num_tokens, block_size))
+        if self.shared_rollout:
+            context_kv, positions, rope = self._shared_rollout_inputs(
+                context, context_kv, position_ids, num_tokens, block_size
+            )
         for block, step in enumerate(offsets):
             width = min(block_size, num_tokens - step)
-            query_positions = position_ids[:, -1:] + 1 + step
-            masks = {
-                window: None
-                if skip_full_mask and window is None
-                else self._create_mask(
+            if self.shared_rollout:
+                query_positions = positions[:, block : block + 1]
+                embeddings = tuple(value[:, block : block + 1] for value in rope)
+            else:
+                query_positions = position_ids[:, -1:] + 1 + step
+                embeddings = None
+            for window in dynamic_windows:
+                masks[window] = self._create_mask(
                     rollout_mask(
                         position_ids[0],
                         query_positions[0, 0],
@@ -984,8 +1133,6 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
                     length + block + 1,
                     hidden_states.device,
                 )
-                for window in windows
-            }
             logits, state, caches, _ = self._step(
                 tokens,
                 state,
@@ -997,32 +1144,55 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
                 context_kv=context_kv,
                 use_candidate_head=self.candidate_head_enabled,
                 block_width=width,
+                position_embeddings=embeddings,
+                fuse_output_norm=(
+                    self.fused_add_rms_norm
+                    and self.config.loop_mode == "full"
+                    and width == 1
+                ),
             )
-            tokens, logits = self._sample_proposal(logits, temperature)
+            tokens, logits = self._sample_proposal(
+                logits, temperature, probability_buffer, step
+            )
             proposals.append(tokens)
-            if width > 1:
-                tokens = tokens.unsqueeze(1)
-            if return_logits:
+            tokens = tokens.unsqueeze(1) if width > 1 else tokens
+            if return_logits and probability_buffer is None:
                 all_logits.append(logits)
-        scores = (
-            None
-            if not return_logits
-            else SparseCandidateLogits.concatenate(all_logits)
-            if isinstance(all_logits[0], SparseCandidateLogits)
-            else torch.cat(all_logits, dim=1)
-        )
+        scores = self._proposal_scores(all_logits, probability_buffer, num_tokens)
         return torch.cat(proposals, dim=1), scores
 
-    def _sample_proposal(self, logits, temperature):
+    @staticmethod
+    def _proposal_scores(all_logits, probability_buffer, num_tokens):
+        if probability_buffer is not None:
+            return probability_buffer.prefix(num_tokens)
+        if not all_logits:
+            return None
+        if isinstance(all_logits[0], SparseCandidateLogits):
+            return SparseCandidateLogits.concatenate(all_logits)
+        return torch.cat(all_logits, dim=1)
+
+    def _sample_proposal(self, logits, temperature, probability_buffer=None, step=0):
+        if probability_buffer is not None:
+            tokens = probability_buffer.sample(
+                logits, temperature, step, self._target_token_ids
+            )
+            return tokens, None
         if isinstance(logits, SparseCandidateLogits):
-            tokens = self._target_token_ids(logits.sample(temperature))
+            tokens = self._target_token_ids(
+                logits.sample(temperature, fast_temp_one=self.fast_temp_one)
+            )
             logits = SparseCandidateLogits(
                 self._target_token_ids(logits.indices),
                 logits.values,
                 self.config.target_vocab_size,
             )
             return tokens, logits
-        return self._target_token_ids(sample_from_logits(logits, temperature)), logits
+        sampled = (
+            sample_from_logits(logits, temperature, fast_temp_one=True)
+            if self.fast_temp_one
+            else sample_from_logits(logits, temperature)
+        )
+        return self._target_token_ids(sampled), logits
 
     @classmethod
     def from_training_args(cls, verifier_config, t2d=None, d2t=None, **kwargs):

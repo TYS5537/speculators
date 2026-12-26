@@ -50,12 +50,16 @@ class ReusableDraftKV(StaticDraftKV):
         super().__init__(capacity)
         self.verified_length = 0
 
-    def begin_round(self, context_key, context_value):
+    def _prefix_length(self, context_key, context_value):
         if torch.is_grad_enabled():
             raise ValueError("Reusable draft KV is inference-only")
         length = context_key.shape[-2]
         if length < self.verified_length or context_key.shape != context_value.shape:
             raise ValueError("Reusable draft KV requires a growing verified prefix")
+        return length
+
+    def begin_round(self, context_key, context_value):
+        length = self._prefix_length(context_key, context_value)
         # Drop accepted AND rejected synthetic states. Both must be replaced by
         # the target-conditioned projections, never promoted to verified context.
         self.length = self.verified_length
@@ -64,3 +68,132 @@ class ReusableDraftKV(StaticDraftKV):
             context_value[..., self.verified_length : length, :],
         )
         self.verified_length = length
+
+
+class SharedRolloutKV(ReusableDraftKV):
+    """Borrow a shared decoder's prefix storage for a single attention visit."""
+
+    def __init__(self, prefix: StaticKVBuffer):
+        super().__init__(prefix.capacity)
+        self.prefix = prefix
+
+    def begin_round(self, context_key, context_value):
+        length = self._prefix_length(context_key, context_value)
+        if (
+            not length
+            or length != self.prefix.length
+            or context_key.data_ptr() != self.prefix.key.data_ptr()
+            or context_value.data_ptr() != self.prefix.value.data_ptr()
+        ):
+            raise ValueError("Shared rollout KV requires its own verified prefix")
+        # append_draft advances only this cursor. Next round, the prefix owner
+        # writes real projections over the synthetic suffix, even on acceptance.
+        self.key, self.value = self.prefix.key, self.prefix.value
+        self.length = self.verified_length = length
+
+
+class SlidingWindowKV(StaticKVBuffer):
+    """Mirror verified rows so any window fits in one ordered tensor view.
+
+    The first W rows are authoritative. The mirror serves wrapped reads and
+    its unused suffix can hold speculative rows. The request cursor remains
+    absolute for RoPE and rollback, regardless of the number of retained rows.
+    """
+
+    def __init__(self, capacity, window, max_draft_tokens):
+        super().__init__(capacity)
+        if window < 1 or max_draft_tokens < 1:
+            raise ValueError("Sliding KV needs a positive window and draft budget")
+        self.window = window
+        self.max_draft_tokens = max_draft_tokens
+        self.start = 0
+        self.rows = (None, None)
+
+    def owns(self, key, value):
+        return self.length and key is self.rows[0] and value is self.rows[1]
+
+    def _store(self, rows, storage, offset):
+        if (
+            rows.shape[:-2] != storage.shape[:-2]
+            or rows.shape[-1] != storage.shape[-1]
+            or rows.dtype != storage.dtype
+            or rows.device != storage.device
+        ):
+            raise ValueError("Sliding KV cannot change shape, device or dtype")
+        count = rows.shape[-2]
+        first = min(count, self.window - offset)
+        # A wrap already writes the second copy of the leading rows.
+        storage[..., offset : offset + count, :].copy_(rows)
+        mirror = self.window + offset
+        storage[..., mirror : mirror + first, :].copy_(rows[..., :first, :])
+        if first < count:
+            storage[..., : count - first, :].copy_(rows[..., first:, :])
+
+    def append(self, key, value, *, verified_length=None):
+        if torch.is_grad_enabled():
+            raise ValueError("Sliding KV is inference-only")
+        count = key.shape[-2]
+        end = self.length + count if verified_length is None else verified_length
+        if (
+            key.shape != value.shape
+            or not self.length < end <= self.capacity
+            or not min(self.window, end - self.length) <= count <= end - self.length
+        ):
+            raise ValueError(
+                "Sliding KV needs the new verified suffix up to its window"
+            )
+        if self.key is None:
+            # Sequence-major storage allows direct BSND reads of any slice.
+            batch, heads, _, dim = key.shape
+            shape = (batch, 2 * self.window + self.max_draft_tokens, heads, dim)
+            self.key = key.new_empty(shape).transpose(1, 2)
+            self.value = value.new_empty(shape).transpose(1, 2)
+        count = min(count, self.window)
+        offset = (end - count) % self.window
+        self._store(key[..., -count:, :], self.key, offset)
+        self._store(value[..., -count:, :], self.value, offset)
+        self.length = end
+        self.start = max(end - self.window, 0) % self.window
+        span = slice(self.start, self.start + min(end, self.window))
+        self.rows = self.key[..., span, :], self.value[..., span, :]
+        return self.rows
+
+
+class SlidingRolloutKV(ReusableDraftKV):
+    """Append once after the live verified view, leaving its cursor untouched."""
+
+    def __init__(self, prefix: SlidingWindowKV):
+        super().__init__(prefix.capacity)
+        self.prefix = prefix
+
+    def begin_round(self, context_key, context_value):
+        if torch.is_grad_enabled():
+            raise ValueError("Sliding draft KV is inference-only")
+        slot = self.prefix
+        if not slot.owns(context_key, context_value):
+            raise ValueError("Sliding draft KV requires its own verified prefix")
+        self.key, self.value = slot.key, slot.value
+        self.length = self.verified_length = slot.length
+        self.tail = slot.start + context_key.shape[-2]
+
+    def append_draft(self, context_key, context_value, key, value):
+        if torch.is_grad_enabled():
+            raise ValueError("Sliding draft KV is inference-only")
+        if self.verified_length != self.prefix.length or not self.prefix.owns(
+            context_key, context_value
+        ):
+            raise ValueError("Sliding draft KV requires its current verified prefix")
+        step = self.length - self.verified_length
+        if (
+            self.length >= self.capacity
+            or step >= self.prefix.max_draft_tokens
+            or key.shape != value.shape
+            or key.shape != (*self.key.shape[:-2], 1, self.key.shape[-1])
+        ):
+            raise ValueError("Sliding draft KV requires one row within capacity")
+        end = self.tail + step + 1
+        self.key[..., end - 1 : end, :].copy_(key)
+        self.value[..., end - 1 : end, :].copy_(value)
+        self.length += 1
+        span = slice(max(0, end - self.prefix.window), end)
+        return self.key[..., span, :], self.value[..., span, :]

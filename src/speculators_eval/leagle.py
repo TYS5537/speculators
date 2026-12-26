@@ -287,17 +287,36 @@ def candidate_head_settings(args, config=None):
     }
 
 
-def optimization_settings(args, config=None, *, head_settings=None):
-    settings = {
-        name: getattr(args, f"leagle_{name}", False) for name in LEAGLE_OPTIMIZATIONS
-    }
+def _resolve_rollout_storage(settings, *, reuse_prefix):
+    if settings["swa_ring_kv"]:
+        settings["shared_rollout"] = True
+        settings["reuse_rollout_buffers"] = True
+    if settings["swa_ring_kv"] or settings["decode_attention"]:
+        settings["swa_window_kv"] = True
+    if settings["fused_qk_rope"]:
+        settings["shared_rollout"] = True
+    if settings["shared_rollout"]:
+        settings["static_kv"] = True
+        if reuse_prefix:
+            settings["reuse_rollout_buffers"] = True
     if settings["reuse_rollout_buffers"] and (
-        not settings["static_kv"] or getattr(args, "no_draft_kv_reuse", False)
+        not settings["static_kv"] or not reuse_prefix
     ):
         raise ValueError(
             "Rollout buffer reuse requires --leagle-static-kv and "
             "cannot use --no-draft-kv-reuse"
         )
+
+
+def optimization_settings(args, config=None, *, head_settings=None):
+    settings = {
+        name: getattr(args, f"leagle_{name}", False) for name in LEAGLE_OPTIMIZATIONS
+    }
+    if settings["fused_sampling"]:
+        settings["reuse_draft_probs"] = True
+    _resolve_rollout_storage(
+        settings, reuse_prefix=not getattr(args, "no_draft_kv_reuse", False)
+    )
     if config and any(settings.values()):
         if config.get("speculators_model_type") != "leagle":
             raise ValueError(
@@ -311,6 +330,12 @@ def optimization_settings(args, config=None, *, head_settings=None):
             if not head_settings["rerank"]:
                 raise ValueError("Sparse candidates require candidate reranking")
     return settings
+
+
+def _probability_diagnostics(args):
+    return args.temperature > 0 and not getattr(
+        args, "leagle_skip_prob_diagnostics", False
+    )
 
 
 def _initialize_svd_head(draft, settings):
@@ -464,7 +489,7 @@ def save_provenance(args, draft_config=None, *, argv=None, persistent=False):
             "rebuild-each-round" if args.no_draft_kv_reuse else "verified-prefix-only"
         ),
         "online_speedup_benchmark": False,
-        "probability_diagnostics_available": args.temperature > 0,
+        "probability_diagnostics_available": _probability_diagnostics(args),
         "persistent_workers": args.persistent_workers
         or persistent
         or args.worker_job_stream,
@@ -508,7 +533,9 @@ def evaluate_dataset(path, runner, args, stop_token_ids):
     indexed = data.shard_records(
         selected, shard_index=args.worker_shard_index, num_shards=args.worker_num_shards
     )
-    stats = reporting.EvalStats(probability_diagnostics_available=args.temperature > 0)
+    stats = reporting.EvalStats(
+        probability_diagnostics_available=_probability_diagnostics(args)
+    )
     artifacts = []
     progress = WorkerProgress(args.worker_progress_path)
     progress.update(0)

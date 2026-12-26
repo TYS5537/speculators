@@ -132,12 +132,28 @@ def test_static_buffer_bounds_storage_and_prefix_integrity():
             buffer.append(key, key)
 
 
-def test_eval_flags_reach_workers_and_provenance(tmp_path):
+@pytest.mark.parametrize("diagnostics", [False, True])
+def test_eval_flags_reach_workers_and_provenance(tmp_path, diagnostics):
     args = save_fixture(tmp_path)
     _, draft = make_real_models(candidate_head=True)
+    decoder = draft.config.transformer_layer_config
+    decoder.sliding_window = 2
+    decoder.use_sliding_window = True
+    decoder.layer_types = ["sliding_attention"]
     draft.save_pretrained(args.draft_model)
     args.leagle_sparse_candidates = args.leagle_static_kv = True
     args.leagle_reuse_rollout_buffers = True
+    args.leagle_fused_add_rms_norm = True
+    args.leagle_fused_qk_rope = True
+    args.leagle_reuse_draft_probs = True
+    args.leagle_swa_ring_kv = True
+    args.leagle_decode_attention = True
+    args.leagle_fused_input = True
+    args.leagle_fast_temp_one = True
+    args.leagle_fused_sampling = True
+    args.leagle_fused_ffn = True
+    args.leagle_reduce_host_sync = True
+    args.leagle_skip_prob_diagnostics = not diagnostics
     args.temperature, args.check_greedy = 1.0, False
     entrypoint = Path("scripts/evaluate/leagle_offline_eval.py")
     command = parallel.worker_command(
@@ -152,16 +168,110 @@ def test_eval_flags_reach_workers_and_provenance(tmp_path):
     assert child.leagle_sparse_candidates
     assert child.leagle_static_kv
     assert child.leagle_reuse_rollout_buffers
-    leagle.run(args, entrypoint=entrypoint)
-    metadata = json.loads((args.output_dir / "eval_config.json").read_text())
-    assert metadata["experimental_optimizations"] == {
+    expected = {
         "sparse_candidates": True,
         "static_kv": True,
         "reuse_rollout_buffers": True,
+        "shared_rollout": True,
+        "swa_window_kv": True,
+        "swa_ring_kv": True,
+        "decode_attention": True,
+        "fused_input": True,
+        "fast_temp_one": True,
+        "fused_sampling": True,
+        "skip_prob_diagnostics": not diagnostics,
+        "fused_ffn": True,
+        "fused_add_rms_norm": True,
+        "fused_qk_rope": True,
+        "reuse_draft_probs": True,
+        "reduce_host_sync": True,
         "static_target_kv": False,
         "selective_target_hidden_states": False,
         "share_output_head": False,
     }
+    assert leagle.optimization_settings(child) == expected
+    leagle.run(args, entrypoint=entrypoint)
+    metadata = json.loads((args.output_dir / "eval_config.json").read_text())
+    assert metadata["algorithm"] == "leagle"
+    assert metadata["experimental_optimizations"] == expected
+    assert metadata["probability_diagnostics_available"] is diagnostics
+    rows = json.loads((args.output_dir / "summary.json").read_text())
+    assert rows[0]["probability_diagnostics_available"] is diagnostics
+    assert json.loads(rows[0]["position_accept_rates"])
+    assert (
+        bool(json.loads(rows[0]["position_support_accept_rate_means"])) is diagnostics
+    )
+    samples = (args.output_dir / "artifacts/toy.jsonl").read_text().splitlines()
+    assert samples
+    for line in samples:
+        sample = json.loads(line)
+        assert sample["proposal_lengths"]
+        assert bool(sample["support_accept_rate_lists"]) is diagnostics
+        assert bool(sample["accept_prob_lists"]) is diagnostics
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "shared_rollout",
+        "fused_ffn",
+        "reduce_host_sync",
+        "fused_add_rms_norm",
+        "fused_qk_rope",
+        "reuse_draft_probs",
+        "swa_window_kv",
+        "swa_ring_kv",
+        "decode_attention",
+        "fused_input",
+        "fast_temp_one",
+        "fused_sampling",
+        "skip_prob_diagnostics",
+    ],
+)
+def test_inference_flags_are_opt_in(name):
+    parser = leagle.build_parser()
+    args = [
+        "--verifier-model",
+        "target",
+        "--draft-model",
+        "draft",
+        "--datasets-root",
+        ".",
+    ]
+    flag = "leagle-" + name.replace("_", "-")
+    defaults = leagle.optimization_settings(parser.parse_args(args))
+    assert not any(defaults.values())
+    enabled = leagle.optimization_settings(parser.parse_args([*args, "--" + flag]))
+    expected = {**defaults, name: True}
+    if name in ("shared_rollout", "fused_qk_rope", "swa_ring_kv"):
+        expected.update(shared_rollout=True, static_kv=True, reuse_rollout_buffers=True)
+    if name in ("swa_ring_kv", "decode_attention"):
+        expected["swa_window_kv"] = True
+    if name == "fused_sampling":
+        expected["reuse_draft_probs"] = True
+    assert enabled == expected
+    disabled = parser.parse_args([*args, "--" + flag, "--no-" + flag])
+    assert leagle.optimization_settings(disabled) == defaults
+    with pytest.raises(ValueError, match="EAGLE3"):
+        leagle.optimization_settings(
+            parser.parse_args([*args, "--" + flag]),
+            {"speculators_model_type": "eagle3"},
+        )
+
+
+def test_ring_requires_a_cached_prefix():
+    args = SimpleNamespace(leagle_swa_ring_kv=True, no_draft_kv_reuse=True)
+    with pytest.raises(ValueError, match="--no-draft-kv-reuse"):
+        leagle.optimization_settings(args)
+
+
+@pytest.mark.parametrize("name", ["leagle_shared_rollout", "leagle_fused_qk_rope"])
+def test_shared_rollout_respects_cache_opt_out(name):
+    args = SimpleNamespace(no_draft_kv_reuse=True, **{name: True})
+    settings = leagle.optimization_settings(args)
+    assert settings["shared_rollout"]
+    assert settings["static_kv"]
+    assert not settings["reuse_rollout_buffers"]
 
 
 @pytest.mark.parametrize("reuse", [False, True])
@@ -182,15 +292,16 @@ def test_static_caches_are_reset_per_request(reuse):
     check_greedy_output(target, torch.tensor([[5, 9, 2]]), results[0], 13, [])
 
 
+@pytest.mark.parametrize("reduce_sync", [False, True])
 def test_static_full_attention_avoids_masks_but_irregular_positions_fall_back(
-    monkeypatch,
+    monkeypatch, reduce_sync
 ):
     _, draft = make_real_models(candidate_head=True)
     hidden, anchor = torch.randn(1, 3, 32), torch.tensor([[5]])
     for positions in (torch.tensor([[0, 1, 2]]), torch.tensor([[0, 8, 2]])):
         draft.set_inference_optimizations()
         reference = draft.propose(hidden, anchor, position_ids=positions, num_tokens=4)
-        draft.set_inference_optimizations(static_kv=True)
+        draft.set_inference_optimizations(static_kv=True, reduce_host_sync=reduce_sync)
         calls = []
         original = draft._create_mask
 

@@ -1,8 +1,17 @@
 """Masks for parallel training of independent autoregressive trajectories."""
 
 from bisect import bisect_right
+from dataclasses import dataclass
 
 import torch
+
+
+@dataclass(frozen=True)
+class DecodePlan:
+    """One query, with every key in the indicated suffix visible."""
+
+    window: int | None
+    use_kernel: bool
 
 
 def _first_visible_step(step, window, block_offsets):

@@ -6,6 +6,7 @@ import torch
 from transformers import DynamicCache, GenerationConfig
 
 from speculators.models.leagle import LEagleDraftModel
+from speculators.models.leagle.proposal_probs import DraftProbabilities
 from speculators.models.leagle.sparse_candidates import SparseCandidateLogits
 from speculators.proposals.sampling import (
     logits_to_probs,
@@ -92,8 +93,46 @@ def _truncate_accepted_stop(draft_ids, accepted, stop_token_ids):
     return accepted, False
 
 
+def _read_round_decision(matches, tokens, stop_token_ids, *, valid_q=None):
+    """Read a single short vector instead of synchronizing on each decision.
+
+    Greedy verification supplies the target IDs, including the extra token.
+    Sampled verification only knows the draft IDs until it draws a continuation.
+    """
+    stop_ids = _stop_tensor(tokens, stop_token_ids)
+    fields = [matches[0]]
+    if valid_q is not None:
+        fields.append(valid_q[0])
+    if stop_ids.numel():
+        fields.append(torch.isin(tokens[0], stop_ids))
+    flags = torch.cat(fields).tolist() if len(fields) > 1 else fields[0].tolist()
+    count = matches.shape[1]
+    if valid_q is not None and not all(flags[count : 2 * count]):
+        raise ValueError("Sampled draft tokens must have positive finite q")
+    stops = flags[-tokens.shape[1] :] if stop_ids.numel() else []
+    accepted = 0
+    for match in flags[:count]:
+        if not match:
+            break
+        accepted += 1
+        if stops and stops[accepted - 1]:
+            return accepted, True, False
+    next_stopped = valid_q is None and bool(stops) and stops[accepted]
+    return accepted, False, next_stopped
+
+
+def _probabilities(draft_model, logits, temperature):
+    if getattr(draft_model, "fast_temp_one", False):
+        return logits_to_probs(logits, temperature, fast_temp_one=True)
+    return logits_to_probs(logits, temperature)
+
+
 def _draft_probabilities(draft_model, logits, temperature, target_vocab_size):
-    probs = logits_to_probs(logits, temperature)
+    probs = (
+        logits.values
+        if isinstance(logits, DraftProbabilities)
+        else _probabilities(draft_model, logits, temperature)
+    )
     if not draft_model.use_draft_vocab:
         if probs.shape[-1] != target_vocab_size:
             raise ValueError("Full draft and target vocabularies must match")
@@ -108,24 +147,31 @@ def _draft_probabilities(draft_model, logits, temperature, target_vocab_size):
 
 def _proposal_statistics(draft_model, logits, temperature, target_probs, draft_ids):
     count = draft_ids.shape[1]
-    if isinstance(logits, SparseCandidateLogits):
+    diagnostics = not getattr(draft_model, "skip_prob_diagnostics", False)
+    cached = isinstance(logits, DraftProbabilities)
+    if isinstance(logits, SparseCandidateLogits) or (
+        cached and logits.indices is not None
+    ):
         if logits.vocab_size != target_probs.shape[-1]:
             raise ValueError("Sparse proposal IDs must use the target vocabulary")
-        probs = logits_to_probs(logits.values, temperature)
-        selected = (probs * (logits.indices == draft_ids.unsqueeze(-1))).sum(-1)
-        supported_p = target_probs[:, :count].gather(-1, logits.indices)
-        return (
-            (logits.indices, probs),
-            selected,
-            torch.minimum(supported_p, probs).sum(-1),
+        probs = (
+            logits.values
+            if cached
+            else _probabilities(draft_model, logits.values, temperature)
         )
+        selected = (probs * (logits.indices == draft_ids.unsqueeze(-1))).sum(-1)
+        overlap = None
+        if diagnostics:
+            supported_p = target_probs[:, :count].gather(-1, logits.indices)
+            overlap = torch.minimum(supported_p, probs).sum(-1)
+        return (logits.indices, probs), selected, overlap
     probs = _draft_probabilities(
         draft_model, logits, temperature, target_probs.shape[-1]
     )
     return (
         probs,
         probs.gather(-1, draft_ids.unsqueeze(-1)).squeeze(-1),
-        torch.minimum(target_probs[:, :count], probs).sum(-1),
+        torch.minimum(target_probs[:, :count], probs).sum(-1) if diagnostics else None,
     )
 
 
@@ -154,30 +200,36 @@ def _verify_sampled(
 ):
     """Verify sampled q tokens against p and draw the corrected continuation."""
     count = draft_ids.shape[1]
-    target_probs = logits_to_probs(target_logits, temperature)
+    target_probs = _probabilities(draft_model, target_logits, temperature)
     accept_probs = target_probs.new_empty((1, 0))
-    support_rates = target_probs.new_empty((1, 0))
-    accepted = 0
+    support_rates = (
+        None if getattr(draft_model, "skip_prob_diagnostics", False) else accept_probs
+    )
+    accepted, stopped = 0, False
     if count:
         if draft_logits is None:
             raise ValueError("Sampled proposals must return their conditional logits")
         draft_probs, selected_q, support_rates = _proposal_statistics(
             draft_model, draft_logits, temperature, target_probs, draft_ids
         )
-        if not torch.all(torch.isfinite(selected_q) & (selected_q > 0)):
+        reduce_sync = getattr(draft_model, "reduce_host_sync", False)
+        valid_q = torch.isfinite(selected_q) & (selected_q > 0)
+        if not reduce_sync and not torch.all(valid_q):
             raise ValueError("Sampled draft tokens must have positive finite q")
         selected_p = (
             target_probs[:, :count].gather(-1, draft_ids.unsqueeze(-1)).squeeze(-1)
         )
         accept_probs = (selected_p / selected_q).clamp(max=1.0)
-        accepted = int(
-            (torch.rand_like(accept_probs) < accept_probs)
-            .long()
-            .cumprod(-1)
-            .sum()
-            .item()
-        )
-    accepted, stopped = _truncate_accepted_stop(draft_ids, accepted, stop_token_ids)
+        matches = torch.rand_like(accept_probs) < accept_probs
+        if reduce_sync:
+            accepted, stopped, _ = _read_round_decision(
+                matches, draft_ids, stop_token_ids, valid_q=valid_q
+            )
+        else:
+            accepted = int(matches.long().cumprod(-1).sum().item())
+            accepted, stopped = _truncate_accepted_stop(
+                draft_ids, accepted, stop_token_ids
+            )
     effective_count = accepted if stopped else count
     next_token = None
     if not stopped:
@@ -190,6 +242,8 @@ def _verify_sampled(
             next_token = sample_from_probs(residual).unsqueeze(-1)
         else:
             next_token = sample_from_probs(target_probs[:, count]).unsqueeze(-1)
+    if support_rates is None:
+        return accepted, stopped, next_token, None, None
     probabilities = accept_probs[0, :effective_count]
     support = support_rates[0, :effective_count]
     return (
@@ -297,7 +351,9 @@ def _generate_speculative(  # noqa: C901 -- Explicit acceptance, EOS and KV roll
         logits_to_keep=1,
     )
     output_ids[:, input_length : input_length + 1] = sample_from_logits(
-        output.logits[:, -1:], temperature
+        output.logits[:, -1:],
+        temperature,
+        fast_temp_one=getattr(draft_model, "fast_temp_one", False),
     )
     end = input_length + 1
     if max_new_tokens == 1 or _contains_stop(
@@ -306,10 +362,29 @@ def _generate_speculative(  # noqa: C901 -- Explicit acceptance, EOS and KV roll
         return _response(output_ids[:, :end], input_length, [], [])
 
     native_leagle = propose is None and isinstance(draft_model, LEagleDraftModel)
+    reduce_sync = getattr(draft_model, "reduce_host_sync", False)
+    # Keep compatibility with existing greedy-only proposal callbacks.
+    proposal_kwargs = {"temperature": temperature} if temperature else {}
+    if native_leagle and temperature == 0:
+        proposal_kwargs["return_logits"] = False
+    elif native_leagle and draft_model.reuse_draft_probs and max_new_tokens > 2:  # noqa: PLR2004
+        proposal_kwargs["probability_buffer"] = DraftProbabilities.allocate(
+            draft_model, min(spec_tokens, max_new_tokens - 2), input_ids.device
+        )
+    if native_leagle and (
+        reduce_sync or draft_model.shared_rollout or draft_model.swa_window_kv
+    ):
+        # Every call below uses a prefix of this request's arange.
+        proposal_kwargs["contiguous_positions"] = True
     if draft_kv_reuse and max_new_tokens > 2:  # noqa: PLR2004 -- Anchor + bonus need no draft.
         from speculators_eval.eagle_cache import cached_proposal  # noqa: PLC0415
 
-        propose = cached_proposal(draft_model, propose, capacity=max_length)
+        propose = cached_proposal(
+            draft_model,
+            propose,
+            capacity=max_length,
+            max_draft_tokens=min(spec_tokens, max_new_tokens - 2),
+        )
     initial_features = _features(output, draft_model.target_layer_ids)
     context = initial_features.new_empty((1, max_length, initial_features.shape[-1]))
     context[:, :input_length] = initial_features
@@ -319,10 +394,6 @@ def _generate_speculative(  # noqa: C901 -- Explicit acceptance, EOS and KV roll
         start = end - 1  # Known anchor, not yet processed by the target.
         count = min(spec_tokens, max_length - end - 1)  # Reserve a bonus token.
         anchor = output_ids[:, start:end]
-        # Keep compatibility with existing greedy-only proposal callbacks.
-        proposal_kwargs = {"temperature": temperature} if temperature else {}
-        if native_leagle and temperature == 0:
-            proposal_kwargs["return_logits"] = False
         draft_logits = None
         if count and propose is not None:
             draft_ids, draft_logits = propose(
@@ -351,6 +422,7 @@ def _generate_speculative(  # noqa: C901 -- Explicit acceptance, EOS and KV roll
             use_cache=True,
             output_hidden_states=True,
         )
+        next_stopped = None
         if temperature > 0:
             accepted, stopped, next_token, accept_probs, support_rates = (
                 _verify_sampled(
@@ -363,11 +435,19 @@ def _generate_speculative(  # noqa: C901 -- Explicit acceptance, EOS and KV roll
                     defer_statistics=True,
                 )
             )
-            accept_prob_lists.append(accept_probs)
-            support_accept_rate_lists.append(support_rates)
+            if accept_probs is not None:
+                accept_prob_lists.append(accept_probs)
+                support_accept_rate_lists.append(support_rates)
         else:
             target_ids = output.logits.argmax(dim=-1)
-            accepted, stopped = _accepted_prefix(draft_ids, target_ids, stop_token_ids)
+            if reduce_sync:
+                accepted, stopped, next_stopped = _read_round_decision(
+                    draft_ids.eq(target_ids[:, :count]), target_ids, stop_token_ids
+                )
+            else:
+                accepted, stopped = _accepted_prefix(
+                    draft_ids, target_ids, stop_token_ids
+                )
             next_token = target_ids[:, accepted : accepted + 1]
         proposal_lengths.append(accepted if stopped else count)
         accepted_lengths.append(accepted)
@@ -382,9 +462,11 @@ def _generate_speculative(  # noqa: C901 -- Explicit acceptance, EOS and KV roll
         # rejected suffix before another round can observe its KV or features.
         committed = accepted + 1
         cache.crop(start + committed)
-        if end >= max_length or _contains_stop(
-            output_ids[:, end - 1 : end], stop_token_ids
-        ):
+        if end >= max_length:
+            break
+        if next_stopped is None:
+            next_stopped = _contains_stop(next_token, stop_token_ids)
+        if next_stopped:
             break
         context[:, start : start + committed] = _features(
             output, draft_model.target_layer_ids

@@ -6,7 +6,13 @@ import torch
 from transformers import DynamicCache
 
 from speculators.models.leagle import LEagleDraftModel
-from speculators.models.leagle.cache import ReusableDraftKV, StaticKVBuffer
+from speculators.models.leagle.cache import (
+    ReusableDraftKV,
+    SharedRolloutKV,
+    SlidingRolloutKV,
+    SlidingWindowKV,
+    StaticKVBuffer,
+)
 from speculators.models.utils import validate_kv_reuse_rope
 from speculators_eval.eagle3_decoding import propose_eagle3
 
@@ -20,13 +26,16 @@ def _validate_rope(draft):
 class LEagleCachedProposer:
     """Reuse real target context projections, independently of per-loop draft KV."""
 
-    def __init__(self, draft, *, capacity=None):
+    def __init__(self, draft, *, capacity=None, max_draft_tokens=None):
         _validate_rope(draft)
         self.draft = draft
         self.length = 0
         self.context_kv = []
+        self._ring_budget = None
+        self._prefix_limit = None
+        self.layers = tuple(draft.layers)
         self.buffers = (
-            [StaticKVBuffer(capacity) for _ in draft.layers]
+            [StaticKVBuffer(capacity) for _ in self.layers]
             if draft.static_kv and capacity is not None
             else None
         )
@@ -34,11 +43,52 @@ class LEagleCachedProposer:
             raise ValueError(
                 "Static verified-prefix KV requires an explicit request capacity"
             )
-        self.rollout_buffers = (
-            [ReusableDraftKV(capacity) for _ in range(draft.config.attention_depth)]
-            if draft.reuse_rollout_buffers
-            else None
-        )
+        self.rollout_buffers = None
+        if (
+            draft.reuse_rollout_buffers
+            and draft.shared_rollout
+            and draft.config.attention_depth == len(draft.layers)
+        ):
+            # Repeated attention visits need separate suffixes. A single visit
+            # per layer (including FFN-only loops) can use its prefix's tail.
+            self.rollout_buffers = [SharedRolloutKV(slot) for slot in self.buffers]
+            if draft.swa_ring_kv:
+                # The caller supplies the position contract at proposal time.
+                self._ring_budget = max_draft_tokens or 0
+        elif draft.reuse_rollout_buffers:
+            self.rollout_buffers = [
+                ReusableDraftKV(capacity) for _ in range(draft.config.attention_depth)
+            ]
+
+    def _configure_ring(self, contiguous_positions, num_tokens):
+        draft = self.draft
+        width = draft._inference_block_size or draft.config.leagle_block_size  # noqa: SLF001
+        eligible = contiguous_positions and width == 1
+        if self.length and eligible and num_tokens <= self._ring_budget:
+            return
+        # A direct caller can change its budget or lose the contiguous-position
+        # guarantee. Rebuild from the supplied real features in either case.
+        capacity = self.buffers[0].capacity
+        budget = max(self._ring_budget, num_tokens)
+        self.length = 0
+        self.context_kv = []
+        self._ring_budget = self._prefix_limit = None
+        self.buffers, self.rollout_buffers = [], []
+        windows = []
+        for layer in self.layers:
+            window = layer.self_attn.sliding_window
+            if eligible and window and 2 * window + budget < capacity:
+                slot = SlidingWindowKV(capacity, window, budget)
+                rollout = SlidingRolloutKV(slot)
+                windows.append(window)
+                self._ring_budget = budget
+            else:
+                slot = StaticKVBuffer(capacity)
+                rollout = SharedRolloutKV(slot)
+            self.buffers.append(slot)
+            self.rollout_buffers.append(rollout)
+        if len(windows) == len(self.layers):
+            self._prefix_limit = max(windows)
 
     @torch.inference_mode()
     def __call__(
@@ -51,6 +101,8 @@ class LEagleCachedProposer:
         num_tokens,
         temperature=0.0,
         return_logits=True,
+        contiguous_positions=False,
+        probability_buffer=None,
     ):
         length = hidden_states.shape[1]
         if draft is not self.draft or draft.training:
@@ -63,29 +115,18 @@ class LEagleCachedProposer:
             raise ValueError(
                 "Expected verified prefix features and tokens plus one anchor"
             )
+        if self._ring_budget is not None:
+            self._configure_ring(contiguous_positions, num_tokens)
         # Only newly VERIFIED target features enter this cache. The preceding
         # round's predicted states are never valid substitutes, even on acceptance.
-        suffix = draft.hidden_norm(draft.fc(hidden_states[:, self.length :]))
-        rope = draft.rotary_emb(suffix, position_ids[:, self.length :])
-        updated = []
-        for index, layer in enumerate(draft.layers):
-            key, value = layer.self_attn.project_context(suffix, rope)
-            if self.buffers is not None:
-                key, value = self.buffers[index].append(key, value)
-            elif self.context_kv:
-                old_key, old_value = self.context_kv[index]
-                key = torch.cat([old_key, key], dim=-2)
-                value = torch.cat([old_value, value], dim=-2)
-            updated.append((key, value))
-        self.context_kv = updated
-        self.length = length
-        rollout_kwargs = {}
-        if self.rollout_buffers is not None:
-            for index, buffer in zip(
-                draft.config.attention_layer_indices, self.rollout_buffers, strict=True
-            ):
-                buffer.begin_round(*self.context_kv[index])
-            rollout_kwargs["rollout_buffers"] = self.rollout_buffers
+        start = self.length
+        if self._prefix_limit is not None:
+            start = max(start, length - self._prefix_limit)
+        verified = hidden_states[:, start:]
+        suffix = draft.hidden_norm(draft.fc(verified))
+        initial_state = suffix[:, -1:]
+        rope = draft.rotary_emb(suffix, position_ids[:, start:])
+        self._append_verified(suffix, rope, length)
         return draft.propose(
             hidden_states,
             input_ids[:, -1:],
@@ -93,16 +134,45 @@ class LEagleCachedProposer:
             num_tokens=num_tokens,
             temperature=temperature,
             return_logits=return_logits,
-            prepared_context=(suffix[:, -1:], self.context_kv),
-            **rollout_kwargs,
+            contiguous_positions=contiguous_positions,
+            prepared_context=(initial_state, self.context_kv),
+            rollout_buffers=self.rollout_buffers,
+            probability_buffer=probability_buffer,
         )
 
+    def _append_verified(self, suffix, rope, length):
+        updated = []
+        for index, layer in enumerate(self.layers):
+            key, value = layer.self_attn.project_context(suffix, rope)
+            if self.buffers is not None:
+                slot = self.buffers[index]
+                if isinstance(slot, SlidingWindowKV):
+                    key, value = slot.append(key, value, verified_length=length)
+                else:
+                    key, value = slot.append(key, value)
+            elif self.context_kv:
+                old_key, old_value = self.context_kv[index]
+                key = torch.cat([old_key, key], dim=-2)
+                value = torch.cat([old_value, value], dim=-2)
+            updated.append((key, value))
+        self.context_kv = updated
+        self.length = length
+        if self.rollout_buffers is not None:
+            for index, buffer in zip(
+                self.draft.config.attention_layer_indices,
+                self.rollout_buffers,
+                strict=True,
+            ):
+                buffer.begin_round(*self.context_kv[index])
 
-def cached_proposal(draft, propose, *, capacity=None):
+
+def cached_proposal(draft, propose, *, capacity=None, max_draft_tokens=None):
     """Create one cache per generation; custom proposal callbacks are unchanged."""
     if propose is propose_eagle3:
         _validate_rope(draft)
         return partial(propose_eagle3, prefix_cache=DynamicCache())
     if propose is None and isinstance(draft, LEagleDraftModel):
-        return LEagleCachedProposer(draft, capacity=capacity)
+        return LEagleCachedProposer(
+            draft, capacity=capacity, max_draft_tokens=max_draft_tokens
+        )
     return propose
