@@ -1,4 +1,4 @@
-# Qwen3-4B 全独立 LEAGLE 显存估算
+# Qwen3-4B 全独立 DAL 显存估算
 
 用 [逐步扩训脚本](train_leagle_ttt.sh) 和 `INDEPENDENT_FUSION=1` 做容量规划时，建议先给每个训练进程预留 **36 GiB 可用显存**。加上 `JOINT_EPOCHS=1` 时，建议按 **60 GiB** 规划。以下是针对当前默认配置的张量模拟估算，尚未在 A3 上测量。
 

@@ -1,4 +1,6 @@
-# LEAGLE
+# LEAGLE and DAL
+
+**LEAGLE** reuses a decoder stack across draft positions. **DAL** assigns a separate stack to each position (`independent_decoders=true`), including when fusion layers or vocabulary heads are shared. The first stage of a DAL run already carries this setting at TTT=1. The logs and the `draft_variant` field in `eval_config.json` use these names. Both variants keep the `leagle` model registration, checkpoint keys and launch scripts.
 
 LEAGLE is an autoregressive drafter for experiments in decoder depth and weight sharing. It fuses target features, projects keys and values for each layer, and feeds its predictions into successive draft steps. Select it with `--speculator-type leagle`.
 
@@ -38,7 +40,7 @@ With full-stack looping, the effective decoder depth is `num_layers × num_loops
 
 Each logical attention call has a separate draft KV history. The target context stays fixed throughout the rollout. With the default shared decoder, backpropagation covers every loop and decoder step.
 
-### Independent decoders for successive draft positions
+### DAL with independent decoders for successive draft positions
 
 The [offline TTT schedule](../../../examples/train/hs_compression/README.md) defaults to a chain of one to seven independent decoder stacks, fusion layers and low-rank output heads for new runs. Use `INDEPENDENT_DECODERS=0` to share a single decoder. Setting only `INDEPENDENT_DECODERS=1` gives each position a decoder while sharing fusion and output layers. Each stage after the first copies the preceding position's trainable modules and trains only the new copies. Its token loss is the entire stage objective. Logged trajectory metrics still cover the full rollout. Each stage begins with a fresh optimizer. Resuming an interrupted stage preserves its architecture and optimizer state.
 
@@ -314,13 +316,27 @@ Layer count, loop count and TTT length can be configured independently of these 
 | Training   | `LEAGLE_MASKED_HEAD`                               | `--leagle-masked-head`                 | Project only supervised positions through the main output head. The candidate head also applies its own validity mask. Both retain the original normalization.                                                                  |
 | Evaluation | `LEAGLE_SPARSE_CANDIDATES`                         | `--leagle-sparse-candidates`           | Retain candidate IDs and scores and sample from the candidate set. Acceptance probabilities and residual correction use the actual proposal distribution q. Rejection can still yield a target token outside the candidate set. |
 | Evaluation | `LEAGLE_STATIC_KV`                                 | `--leagle-static-kv`                   | Preallocate verified-prefix KV for the request and rollout KV for each round and logical depth. Full attention can omit the all-true mask when the entire context is visible.                                                   |
-| Evaluation | `LEAGLE_REUSE_ROLLOUT_BUFFERS`                     | `--leagle-reuse-rollout-buffers`       | Reuse rollout storage at each logical depth across rounds of a request and append only newly verified prefix KV. Requires static KV and the default prefix-reuse setting.                                                       |
+| Evaluation | `LEAGLE_REUSE_ROLLOUT_BUFFERS`                     | `--leagle-reuse-rollout-buffers`       | Reuse rollout storage at each logical depth across rounds. Switching to an independent decoder still copies its prefix unless in-place step KV is enabled. Requires static KV and the default prefix-reuse setting.             |
+| Evaluation | `LEAGLE_SHARED_ROLLOUT`                            | `--leagle-shared-rollout`              | Shared LEAGLE only. Combine attention projections, compute rotary embeddings for the draft positions in one call and reuse verified KV storage for single-visit attention.                                                      |
+| Evaluation | `LEAGLE_INPLACE_STEP_KV`                           | `--leagle-inplace-step-kv`             | Write the short speculative suffix into each independent decoder's own verified KV buffer. Automatically enables static KV and rollout buffer reuse.                                                                            |
+| Evaluation | `LEAGLE_FUSED_FFN`                                 | `--leagle-fused-ffn`                   | Combine the draft FFN gate and up projections. Use fused SwiGLU on supported Ascend installations.                                                                                                                              |
+| Evaluation | `LEAGLE_FUSED_ADD_RMS_NORM`                        | `--leagle-fused-add-rms-norm`          | Fuse draft residual addition and RMSNorm on supported Ascend devices. Preserve the raw hidden state for feedback.                                                                                                              |
+| Evaluation | `LEAGLE_FUSED_QK_ROPE`                             | `--leagle-fused-qk-rope`               | Fuse Q/K normalization and rotation for a single query in shared LEAGLE. Automatically enables shared rollout.                                                                                                                 |
+| Evaluation | `LEAGLE_REUSE_DRAFT_PROBS`                         | `--leagle-reuse-draft-probs`           | Reuse the FP32 draft distribution for verification when sampling at positive temperature.                                                                                                                                      |
+| Evaluation | `LEAGLE_SWA_WINDOW_KV`                             | `--leagle-swa-window-kv`               | Slice the visible SWA suffix and omit the mask for contiguous one-token steps.                                                                                                                                                 |
+| Evaluation | `LEAGLE_SWA_RING_KV`                               | `--leagle-swa-ring-kv`                 | Use bounded mirrored SWA storage on eligible shared layers. Enables shared rollout, prefix buffer reuse and window slicing.                                                                                                    |
+| Evaluation | `LEAGLE_DECODE_ATTENTION`                          | `--leagle-decode-attention`            | Try a single-query attention kernel on visible KV. Enables SWA window slicing.                                                                                                                                                 |
+| Evaluation | `LEAGLE_FUSED_INPUT`                               | `--leagle-fused-input`                 | Combine the token lookup, embedding and state RMSNorms and concatenation in one Triton kernel.                                                                                                                                 |
+| Evaluation | `LEAGLE_FAST_TEMP_ONE`                             | `--leagle-fast-temp-one`               | Use direct FP32 softmax at unit temperature for draft and target probabilities.                                                                                                                                                |
+| Evaluation | `LEAGLE_FUSED_SAMPLING`                            | `--leagle-fused-sampling`              | Use a Triton softmax and exponential-race draw on supported draft rows. Enables probability reuse. The RNG stream can change.                                                                                                  |
+| Evaluation | `LEAGLE_SKIP_PROB_DIAGNOSTICS`                     | `--leagle-skip-prob-diagnostics`       | Omit diagnostic probability vectors and vocabulary overlap while retaining observed acceptance counts and rejection correction.                                                                                                |
+| Evaluation | `LEAGLE_REDUCE_HOST_SYNC`                          | `--leagle-reduce-host-sync`            | Read verification decisions together and skip the visibility check for known contiguous positions in full attention.                                                                                                            |
 
 Each boolean CLI option also supports the corresponding `--no-leagle-…` form. Training records its switches in `run.yaml` and applies them at model invocation or trainer initialization. They add no weights to checkpoints. Evaluation records its switches in `eval_config.json` under `experimental_optimizations` and passes them to every evaluation worker.
 
 `LEAGLE_LOSS_CHUNK_SIZE` / `--leagle-loss-chunk-size` sets the number of tokens per main output-head chunk. `LEAGLE_ATTN_CHUNK_SIZE` / `--leagle-attn-chunk-size` sets the number of queries per attention chunk. Both are **4096** in the 4B script and default to **128** in the training CLI. `CANDIDATE_HEAD_CHUNK_SIZE` separately controls auxiliary candidate KL and defaults to 32. Larger chunks change peak device memory and dispatch overhead. The chunked main loss currently supports built-in CE, TV, forward KL and their weighted combinations. Custom callables are unsupported. Backward recomputes chunks to reduce memory use, so speedup depends on the workload.
 
-Sparse training attention requires `sdpa` and zero attention dropout. KV reuse requires RoPE frequencies that are independent of sequence length. Sparse candidates require a trained, enabled candidate head in the checkpoint and preserve the configured number of candidates. Static KV reserves capacity for the request length and can increase resident device memory. Each round discards its synthetic draft cache and retains only the verifier-confirmed prefix. Irregular positions and sliding windows still require an explicit mask.
+Sparse training attention requires `sdpa` and zero attention dropout. KV reuse requires RoPE frequencies that are independent of sequence length. Sparse candidates require a trained, enabled candidate head in the checkpoint and preserve the configured number of candidates. Static KV normally reserves capacity for the request length. Each round discards its synthetic draft cache and retains only the verifier-confirmed prefix. Irregular positions and multi-token SWA blocks still require an explicit mask.
 
 The `trainer` configuration group holds the output-head options. `LEAGLE_TEACHER_CACHE` and `LEAGLE_MASKED_HEAD` automatically select the chunked output head and use `LEAGLE_LOSS_CHUNK_SIZE`. Enabling `LEAGLE_CHUNKED_LOSS` separately is optional. Teacher caching supports eager CE, TV, forward KL and their combinations. On CPU and NPU it also supports the script's default `legacy` implementation. On CUDA, set `LOSS_IMPLEMENTATION=eager` explicitly when using the cache. Unsupported fused or custom losses raise an error.
 
@@ -345,7 +361,57 @@ The masked output head preserves the main loss's target-position mask, the candi
 
 Candidate-gradient `addmm_` uses FP32 multiply-adds. The previous path rounded each chunk to BF16 before accumulating. This changes rounding while preserving KL, the mask and loss weights. Performance depends on the device's FP32 matrix multiplication throughput. Selecting valid positions can also incur dynamic indexing overhead. Compare both training numerics and elapsed time on the target NPU.
 
-Rollout buffer reuse requires `LEAGLE_STATIC_KV=1` and is incompatible with `--no-draft-kv-reuse` and custom proposers. Each round discards the entire synthetic suffix, including states for accepted tokens, then writes new target-conditioned KV for the verified prefix. Storage at each logical depth is reserved up to the request limit and released when the request ends. Separate requests have separate buffers.
+Rollout buffer reuse requires `LEAGLE_STATIC_KV=1` and is incompatible with `--no-draft-kv-reuse` and custom proposers. Each round discards the entire synthetic suffix, including states for accepted tokens, then writes new target-conditioned KV for the verified prefix. Separate requests have separate buffers.
+
+For shared LEAGLE, `LEAGLE_SHARED_ROLLOUT=1` packs the existing Q, K and V weights in adjacent rows. Each draft step uses one projection and the newly verified prefix uses one K/V projection. With one layer, one loop and seven single-token steps, this reduces those linear calls from 23 to 8. The seven predictions remain autoregressive. Their rotary positions are known up front, so the model computes their embeddings together. As with fused FFN, the arithmetic can round differently on a given backend.
+
+The evaluation CLI enables static KV with this option. With the default verified-prefix cache it also enables rollout buffer reuse. When a layer runs attention once per draft step, the rollout writes into the unused tail of that layer's prefix buffer without advancing the verified length. Multiple attention visits to the same layer use separate rollout buffers. With `--no-draft-kv-reuse`, the model projects the prefix once per layer within each round. All paths require fixed RoPE frequencies. For direct `draft.propose()`, call `draft.set_inference_optimizations(shared_rollout=True)`. For a request-local cached proposer, also set `reuse_rollout_buffers=True`.
+
+```bash
+DRAFT_MODEL=/path/to/shared-checkpoint SPEC_TOKENS=7 OUTPUT_DIR=./eval_leagle_shared \
+TEMPERATURE=1 LEAGLE_REUSE_DRAFT_PROBS=1 LEAGLE_FUSED_ADD_RMS_NORM=1 \
+LEAGLE_FUSED_QK_ROPE=1 LEAGLE_FUSED_FFN=1 LEAGLE_REDUCE_HOST_SYNC=1 \
+bash examples/evaluate/leagle_qwen3_4b_700k.sh
+```
+
+The following three options default to off in the offline evaluator. They do not change training or the saved weights.
+
+- `LEAGLE_REUSE_DRAFT_PROBS=1` stores the FP32 probabilities used to draw each draft token in a request-local buffer. Verification reads the same rows for acceptance, overlap statistics and rejection sampling from the positive part of `p - q`. A dense buffer needs four bytes per draft vocabulary entry per position, about 4.1 MiB for seven positions and 151,936 entries. Sparse reranking stores probabilities and target token IDs only for the candidates. Greedy decoding and custom proposers bypass this buffer. Direct calls to `draft.propose()` still return logits by default.
+- `LEAGLE_FUSED_ADD_RMS_NORM=1` uses the Ascend `npu_add_rms_norm` operator between attention and the FFN. In full-loop mode with a single-token output it can also fuse the final FFN residual with the output norm. Both the raw and normalized states remain available for the checkpoint's feedback policy. Unsupported paths use the usual addition and RMSNorm.
+- `LEAGLE_FUSED_QK_ROPE=1` enables shared rollout and uses one Triton kernel for the draft query and key heads, with distinct RMSNorm weights and NeoX rotation. The kernel requires a compatible Triton backend (Triton Ascend on NPU), one query token and head size 32, 64, 128 or 256. The verified context keeps its separate K/V projection. Unsupported single-token cases use PyTorch. Exclude the first compilation from steady-state timings and check low-precision results on the deployment device.
+
+For DAL, `LEAGLE_INPLACE_STEP_KV=1` stores the speculative trajectory in the unused space after each independent decoder's verified prefix. The verified length advances only when target features arrive. If several attention loops visit a layer, each keeps its own short trajectory. This avoids copying the full prefix when changing decoders and avoids reserving another full-length rollout buffer per attention visit. Leave `LEAGLE_SHARED_ROLLOUT=0` for DAL.
+
+`LEAGLE_FUSED_FFN=1` packs the existing gate and up weights into adjacent slices at evaluation setup. The original parameter names and checkpoint format are preserved. The draft uses one linear operation for both projections, then the activation and down projection. If the Ascend SwiGLU operator is unavailable, the configured activation and multiplication run separately. Fused arithmetic can change low-precision rounding. Training keeps the regular FFN path.
+
+`LEAGLE_REDUCE_HOST_SYNC=1` reads acceptance and stop flags in one transfer for greedy verification. Sampled verification also checks proposal probabilities in that transfer. A sampled replacement or bonus token still needs its own stop check. Sliding windows retain their masks and caller-supplied positions keep the regular visibility checks by default.
+
+For a shared decoder trained with sliding window attention, the following example enables the optional single-token paths. All seven switches default to zero. The checkpoint determines the window of each draft layer. The target keeps its full context.
+
+```bash
+DRAFT_MODEL=/path/to/shared-swa-checkpoint OUTPUT_DIR=./eval_leagle_swa \
+SPEC_TOKENS=7 TEMPERATURE=1 LEAGLE_SWA_RING_KV=1 LEAGLE_DECODE_ATTENTION=1 \
+LEAGLE_FUSED_INPUT=1 LEAGLE_FAST_TEMP_ONE=1 LEAGLE_FUSED_SAMPLING=1 \
+LEAGLE_SKIP_PROB_DIAGNOSTICS=1 bash examples/evaluate/leagle_qwen3_4b_700k.sh
+```
+
+- `LEAGLE_SWA_WINDOW_KV=1` includes the current draft key in the last W visible rows. With contiguous positions and block size one, the evaluator passes this suffix to attention without constructing a mask. Arbitrary position IDs use the regular mask unless the caller guarantees unit stride with `contiguous_positions=True`. Absolute RoPE positions are preserved.
+- `LEAGLE_SWA_RING_KV=1` requires the native verified-prefix cache and shared weights. A mirrored ring keeps wrapped reads in chronological order. Each eligible K or V buffer holds at most `min(request capacity, 2 * W + draft budget)` rows. Only real target projections advance the verified cursor. Single-visit SWA layers use the ring when it saves space. Full-attention layers, repeated attention visits, short requests and unsupported layouts keep linear storage. If all layers use rings, the draft projects at most the largest window of verified states during prefill. This bound applies only to draft KV storage.
+- `LEAGLE_DECODE_ATTENTION=1` selects single-query attention for eligible FP16/BF16 inputs, using Ascend `npu_incre_flash_attention` or CUDA SDPA with grouped-query support. Unavailable devices and kernels fall back to the configured backend. The Ascend path can read the ring in sequence-major layout. Some other strided slices need a contiguous copy.
+- `LEAGLE_FUSED_INPUT=1` fuses the embedding lookup and two RMSNorms into the two halves of the input projection row. Each norm keeps its own weights and epsilon. The projection still uses the checkpoint's original linear layer.
+- `LEAGLE_FAST_TEMP_ONE=1` skips the explicit maximum, subtraction and division at temperature one. Other temperatures keep the existing stable softmax path. `LEAGLE_FUSED_SAMPLING=1` uses blockwise FP32 softmax and exponential-race sampling for supported single-token draft rows. It retains the full sampled distribution for verification, including exact residual correction. A fixed seed may draw different tokens across implementations. Greedy decoding bypasses both sampling paths.
+- The input and sampling kernels require a compatible Triton installation and fall back to PyTorch when unavailable. Warm up before benchmarking. Compare accepted tokens per round and elapsed time per generated token with the same data and checkpoint. Set `LEAGLE_SKIP_PROB_DIAGNOSTICS=0` to keep probability reports.
+
+To compare the three options on the same independent-decoder checkpoint, run the offline evaluator twice with separate output directories. Use the same data, temperature and seed for both runs. These switches apply to the repository's offline evaluator.
+
+```bash
+DRAFT_MODEL=/path/to/independent-checkpoint OUTPUT_DIR=./eval_reference \
+bash examples/evaluate/leagle_qwen3_4b_700k.sh
+
+DRAFT_MODEL=/path/to/independent-checkpoint OUTPUT_DIR=./eval_optimized \
+LEAGLE_INPLACE_STEP_KV=1 LEAGLE_FUSED_FFN=1 LEAGLE_REDUCE_HOST_SYNC=1 \
+bash examples/evaluate/leagle_qwen3_4b_700k.sh
+```
 
 The 4B script's group switches enable the following training optimizations when their prerequisites are met. Training continues to use `--on-generate delete` and removes hidden-state files after use, so there is no on-disk data cache across epochs.
 
@@ -589,11 +655,11 @@ Set the result directory through `OUTPUT_DIR`. The LEAGLE default is `eval_leagl
 - `acceptance_length = 1 + accepted_draft_tokens / proposals`. Its maximum is 8 for K=7. `accepted_draft_length` counts only accepted draft tokens.
 - `position_accept_rates` divides the number of rounds in which the consecutive accepted prefix reached a position by the number of times that position was proposed. `position_accept_rates_per_round` uses all proposal rounds as the denominator, matching the repository's vLLM `acceptance_at_pos_i`. Check tail and EOS handling when comparing backends.
 - `draft_length` is the actual mean proposal length. As the generation budget runs out, the evaluator shortens the draft to reserve a slot for the target token. The final target-only round with zero draft tokens still counts toward proposals. Acceptance of EOS truncates the statistics, following DSpark's offline tail rules.
-- `artifacts/*.jsonl` records the prompt, full output token IDs, and proposed and accepted token counts per round. Positive-temperature runs also record acceptance probabilities and distribution overlap by position. `--check-greedy` raises an error immediately if greedy output differs from target-only decoding.
+- `artifacts/*.jsonl` records the prompt, full output token IDs, and proposed and accepted token counts per round. Positive-temperature runs also record acceptance probabilities and distribution overlap by position when diagnostics are enabled. `--check-greedy` raises an error immediately if greedy output differs from target-only decoding.
 - `eval_command.txt`, `speculators.patch`, and `eval_config.json` record the command, versions, Git state, run configuration, and checkpoint architecture. Include these alongside the training provenance when publishing evaluation results.
 - `eval_checkpoints.json`, `checkpoint_sha256.txt`, and `drafter_checkpoint_sha256.txt` record the resolved target and draft paths, epoch, training step, and hashes for the configurations and weights. At startup, the evaluator resolves `checkpoint_best`, computes the hashes, and shares the record across workers. Later updates to the best-checkpoint pointer leave the running evaluation pinned to the same weights. Deletion or replacement of a file during loading or evaluation raises an error. Hashing adds disk reads at startup.
 
-This evaluator compares acceptance lengths. Logged throughput includes reference-implementation overhead. Greedy audits also include target-only decoding, and aggregate multi-device timing includes model loading. Measure vLLM serving speedup separately. Greedy evaluation leaves the probability diagnostics empty and records `probability_diagnostics_available=false`. Positive-temperature evaluation reports acceptance probabilities and distribution overlap and sets the flag to true. The evaluation configuration records the actual temperature and verification mode.
+This evaluator compares acceptance lengths. Logged throughput includes reference-implementation overhead. Greedy audits also include target-only decoding, and aggregate multi-device timing includes model loading. Measure vLLM serving speedup separately. Greedy evaluation and runs with `LEAGLE_SKIP_PROB_DIAGNOSTICS=1` leave the probability vectors empty and record `probability_diagnostics_available=false`. Other positive-temperature runs report acceptance probabilities and distribution overlap. The evaluation configuration records the actual temperature and verification mode.
 
 ### Training-free SVD candidate head for LEAGLE inference
 

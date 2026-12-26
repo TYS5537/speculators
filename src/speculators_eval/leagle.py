@@ -292,20 +292,53 @@ def candidate_head_settings(args, config=None):
     }
 
 
-def optimization_settings(args, config=None, *, head_settings=None):
-    settings = {
-        name: getattr(args, f"leagle_{name}", False) for name in LEAGLE_OPTIMIZATIONS
-    }
+def _resolve_rollout_storage(settings, *, reuse_prefix):
+    if settings["swa_ring_kv"]:
+        settings["shared_rollout"] = True
+        settings["reuse_rollout_buffers"] = True
+    if settings["swa_ring_kv"] or settings["decode_attention"]:
+        settings["swa_window_kv"] = True
+    if settings["fused_qk_rope"]:
+        settings["shared_rollout"] = True
+    if settings["shared_rollout"]:
+        if settings["inplace_step_kv"]:
+            raise ValueError("Shared LEAGLE rollout cannot use DAL in-place step KV")
+        settings["static_kv"] = True
+        if reuse_prefix:
+            settings["reuse_rollout_buffers"] = True
+    if settings["inplace_step_kv"]:
+        settings["static_kv"] = settings["reuse_rollout_buffers"] = True
     if settings["reuse_rollout_buffers"] and (
-        not settings["static_kv"] or getattr(args, "no_draft_kv_reuse", False)
+        not settings["static_kv"] or not reuse_prefix
     ):
         raise ValueError(
             "Rollout buffer reuse requires --leagle-static-kv and "
             "cannot use --no-draft-kv-reuse"
         )
+
+
+def optimization_settings(args, config=None, *, head_settings=None):
+    settings = {
+        name: getattr(args, f"leagle_{name}", False) for name in LEAGLE_OPTIMIZATIONS
+    }
+    if settings["fused_sampling"]:
+        settings["reuse_draft_probs"] = True
+    _resolve_rollout_storage(
+        settings, reuse_prefix=not getattr(args, "no_draft_kv_reuse", False)
+    )
     if config and any(settings.values()):
         if config.get("speculators_model_type") != "leagle":
             raise ValueError("Inference optimizations require a LEAGLE checkpoint")
+        if settings["shared_rollout"] and config.get("independent_decoders"):
+            name = next(
+                key
+                for key in ("swa_ring_kv", "fused_qk_rope", "shared_rollout")
+                if settings[key]
+            )
+            flag = "--leagle-" + name.replace("_", "-")
+            raise ValueError(f"{flag} requires a shared LEAGLE decoder")
+        if settings["inplace_step_kv"] and not config.get("independent_decoders"):
+            raise ValueError("--leagle-inplace-step-kv requires independent decoders")
         if settings["sparse_candidates"]:
             if head_settings is None:
                 head_settings = candidate_head_settings(args, config)
@@ -314,6 +347,12 @@ def optimization_settings(args, config=None, *, head_settings=None):
             if not head_settings["rerank"]:
                 raise ValueError("Sparse candidates require candidate reranking")
     return settings
+
+
+def _probability_diagnostics(args):
+    return args.temperature > 0 and not getattr(
+        args, "leagle_skip_prob_diagnostics", False
+    )
 
 
 def _initialize_svd_head(draft, settings):
@@ -401,7 +440,9 @@ def load_models(args):
         # otherwise silently propose the wrong target-vocabulary token IDs.
         draft.load_vocab_mappings(draft.t2d, draft.d2t)
     draft.set_inference_block_size(block_size)
-    logger.info("LEAGLE draft tokens per decoder call: %d", block_size)
+    logger.info(
+        "%s draft tokens per decoder call = %d", config.draft_variant, block_size
+    )
     draft.set_candidate_head(
         head_settings["enabled"],
         top_k=head_settings["top_k"],
@@ -410,7 +451,8 @@ def load_models(args):
     draft.set_inference_optimizations(**optimizations)
     if head_settings["enabled"]:
         logger.info(
-            "LEAGLE candidate head enabled: rank=%d scoring=%s candidates=%s",
+            "%s candidate head enabled | rank=%d scoring=%s candidates=%s",
+            config.draft_variant,
             head_settings["rank"],
             head_settings["scoring"],
             head_settings["top_k"],
@@ -421,7 +463,7 @@ def load_models(args):
     logger.info(
         "%s D=%d R=%d loop_mode=%s attention_depth=%d ffn_depth=%d | "
         "K=%d | target=%s draft=%s | %s",
-        config.speculators_model_type,
+        config.draft_variant,
         config.transformer_layer_config.num_hidden_layers,
         getattr(config, "num_loops", 1),
         getattr(config, "loop_mode", "full"),
@@ -469,7 +511,7 @@ def save_provenance(args, draft_config=None, *, argv=None, persistent=False):
             "rebuild-each-round" if args.no_draft_kv_reuse else "verified-prefix-only"
         ),
         "online_speedup_benchmark": False,
-        "probability_diagnostics_available": args.temperature > 0,
+        "probability_diagnostics_available": _probability_diagnostics(args),
         "persistent_workers": args.persistent_workers
         or persistent
         or args.worker_job_stream,
@@ -513,7 +555,9 @@ def evaluate_dataset(path, runner, args, stop_token_ids):
     indexed = data.shard_records(
         selected, shard_index=args.worker_shard_index, num_shards=args.worker_num_shards
     )
-    stats = reporting.EvalStats(probability_diagnostics_available=args.temperature > 0)
+    stats = reporting.EvalStats(
+        probability_diagnostics_available=_probability_diagnostics(args)
+    )
     artifacts = []
     progress = WorkerProgress(args.worker_progress_path)
     progress.update(0)
@@ -605,7 +649,7 @@ def run(args, *, entrypoint):
         reporting.write_outputs(args.output_dir, rows, artifacts)
     logger.info(
         "Wrote %s acceptance results to %s",
-        draft.config.speculators_model_type,
+        draft.config.draft_variant,
         args.output_dir,
     )
 

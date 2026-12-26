@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 import torch
 
+from speculators.models.leagle.cache import StaticKVBuffer
 from speculators.models.leagle.candidate_head import LowRankCandidateHead
 from speculators_eval import leagle
 from speculators_eval.eagle_cache import LEagleCachedProposer
@@ -25,11 +26,17 @@ def deterministic_cpu():
 @pytest.mark.parametrize("loop_mode", ["full", "attn", "ffn"])
 @pytest.mark.parametrize("independent_fusion", [False, True])
 @pytest.mark.parametrize(
-    ("static", "reuse"), [(False, False), (True, False), (True, True)]
+    ("static", "reuse", "inplace"),
+    [
+        (False, False, False),
+        (True, False, False),
+        (True, True, False),
+        (True, True, True),
+    ],
 )
 @torch.inference_mode()
 def test_step_decoder_prefixes_match_recomputed_logits(
-    loop_mode, independent_fusion, static, reuse
+    loop_mode, independent_fusion, static, reuse, inplace
 ):
     _, reference = make_real_models(
         layers=2,
@@ -44,7 +51,9 @@ def test_step_decoder_prefixes_match_recomputed_logits(
         fusion.fc.weight.copy_(reference.fc.weight.roll(step, dims=0))
         fusion.hidden_norm.weight[step] *= 2
     draft = copy.deepcopy(reference)
-    draft.set_inference_optimizations(static_kv=static, reuse_rollout_buffers=reuse)
+    draft.set_inference_optimizations(
+        static_kv=static, reuse_rollout_buffers=reuse, inplace_step_kv=inplace
+    )
     cached = LEagleCachedProposer(draft, capacity=24)
     hidden = torch.randn(1, 12, 32)
     tokens = torch.randint(0, 32, (1, 13))
@@ -76,6 +85,120 @@ def test_step_decoder_prefixes_match_recomputed_logits(
                 assert buffer.length == length + steps
                 torch.testing.assert_close(buffer.key[..., :length, :], key)
                 torch.testing.assert_close(buffer.value[..., :length, :], value)
+
+
+@pytest.mark.parametrize("window", [None, 5])
+@torch.inference_mode()
+def test_seven_steps_only_append_verified_rows(monkeypatch, window):
+    _, draft = make_real_models(
+        num_step_decoders=7,
+        independent_fusion=True,
+        independent_heads=True,
+        candidate_head=True,
+        candidate_rerank=False,
+    )
+    for layer in draft.iter_context_layers():
+        layer.self_attn.sliding_window = window
+        layer.self_attn.k_proj.weight.normal_(std=0.1)
+        layer.self_attn.v_proj.weight.normal_(std=0.1)
+    reference = copy.deepcopy(draft)
+    reference.set_inference_optimizations(static_kv=True, reuse_rollout_buffers=True)
+    draft.set_inference_optimizations(inplace_step_kv=True)
+    assert draft.static_kv
+    assert draft.reuse_rollout_buffers
+    cached = LEagleCachedProposer(draft, capacity=24)
+    baseline = LEagleCachedProposer(reference, capacity=24)
+    hidden = torch.randn(1, 24, 32)
+    tokens = torch.randint(0, 32, (1, 25))
+    appended = []
+    append = StaticKVBuffer.append
+
+    def record(buffer, key, value):
+        appended.append(key.shape[-2])
+        return append(buffer, key, value)
+
+    for length, steps in [(10, 7), (11, 3), (16, 7), (23, 1)]:
+        inputs = {
+            "hidden_states": hidden[:, :length],
+            "input_ids": tokens[:, : length + 1],
+            "position_ids": torch.arange(length).unsqueeze(0),
+            "num_tokens": steps,
+        }
+        expected = baseline(reference, **inputs)
+        previous = cached.length
+        appended.clear()
+        with monkeypatch.context() as patch:
+            patch.setattr(StaticKVBuffer, "append", record)
+            actual = cached(draft, **inputs)
+        assert appended == [length - previous] * 7
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        torch.testing.assert_close(
+            cached.context_kv, baseline.context_kv, rtol=0, atol=0
+        )
+        assert all(buf.length == length for buf in cached.buffers)
+        rollout = cached.rollout_buffers[0]
+        slot = cached.buffers[steps - 1]
+        assert rollout.key.data_ptr() == slot.key.data_ptr()
+        assert rollout.value.data_ptr() == slot.value.data_ptr()
+
+
+def test_inplace_kv_requires_independent_cached_proposals():
+    _, shared = make_real_models()
+    with pytest.raises(ValueError, match="independent decoders"):
+        shared.set_inference_optimizations(inplace_step_kv=True)
+    target, draft = make_real_models(num_step_decoders=2)
+    draft.set_inference_optimizations(inplace_step_kv=True)
+    with pytest.raises(ValueError, match="native cached"):
+        generate_speculative(target, draft, torch.tensor([[1]]), draft_kv_reuse=False)
+
+
+@pytest.mark.parametrize(("steps", "name"), [(None, "LEAGLE"), (1, "DAL"), (7, "DAL")])
+def test_draft_variant_depends_only_on_decoder_layout(steps, name):
+    _, draft = make_real_models(num_step_decoders=steps)
+    assert draft.config.draft_variant == name
+    config = draft.config.to_dict()
+    assert config["speculators_model_type"] == "leagle"
+    assert "draft_variant" not in config
+
+
+@pytest.mark.parametrize("temperature", [0.0, 1.0])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("stop_ids", [[], [31]])
+def test_independent_inference_switches_together(temperature, dtype, stop_ids):
+    target, draft = make_real_models(
+        num_step_decoders=7,
+        independent_fusion=True,
+        independent_heads=True,
+        candidate_head=True,
+        candidate_rerank=False,
+        reduced=False,
+    )
+    target, draft = target.to(dtype), draft.to(dtype)
+    inputs = torch.tensor([[5, 9, 2]])
+    options = {
+        "temperature": temperature,
+        "max_new_tokens": 19,
+        "stop_token_ids": stop_ids,
+    }
+    torch.manual_seed(94)
+    expected = generate_speculative(target, draft, inputs, **options)
+    expected_rng = torch.get_rng_state()
+    draft.set_inference_optimizations(
+        inplace_step_kv=True, fused_ffn=True, reduce_host_sync=True
+    )
+    torch.manual_seed(94)
+    actual = generate_speculative(target, draft, inputs, **options)
+    torch.testing.assert_close(vars(actual), vars(expected))
+    assert torch.equal(torch.get_rng_state(), expected_rng)
+    if not stop_ids:
+        assert 7 in actual.proposal_lengths
+        assert len(actual.proposal_lengths) > 1
+    draft.set_inference_optimizations()
+    assert not draft.static_kv
+    assert not draft.inplace_step_kv
+    assert not draft.reuse_rollout_buffers
+    assert not draft.reduce_host_sync
+    assert not draft.fused_ffn
 
 
 @pytest.mark.parametrize("temperature", [0.0, 1.0])

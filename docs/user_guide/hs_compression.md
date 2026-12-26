@@ -1,6 +1,8 @@
-# LEAGLE 与 DSpark 的 HS 压缩方案
+# LEAGLE、DAL 与 DSpark 的 HS 压缩方案
 
-`speczip` 后端已经接入 [LEAGLE](algorithms/leagle.md) 和 [DSpark](algorithms/dspark.md)。辅助层使用 PCA–RWF，Teacher 默认保留 BF16 HS，也可选择 FP8 量化 HS 或[自适应 Top-K 概率分布](#topk-teacher)。三种模式均保留原始 token ID。两个模型可以共用缓存。真实训练的接受长度和吞吐仍需分别测量。
+LEAGLE 共享 Decoder，DAL 为每个预测位置分配独立 Decoder。两者使用相同的 HS 缓存和加载方式。[逐步扩训脚本](../../examples/train/hs_compression/train_leagle_ttt.sh) 默认训练 DAL。
+
+`speczip` 后端已经接入 [LEAGLE 和 DAL](algorithms/leagle.md) 以及 [DSpark](algorithms/dspark.md)。辅助层使用 PCA–RWF，Teacher 默认保留 BF16 HS，也可选择 FP8 量化 HS 或[自适应 Top-K 概率分布](#topk-teacher)。三种模式均保留原始 token ID。真实训练的接受长度和吞吐仍需分别测量。
 
 ## 重采样时同步保存完整 HS
 

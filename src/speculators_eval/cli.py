@@ -15,6 +15,44 @@ LEAGLE_OPTIMIZATIONS = {
         "Experimental reuse of rollout buffer storage across rounds; "
         "requires --leagle-static-kv and verified-prefix KV reuse"
     ),
+    "inplace_step_kv": (
+        "Append speculative KV in each independent decoder's prefix buffer. "
+        "Enables static KV and rollout buffer reuse automatically."
+    ),
+    "shared_rollout": (
+        "Optimize shared LEAGLE decoder inference with packed projections and "
+        "batched rotary embeddings. Enables static KV and, with prefix caching, "
+        "rollout buffer reuse."
+    ),
+    "swa_window_kv": "Use only the visible KV suffix for contiguous single-token SWA",
+    "swa_ring_kv": (
+        "Bound SWA prefix KV using a circular buffer on shared single-visit layers. "
+        "Enables shared rollout and SWA window slicing. Requires prefix reuse."
+    ),
+    "decode_attention": (
+        "Use single-query decode attention when available. Enables SWA window slicing."
+    ),
+    "fused_input": "Fuse token lookup, input RMSNorms and concatenation",
+    "fast_temp_one": "Use direct FP32 softmax at temperature 1",
+    "fused_sampling": (
+        "Fuse draft softmax and exponential-race sampling on supported devices. "
+        "Enables draft probability reuse. The random stream can differ."
+    ),
+    "skip_prob_diagnostics": (
+        "Skip probability overlap and per-position probability reporting. "
+        "Keep rejection correction and observed acceptance counts."
+    ),
+    "fused_ffn": "Combine the LEAGLE gate and up projections during inference",
+    "fused_add_rms_norm": "Fuse residual addition and RMSNorm where supported",
+    "fused_qk_rope": (
+        "Fuse query/key RMSNorm and rotary embeddings on shared LEAGLE decoders. "
+        "Automatically enables --leagle-shared-rollout for packed QKV."
+    ),
+    "reuse_draft_probs": (
+        "Reuse draft sampling probabilities during verification at positive "
+        "temperatures. Greedy decoding is unchanged."
+    ),
+    "reduce_host_sync": "Combine device-to-host decisions during LEAGLE verification",
     "static_target_kv": "Preallocated target KV with speculative rollback",
     "selective_target_hidden_states": "Capture only the required Qwen3 target states",
     "share_output_head": "Share identical frozen draft/teacher output weights",

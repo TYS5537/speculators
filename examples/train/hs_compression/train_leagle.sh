@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Qwen3-4B LEAGLE offline training. Run from the repository root.
+# Qwen3-4B LEAGLE or DAL offline training. Run from the repository root.
 set -euo pipefail
 
 # Edit this section or override individual settings with environment variables.
@@ -378,7 +378,8 @@ fi
 nohup "${cmd[@]}" > "$log_file" 2>&1 &
 pid=$!
 echo "$pid" > "$pid_file"
-echo "Started offline leagle, PID $pid, NPUs $TRAIN_NPUS"
+if [[ "$INDEPENDENT_DECODERS" == 1 ]]; then variant=DAL; else variant=LEAGLE; fi
+echo "Started offline $variant, PID $pid, NPUs $TRAIN_NPUS"
 echo "Log: $log_file"
 echo "Checkpoints: $checkpoints"
 echo "Stop trainer: kill $pid"

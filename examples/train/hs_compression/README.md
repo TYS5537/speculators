@@ -1,6 +1,6 @@
 # Qwen3-4B 隐藏状态生成与离线训练
 
-在仓库根目录运行。LEAGLE 和 DSpark 共用同一份数据。根据输入选择一个生成入口，完成后再训练。
+在仓库根目录运行。LEAGLE、DAL 和 DSpark 可共用同一份数据。根据输入选择一个生成入口，完成后再训练。
 
 ## 已有预处理数据
 
@@ -42,7 +42,7 @@ SLIDING_WINDOW=2048 OUTPUT_DIR=./output/leagle_offline_swa2048 bash examples/tra
 
 [LEAGLE](train_leagle.sh) 脚本顶部可调两个优化总开关、分块重计算、缓存、FSDP 和 Ascend C 融合损失。新训练默认开启两个优化组，关闭 FSDP 和全局激活重计算。要手动选择组内单项，请把对应总开关显式设为空字符串。
 
-LEAGLE 单阶段训练直接编辑 [train_leagle.sh](train_leagle.sh)，逐步扩训和最后的联合训练直接编辑 [train_leagle_ttt.sh](train_leagle_ttt.sh)。两份脚本的初始默认值如下。启动时指定的环境变量优先。加载已有权重时保留其输出头结构，恢复同阶段断点时沿用 `run.yaml` 的训练配置。
+单阶段训练直接编辑 [train_leagle.sh](train_leagle.sh)，默认使用共享 Decoder 的 LEAGLE。逐步扩训和最后的联合训练直接编辑 [train_leagle_ttt.sh](train_leagle_ttt.sh)，默认使用独立 Decoder 的 DAL。两份脚本的初始默认值如下。启动时指定的环境变量优先。加载已有权重时保留其输出头结构，恢复同阶段断点时沿用 `run.yaml` 的训练配置。
 
 | 设置 | 新训练默认值 |
 | --- | --- |
@@ -57,7 +57,54 @@ LEAGLE 单阶段训练直接编辑 [train_leagle.sh](train_leagle.sh)，逐步�
 
 压缩参数、优化开关示例及断点续训见 [HS 压缩指南](../../../docs/user_guide/hs_compression.md)。
 
-## LEAGLE 逐步增加 TTT
+## LEAGLE 共享 Decoder 的七步推理
+
+使用 [train_leagle.sh](train_leagle.sh) 默认配置直接训练的共享 Decoder 权重时，可在仓库根目录运行以下命令。将 `DRAFT_MODEL` 指向实际检查点。
+
+```bash
+DRAFT_MODEL=./output/qwen3_4b_700k_leagle_offline/checkpoints/checkpoint_best \
+SPEC_TOKENS=7 TEMPERATURE=1 LEAGLE_REUSE_DRAFT_PROBS=1 LEAGLE_FUSED_ADD_RMS_NORM=1 \
+LEAGLE_FUSED_QK_ROPE=1 LEAGLE_FUSED_FFN=1 LEAGLE_REDUCE_HOST_SYNC=1 \
+OUTPUT_DIR=./output/eval_leagle_ttt7_shared bash examples/evaluate/leagle_qwen3_4b_700k.sh
+```
+
+`LEAGLE_SHARED_ROLLOUT` 默认关闭。开启后，每步只做一次 QKV 投影，七步的位置编码一次算完。评估脚本自动启用静态 KV，默认还会复用已确认前缀的缓冲区。七个 token 仍依次预测，训练权重和 Block Size 不变。DAL 使用单独的 `LEAGLE_INPLACE_STEP_KV`，两个开关互斥。
+
+以下三个开关在离线评估中默认关闭，可以分别测试。融合算子可能改变低精度计算的舍入结果，测速时应先预热。
+
+- `LEAGLE_REUSE_DRAFT_PROBS=1` 在 `TEMPERATURE>0` 时复用采样用的 FP32 概率，省去验证阶段重复的 Draft Softmax。拒绝后仍在完整词表上按 `max(p_target - q_draft, 0)` 重新采样。贪心解码不分配概率缓存。
+- `LEAGLE_FUSED_ADD_RMS_NORM=1` 在支持的昇腾环境中融合注意力残差与 FFN 前的 RMSNorm。完整 Decoder 循环且每步输出一个 token 时，也融合最后一次 FFN 残差与输出 RMSNorm。缺少对应算子时使用原计算路径。
+- `LEAGLE_FUSED_QK_ROPE=1` 自动开启 `LEAGLE_SHARED_ROLLOUT`。单 token 的 Q/K 归一化和 RoPE 共用一个 Triton 内核，保留各自的归一化权重。昇腾上需要适配的 Triton Ascend，无法使用时回退到 PyTorch。DAL 不支持此开关。
+
+### SWA 的七步离线推理
+
+下面的示例适用于已训练的共享 SWA 检查点，窗口大小沿用检查点。七个新开关都在 [评估脚本](../../evaluate/leagle_qwen3_4b_700k.sh) 顶部，默认关闭。开启环形缓存或单 Token Attention 时，脚本会自动开启窗口截取。
+
+```bash
+DRAFT_MODEL=./output/leagle_offline_swa2048/checkpoints/checkpoint_best \
+OUTPUT_DIR=./output/eval_leagle_swa2048 SPEC_TOKENS=7 TEMPERATURE=1 \
+LEAGLE_SWA_RING_KV=1 LEAGLE_DECODE_ATTENTION=1 LEAGLE_FUSED_INPUT=1 \
+LEAGLE_FAST_TEMP_ONE=1 LEAGLE_FUSED_SAMPLING=1 LEAGLE_SKIP_PROB_DIAGNOSTICS=1 \
+bash examples/evaluate/leagle_qwen3_4b_700k.sh
+```
+
+| 开关 | 作用 |
+| --- | --- |
+| `LEAGLE_SWA_WINDOW_KV` | 对连续位置、Block Size 为 1 的草稿层，只把包含当前位置的最近 W 行 KV 传给 Attention，省去 Mask。 |
+| `LEAGLE_SWA_RING_KV` | 共享 Decoder 自动启用共享投机路径和前缀复用。每个符合条件的 K 或 V 缓冲区最多分配 `2 × W + 投机步数` 行，窗口 2048、投机 7 步时为 4103 行。每轮只提交来自 Target 的已验证状态。 |
+| `LEAGLE_DECODE_ATTENTION` | 昇腾优先调用 `npu_incre_flash_attention`，不满足条件时沿用原 Attention 后端。 |
+| `LEAGLE_FUSED_INPUT` | 融合单 Token 的 Embedding 查表、两路独立 RMSNorm 和拼接，保留原有 Input FC。 |
+| `LEAGLE_FAST_TEMP_ONE` | 温度为 1 时直接执行 FP32 Softmax，跳过显式求最大值、减法和除法。 |
+| `LEAGLE_FUSED_SAMPLING` | 单 Token 草稿采样使用分块 Softmax 和指数随机数抽样，自动复用 FP32 概率。相同种子下的抽样序列可能变化。 |
+| `LEAGLE_SKIP_PROB_DIAGNOSTICS` | 测速时跳过分布重叠率计算和逐位置概率记录。实际接受率、接受长度和拒绝校正保持启用。 |
+
+环形缓存需要默认的前缀复用。短请求、同层多次访问或不符合条件的层使用线性缓存。非连续位置和多 Token 块保留原来的 SWA Mask。缓存上限只针对草稿 KV，Target 的上下文和原始 HS 存储不受影响。
+
+输入融合和融合采样在昇腾上需要 Triton Ascend，不支持时回退到 PyTorch。正式测速前应预热。要比较概率指标，请将 `LEAGLE_SKIP_PROB_DIAGNOSTICS` 设为 0。
+
+## DAL 和 LEAGLE 逐步增加 TTT
+
+**DAL** 表示各预测位置使用独立 Decoder，**LEAGLE** 表示各位置复用同一套 Decoder。名称由 `INDEPENDENT_DECODERS` 决定，与 TTT 步数、融合层和低秩头是否独立无关。DAL 从 TTT=1 开始就使用这个名称，联合训练也沿用。评估时查看 `eval_config.json` 的 `draft_variant` 即可区分两种模型。两种模型都沿用 `leagle` 注册标识和原有脚本路径。
 
 [train_leagle_ttt.sh](train_leagle_ttt.sh) 在前台依次执行 TTT 1、2、3、4、5、6、7，默认每阶段训练 1 个 epoch。**从头启动 TTT 脚本时，七个位置各自训练 Decoder、融合层、RMSNorm 和 Rank 320 低秩主输出头。** 每次解码器调用仍预测 1 个 token。所有阶段共用离线 HS。单独运行 `train_leagle.sh` 仍默认共享 Decoder。
 
@@ -81,7 +128,7 @@ bash examples/train/hs_compression/train_leagle_ttt.sh
 
 若使用 FP32 Target 权重，保存为 BF16 的 Draft 输出头可能与重新加载的 Teacher 不再逐元素相同。此时默认的输出头共享检查会拒绝加载。可在首次启动整套训练前设置 `LEAGLE_SAFE_OPTIMIZATIONS=0` 关闭该组优化，或设 `LEAGLE_SAFE_OPTIMIZATIONS="" LEAGLE_SHARE_OUTPUT_HEAD=0` 后单独配置组内其他优化。
 
-### 仅独立训练 Decoder
+### DAL 仅独立训练 Decoder
 
 若只想独立训练 Decoder，保留共享的输入融合层和低秩输出头，可单独设置 `INDEPENDENT_DECODERS=1`。首次可加 `DRY_RUN=1` 预览七条训练命令。
 
@@ -103,7 +150,7 @@ DRAFT_MODEL=./output/qwen3_4b_700k_leagle_ttt1_7/ttt_7/checkpoints/0 \
   DATASETS=gsm8k MAX_SAMPLES=32 bash examples/evaluate/leagle_qwen3_4b_700k.sh
 ```
 
-### 全独立训练
+### DAL 全独立训练
 
 以下命令显式开启全独立训练，从头使用前 10 万条离线 HS。默认从头训练时不需要额外开关。
 
@@ -114,10 +161,10 @@ INDEPENDENT_FUSION=1 INDEPENDENT_HEADS=1 MAX_SAMPLES=100000 \
 
 | 模式 | 额外开关 |
 | --- | --- |
-| 共享 Decoder | `INDEPENDENT_DECODERS=0` |
-| 仅 Decoder 独立 | `INDEPENDENT_DECODERS=1` |
-| Decoder、融合层和 RMSNorm 独立，低秩头共享 | `INDEPENDENT_FUSION=1 INDEPENDENT_HEADS=0` |
-| 全独立，含低秩主输出头 | 无 |
+| LEAGLE，共享 Decoder | `INDEPENDENT_DECODERS=0` |
+| DAL，仅 Decoder 独立 | `INDEPENDENT_DECODERS=1` |
+| DAL，Decoder、融合层和 RMSNorm 独立，低秩头共享 | `INDEPENDENT_FUSION=1 INDEPENDENT_HEADS=0` |
+| DAL，全独立，含低秩主输出头 | 无 |
 
 全独立模式下，位置 k 复制位置 k−1 的 Decoder、`fc`、`hidden_norm`、`embed_norm`、`state_norm`、`input_fc`、输出 `norm` 和低秩头的 `down_proj`、`up_proj`，随后只更新这些新副本。七个位置拥有七套低秩投影，离线推理按位置选择对应权重。Embedding、原始稠密词表矩阵和 Teacher 监督层保持冻结。`LEAGLE_SHARE_OUTPUT_HEAD` 只控制冻结的原始词表矩阵与 Teacher 的权重共享，不会合并低秩头。
 
@@ -125,7 +172,7 @@ INDEPENDENT_FUSION=1 INDEPENDENT_HEADS=1 MAX_SAMPLES=100000 \
 
 恢复时保留原来的模式和输出目录，增加 `RESUME=1`。加载已有权重时，留空的 `INDEPENDENT_HEADS` 会继承检查点设置，旧权重缺少标记时按共享头处理。已有单步独立 Decoder 和低秩主头的权重可在新目录用 `INDEPENDENT_HEADS=1` 开始扩训。已有多位置权重和同阶段断点恢复都必须保持原结构。
 
-### 最后一轮联合训练
+### DAL 联合训练
 
 `JOINT_EPOCHS` 默认 0，保留原来的七阶段训练。在独立 Decoder 模式下设为 1，脚本就会在七阶段完成后用 TTT=7 再联合训练一轮。以下配置共遍历训练集 8 次。
 

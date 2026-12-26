@@ -21,6 +21,20 @@ def script_command(**overrides):
         "CANDIDATE_SVD_RANK": "",
         "CANDIDATE_TOP_K": "",
         "LEAGLE_BLOCK_SIZE": "",
+        "LEAGLE_INPLACE_STEP_KV": "",
+        "LEAGLE_SHARED_ROLLOUT": "",
+        "LEAGLE_FUSED_FFN": "",
+        "LEAGLE_FUSED_ADD_RMS_NORM": "",
+        "LEAGLE_FUSED_QK_ROPE": "",
+        "LEAGLE_REUSE_DRAFT_PROBS": "",
+        "LEAGLE_REDUCE_HOST_SYNC": "",
+        "LEAGLE_SWA_WINDOW_KV": "",
+        "LEAGLE_SWA_RING_KV": "",
+        "LEAGLE_DECODE_ATTENTION": "",
+        "LEAGLE_FUSED_INPUT": "",
+        "LEAGLE_FAST_TEMP_ONE": "",
+        "LEAGLE_FUSED_SAMPLING": "",
+        "LEAGLE_SKIP_PROB_DIAGNOSTICS": "",
         **overrides,
     }
     return subprocess.run(  # noqa: S603 -- exec is replaced with an argv printer.
@@ -61,6 +75,38 @@ def test_numeric_options_reach_eval_arguments(rank, top_k, block_size):
             assert flag not in args
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize(
+    "variant_flag",
+    [
+        "LEAGLE_INPLACE_STEP_KV",
+        "LEAGLE_SHARED_ROLLOUT",
+        "LEAGLE_FUSED_QK_ROPE",
+        "LEAGLE_SWA_RING_KV",
+    ],
+)
+def test_inference_switches_reach_eval_arguments(enabled, variant_flag):
+    flags = (
+        variant_flag,
+        "LEAGLE_FUSED_FFN",
+        "LEAGLE_FUSED_ADD_RMS_NORM",
+        "LEAGLE_REUSE_DRAFT_PROBS",
+        "LEAGLE_REDUCE_HOST_SYNC",
+        "LEAGLE_SWA_WINDOW_KV",
+        "LEAGLE_DECODE_ATTENTION",
+        "LEAGLE_FUSED_INPUT",
+        "LEAGLE_FAST_TEMP_ONE",
+        "LEAGLE_FUSED_SAMPLING",
+        "LEAGLE_SKIP_PROB_DIAGNOSTICS",
+    )
+    result = script_command(**dict.fromkeys(flags, "1" if enabled else ""))
+    assert result.returncode == 0, result.stderr
+    args = result.stdout.split("\0ARGV\0")[1].rstrip("\0").split("\0")
+    for flag in flags:
+        prefix = "--" if enabled else "--no-"
+        assert prefix + flag.lower().replace("_", "-") in args
+
+
 @pytest.mark.parametrize(
     "settings",
     [
@@ -70,6 +116,12 @@ def test_numeric_options_reach_eval_arguments(rank, top_k, block_size):
         {"CANDIDATE_SVD_RANK": "256", "CANDIDATE_HEAD": "0"},
         {"LEAGLE_BLOCK_SIZE": "0"},
         {"LEAGLE_BLOCK_SIZE": "2.5"},
+        {"LEAGLE_FUSED_FFN": "2"},
+        {"LEAGLE_FUSED_ADD_RMS_NORM": "true"},
+        {"LEAGLE_FUSED_QK_ROPE": "2"},
+        {"LEAGLE_REUSE_DRAFT_PROBS": "-1"},
+        {"LEAGLE_SWA_RING_KV": "false"},
+        {"LEAGLE_FUSED_SAMPLING": "2"},
     ],
 )
 def test_invalid_script_options_fail_without_launching(settings):

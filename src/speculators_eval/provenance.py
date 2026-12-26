@@ -226,6 +226,7 @@ def write_eval_provenance(args, metadata=None, *, argv=None):
         if config.get("independent_heads"):
             record["independent_heads"] = True
         record.update(
+            draft_variant="DAL" if config.get("independent_decoders") else "LEAGLE",
             independent_decoders=config.get("independent_decoders", False),
             independent_fusion=config.get("independent_fusion", False),
             num_step_decoders=step_decoders,

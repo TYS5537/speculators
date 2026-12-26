@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the offline LEAGLE recipe sequentially. TTT changes, decoder width stays 1.
+# Train DAL (independent decoders) or LEAGLE (shared decoder) with width 1.
 set -euo pipefail
 
 # Edit these values directly. Environment variables take precedence.
@@ -24,7 +24,7 @@ settings=(
 
     # Per-position layers. Use 1,1,1 for all independent, 1,0,0 for decoder only,
     # or 0,0,0 for all shared. Existing weights supply their own head layout.
-    INDEPENDENT_DECODERS=1
+    INDEPENDENT_DECODERS=1  # 1 = DAL, 0 = LEAGLE
     INDEPENDENT_FUSION=1
     INDEPENDENT_HEADS=1
 
@@ -137,6 +137,7 @@ fail() { echo "$*" >&2; exit 2; }
 [[ "$TTT_EPOCHS" =~ ^[1-9][0-9]*(,[1-9][0-9]*){0,6}$ ]] || fail "Invalid TTT_EPOCHS."
 IFS=, read -r -a counts <<< "$TTT_EPOCHS"
 (( ${#counts[@]} == 1 || ${#counts[@]} == 7 )) || fail "TTT_EPOCHS needs one or seven positive integers."
+if [[ "$INDEPENDENT_DECODERS" == 1 ]]; then variant=DAL; else variant=LEAGLE; fi
 
 # A graceful interruption can return exit code 0. Use the trainer's committed
 # checkpoint selector and wait for validation to finalize the last epoch.
@@ -200,13 +201,13 @@ run_stage() {
         if [[ -n "$completed" ]]; then
             previous_lr="$stage_lr"
             previous="$completed"
-            echo "Skipping completed $name ($previous)" >&2
+            echo "[$variant] Skipping completed $name ($previous)" >&2
             return
         fi
         resume_stage=1
     fi
 
-    echo "TTT=$ttt/7, joint=$joint, epochs=$epochs, resume=$resume_stage, output=$stage" >&2
+    echo "[$variant] TTT=$ttt/7, joint=$joint, epochs=$epochs, resume=$resume_stage, output=$stage" >&2
     TTT_STEPS="$ttt" EPOCHS="$epochs" DRAFT_MODEL="$previous" RESUME="$resume_stage" DRY_RUN="$DRY_RUN" \
         OUTPUT_DIR="$stage" RUN_NAME="${RUN_NAME}_$name" LEAGLE_FOREGROUND=1 \
         LEAGLE_JOINT_TRAINING="$joint" LR="$stage_lr" \
@@ -237,4 +238,4 @@ for ttt in {1..7}; do
     if (( ttt == 1 )); then unset "${new_head_keys[@]}"; fi
 done
 if [[ "$JOINT_EPOCHS" != 0 ]]; then run_stage 7 "$JOINT_EPOCHS" 1; fi
-echo "TTT=7 final checkpoint: $previous" >&2
+echo "[$variant] TTT=7 final checkpoint: $previous" >&2

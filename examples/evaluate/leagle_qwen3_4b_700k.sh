@@ -1,5 +1,5 @@
 #!/bin/bash
-# Run from the repository checkout; no vLLM server is needed.
+# Evaluate LEAGLE or DAL from the repository checkout. No vLLM server is needed.
 # DATASETS_ROOT must be the same JSONL file/directory used for DSpark evaluation.
 # Edit RUN_DIR and OUTPUT_DIR below, or set DRAFT_MODEL to any saved epoch.
 # The model architecture comes from that checkpoint; NUM_LAYERS/NUM_LOOPS do
@@ -24,13 +24,30 @@ CANDIDATE_HEAD="${CANDIDATE_HEAD:-auto}"  # Follow checkpoint; 0 forces dense, 1
 CANDIDATE_RERANK="${CANDIDATE_RERANK:-auto}"  # Follow checkpoint; 1: exact rescore, 0: low-rank logits over the draft vocabulary.
 CANDIDATE_SVD_RANK="${CANDIDATE_SVD_RANK:-}"  # Empty: off. Set 256 to derive a runtime head from existing LM weights; no training/config edits.
 CANDIDATE_TOP_K="${CANDIDATE_TOP_K:-}"  # Exact rescore count. Empty: 128 for SVD, otherwise checkpoint value.
-LEAGLE_SPARSE_CANDIDATES="${LEAGLE_SPARSE_CANDIDATES:-0}"  # Requires a trained or runtime SVD candidate head.
-LEAGLE_STATIC_KV="${LEAGLE_STATIC_KV:-0}"
-LEAGLE_REUSE_ROLLOUT_BUFFERS="${LEAGLE_REUSE_ROLLOUT_BUFFERS:-0}"  # Requires static KV.
-LEAGLE_STATIC_TARGET_KV="${LEAGLE_STATIC_TARGET_KV:-0}"
-LEAGLE_SELECTIVE_TARGET_HIDDEN_STATES="${LEAGLE_SELECTIVE_TARGET_HIDDEN_STATES:-0}"
-LEAGLE_SHARE_OUTPUT_HEAD="${LEAGLE_SHARE_OUTPUT_HEAD:-0}"
-PERSISTENT_WORKERS="${PERSISTENT_WORKERS:-0}"
+# Edit switches here or override them via the environment.
+inference_settings=(
+    LEAGLE_SPARSE_CANDIDATES=0  # Requires a candidate head with reranking.
+    LEAGLE_STATIC_KV=0
+    LEAGLE_REUSE_ROLLOUT_BUFFERS=0  # Requires static KV.
+    LEAGLE_SHARED_ROLLOUT=0  # LEAGLE only. Packs QKV and batches RoPE across draft steps.
+    LEAGLE_INPLACE_STEP_KV=0  # DAL only. Enables both KV switches above.
+    LEAGLE_SWA_WINDOW_KV=0  # Crop to the visible window and skip masks for contiguous single-token steps.
+    LEAGLE_SWA_RING_KV=0  # Shared SWA decoder. Enables window slicing and shared rollout.
+    LEAGLE_DECODE_ATTENTION=0  # Single-query attention. Enables window slicing for SWA.
+    LEAGLE_FUSED_INPUT=0  # Token lookup, both input norms and concatenation.
+    LEAGLE_FAST_TEMP_ONE=0  # Direct FP32 softmax at temperature 1.
+    LEAGLE_FUSED_SAMPLING=0  # Enables draft probability reuse. Sampling RNG may change.
+    LEAGLE_SKIP_PROB_DIAGNOSTICS=0  # Keep observed acceptance counts and skip probability reports.
+    LEAGLE_FUSED_FFN=0
+    LEAGLE_FUSED_ADD_RMS_NORM=0  # Fuse residual addition with RMSNorm where supported.
+    LEAGLE_FUSED_QK_ROPE=0  # LEAGLE only. Fuses Q/K RMSNorm and RoPE. Enables shared rollout.
+    LEAGLE_REUSE_DRAFT_PROBS=0  # Reuse sampling probabilities during verification (temperature > 0).
+    LEAGLE_REDUCE_HOST_SYNC=0
+    LEAGLE_STATIC_TARGET_KV=0
+    LEAGLE_SELECTIVE_TARGET_HIDDEN_STATES=0
+    LEAGLE_SHARE_OUTPUT_HEAD=0
+    PERSISTENT_WORKERS=0
+)
 ASCEND_DEVICES="${ASCEND_DEVICES:-0,1,2,3,4,5,6,7}"
 DATASETS="${DATASETS:-gsm8k,math500,aime25,humaneval,mbpp,livecodebench,mt-bench,alpaca,arena-hard-v2}"
 OUTPUT_DIR="${OUTPUT_DIR:-eval_leagle_5hs_temp1}"
@@ -79,9 +96,9 @@ case "$CANDIDATE_RERANK" in
     1) cmd+=(--candidate-rerank) ;;
     *) echo 'CANDIDATE_RERANK must be auto, 0 or 1.' >&2; exit 2 ;;
 esac
-for setting in LEAGLE_SPARSE_CANDIDATES LEAGLE_STATIC_KV LEAGLE_REUSE_ROLLOUT_BUFFERS \
-    LEAGLE_STATIC_TARGET_KV LEAGLE_SELECTIVE_TARGET_HIDDEN_STATES LEAGLE_SHARE_OUTPUT_HEAD \
-    PERSISTENT_WORKERS; do
+for entry in "${inference_settings[@]}"; do
+    setting=${entry%%=*}
+    if [[ -z "${!setting:-}" ]]; then declare "$entry"; fi
     flag="${setting,,}"
     flag="${flag//_/-}"
     case "${!setting}" in
@@ -96,6 +113,6 @@ case "${CHECK_GREEDY:-0}" in
     *) echo 'CHECK_GREEDY must be 0 or 1.' >&2; exit 2 ;;
 esac
 
-echo "LEAGLE evaluation: $DRAFT_MODEL, temperature=$TEMPERATURE, candidate_head=$CANDIDATE_HEAD, candidate_rerank=$CANDIDATE_RERANK, svd_rank=${CANDIDATE_SVD_RANK:-off}, candidate_top_k=${CANDIDATE_TOP_K:-default}"
+echo "Evaluating $DRAFT_MODEL, temperature=$TEMPERATURE, candidate_head=$CANDIDATE_HEAD, candidate_rerank=$CANDIDATE_RERANK, svd_rank=${CANDIDATE_SVD_RANK:-off}, candidate_top_k=${CANDIDATE_TOP_K:-default}"
 echo "Results: $OUTPUT_DIR"
 exec "${cmd[@]}" "$@"

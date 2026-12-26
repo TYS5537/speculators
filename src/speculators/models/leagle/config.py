@@ -152,6 +152,11 @@ class LEagleSpeculatorConfig(SpeculatorModelConfig):
         return config
 
     @property
+    def draft_variant(self) -> str:
+        """Display name only. Both layouts keep the same checkpoint format."""
+        return "DAL" if self.independent_decoders else "LEAGLE"
+
+    @property
     def target_vocab_size(self) -> int:
         return self.transformer_layer_config.vocab_size
 

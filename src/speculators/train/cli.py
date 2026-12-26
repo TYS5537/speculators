@@ -501,6 +501,13 @@ def main(cfg: TrainConfig):  # noqa: C901
     # Use the loaded class for preprocessing and trainer policy.
     model_class = type(draft_model)
     args.speculator_type = draft_model.config.speculators_model_type
+    if isinstance(draft_model.config, LEagleSpeculatorConfig):
+        logger.info(
+            "Training %s | TTT=%d | decoder stacks=%d",
+            draft_model.config.draft_variant,
+            args.ttt_steps,
+            draft_model.config.num_step_decoders,
+        )
     architecture_updated = apply_runtime_optimization_groups(cfg, args, draft_model)
     ddp_updated = apply_runtime_ddp_options(cfg, args, distributed=is_distributed())
     if (
@@ -511,7 +518,7 @@ def main(cfg: TrainConfig):  # noqa: C901
         if get_rank() == 0:
             cfg.save(args.save_path)
         logger.info(
-            "LEAGLE optimization masters: safe=%s, numerical=%s. "
+            "Optimization groups | safe=%s, numerical=%s. "
             "Effective member settings are recorded in run.yaml.",
             args.leagle_safe_optimizations,
             args.leagle_numerical_optimizations,

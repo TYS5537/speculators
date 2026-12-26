@@ -131,25 +131,25 @@ class DraftArgs(_Group):
     )
     independent_decoders: bool = Field(
         default=False,
-        description="LEAGLE: start at one TTT step, then train one new decoder "
+        description="Use DAL. Start at one TTT step, then train one new decoder "
         "per stage with all earlier positions frozen.",
         json_schema_extra=_CLI_BOOL_OPTIONAL,
     )
     independent_fusion: bool = Field(
         default=False,
-        description="LEAGLE: give each independent decoder its own target fusion, "
+        description="Give each DAL decoder its own target fusion, "
         "input projection and normalization layers.",
         json_schema_extra=_CLI_BOOL_OPTIONAL,
     )
     independent_heads: bool = Field(
         default=False,
-        description="LEAGLE: give each independent decoder its own low-rank "
+        description="Give each DAL decoder its own low-rank "
         "output head. Requires --candidate-head and --no-candidate-rerank.",
         json_schema_extra=_CLI_BOOL_OPTIONAL,
     )
     leagle_joint_training: bool = Field(
         default=False,
-        description="Fine-tune all trained LEAGLE step decoders together. Requires "
+        description="Fine-tune all trained DAL decoders together. Requires "
         "a multi-step independent checkpoint and its original TTT horizon.",
         json_schema_extra=_CLI_BOOL_OPTIONAL,
     )

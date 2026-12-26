@@ -50,8 +50,9 @@ def _configure_leagle_backbone_training(args, config, *, config_only=False):
             proposal.speculative_tokens = steps
     if args.no_resume_from_checkpoint:
         _LOGGER.info(
-            "Finetuning LEAGLE from %s with %d TTT steps, FP32 parameters "
+            "Finetuning %s from %s with %d TTT steps, FP32 parameters "
             "and a fresh optimizer and scheduler.",
+            config.draft_variant,
             args.from_pretrained,
             args.ttt_steps,
         )
