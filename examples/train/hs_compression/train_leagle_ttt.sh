@@ -5,6 +5,8 @@ set -euo pipefail
 # Edit these values directly. Environment variables take precedence.
 settings=(
     TTT_EPOCHS=1       # One count or seven, e.g. 1,1,1,1,1,1,3
+    COPY_PREVIOUS_DECODER=1  # DAL growth: 1 copies the last position, 0 initializes fresh weights
+    JOINT_ON_GROWTH=1  # DAL TTT=2..7: 1 trains all positions, 0 only the new one
     JOINT_EPOCHS=0     # Extra joint epochs after TTT=7
     RUN_NAME=qwen3_4b_700k_leagle_ttt1_7
     OUTPUT_DIR=""      # Empty uses ./output/<RUN_NAME>
@@ -131,6 +133,8 @@ fail() { echo "$*" >&2; exit 2; }
 [[ "$INDEPENDENT_HEADS" =~ ^[01]?$ ]] || fail "INDEPENDENT_HEADS must be empty, 0 or 1."
 [[ "$INDEPENDENT_HEADS" != 1 || "$INDEPENDENT_DECODERS" == 1 ]] ||
     fail "INDEPENDENT_HEADS=1 requires INDEPENDENT_DECODERS=1."
+[[ "$COPY_PREVIOUS_DECODER" =~ ^[01]$ ]] || fail "COPY_PREVIOUS_DECODER must be 0 or 1."
+[[ "$JOINT_ON_GROWTH" =~ ^[01]$ ]] || fail "JOINT_ON_GROWTH must be 0 or 1."
 [[ "$JOINT_EPOCHS" =~ ^(0|[1-9][0-9]*)$ ]] || fail "JOINT_EPOCHS must be a nonnegative integer."
 [[ "$JOINT_EPOCHS" == 0 || "$INDEPENDENT_DECODERS" == 1 ]] ||
     fail "JOINT_EPOCHS requires independent decoders."
@@ -143,7 +147,7 @@ if [[ "$INDEPENDENT_DECODERS" == 1 ]]; then variant=DAL; else variant=LEAGLE; fi
 # checkpoint selector and wait for validation to finalize the last epoch.
 stage_status() {
     "$PYTHON" - "$stage/checkpoints" "$ttt" "$epochs" "$previous" \
-        "$INDEPENDENT_DECODERS" "$INDEPENDENT_FUSION" "$INDEPENDENT_HEADS" "$joint" <<'PY'
+        "$INDEPENDENT_DECODERS" "$INDEPENDENT_FUSION" "$INDEPENDENT_HEADS" "$joint" "$1" <<'PY'
 import json
 import sys
 from pathlib import Path
@@ -151,7 +155,7 @@ from pathlib import Path
 from speculators.train.checkpointer import SingleGPUCheckpointer
 from speculators.train.config import TrainConfig
 
-directory, steps, epochs, source, independent, fusion, heads, joint = sys.argv[1:]
+directory, steps, epochs, source, independent, fusion, heads, joint, phase = sys.argv[1:]
 path = Path(directory)
 cfg = TrainConfig.resolve(["--config", str(path / "run.yaml")])
 if cfg.draft.independent_decoders != (independent == "1"):
@@ -160,8 +164,6 @@ if cfg.draft.independent_fusion != (fusion == "1"):
     sys.exit(f"INDEPENDENT_FUSION conflicts with {path / 'run.yaml'}.")
 if heads and cfg.draft.independent_heads != (heads == "1"):
     sys.exit(f"INDEPENDENT_HEADS conflicts with {path / 'run.yaml'}.")
-if cfg.draft.leagle_joint_training != (joint == "1"):
-    sys.exit(f"LEAGLE_JOINT_TRAINING conflicts with {path / 'run.yaml'}.")
 if (cfg.speculator_type != "leagle" or cfg.loss.ttt_steps != int(steps)
         or cfg.trainer.epochs != int(epochs) or cfg.draft.leagle_block_size != 1
         or Path(cfg.draft.from_pretrained or "").resolve() != Path(source).resolve()):
@@ -181,6 +183,14 @@ state = json.loads((latest / "training_state.json").read_text(encoding="utf-8"))
 if state.get("leagle_joint_training", False) is not cfg.draft.leagle_joint_training:
     sys.exit(f"LEAGLE_JOINT_TRAINING conflicts with the training state in {latest}.")
 done = state["epoch"] == int(epochs) - 1 and state["epoch_complete"] and state.get("epoch_finalized")
+# Completed growth stages only supply weights. An interrupted stage also
+# restores the optimizer and must keep the same set of trainable parameters.
+if cfg.draft.leagle_joint_training != (joint == "1"):
+    if independent != "1" or steps == "1" or path.parent.name != f"ttt_{steps}" or phase != "resume":
+        sys.exit(f"LEAGLE_JOINT_TRAINING conflicts with {path / 'run.yaml'}.")
+    if not done:
+        sys.exit(f"Unfinished stage {path.parent} requires JOINT_ON_GROWTH="
+                 f"{int(cfg.draft.leagle_joint_training)} to restore its optimizer.")
 print(int(cfg.draft.independent_heads), cfg.optimizer.lr, latest.as_posix() if done else "")
 PY
 }
@@ -190,13 +200,16 @@ run_stage() {
     local stage_lr="$LR" resume_stage=0 status completed pid
     if [[ "$joint" == 1 ]]; then
         name+="_joint"
+        local COPY_PREVIOUS_DECODER=1  # The extra joint stage adds no decoder.
         # When appending to a completed run, reuse its base LR even if LR is unset.
         stage_lr="$previous_lr"
+    elif [[ "$INDEPENDENT_DECODERS" == 1 && "$ttt" != 1 ]]; then
+        joint="$JOINT_ON_GROWTH"
     fi
     local stage="${OUTPUT_DIR%/}/$name"
     if [[ -e "$stage/checkpoints" ]]; then
         [[ "$RESUME" == 1 ]] || fail "Existing stage $stage. Use RESUME=1 or change OUTPUT_DIR."
-        status="$(stage_status)"
+        status="$(stage_status resume)"
         read -r INDEPENDENT_HEADS stage_lr completed <<< "$status"
         if [[ -n "$completed" ]]; then
             previous_lr="$stage_lr"
@@ -221,7 +234,7 @@ run_stage() {
         previous_lr="$stage_lr"
         previous="$stage/checkpoints/$((epochs-1))"
     else
-        status="$(stage_status)"
+        status="$(stage_status verify)"
         read -r INDEPENDENT_HEADS previous_lr previous <<< "$status"
         [[ -n "$previous" ]] || fail "$name interrupted. Rerun with RESUME=1."
     fi

@@ -42,7 +42,13 @@ Each logical attention call has a separate draft KV history. The target context 
 
 ### DAL with independent decoders for successive draft positions
 
-The [offline TTT schedule](../../../examples/train/hs_compression/README.md) defaults to a chain of one to seven independent decoder stacks, fusion layers and low-rank output heads for new runs. Use `INDEPENDENT_DECODERS=0` to share a single decoder. Setting only `INDEPENDENT_DECODERS=1` gives each position a decoder while sharing fusion and output layers. Each stage after the first copies the preceding position's trainable modules and trains only the new copies. Its token loss is the entire stage objective. Logged trajectory metrics still cover the full rollout. Each stage begins with a fresh optimizer. Resuming an interrupted stage preserves its architecture and optimizer state.
+The [offline TTT schedule](../../../examples/train/hs_compression/README.md) defaults to a chain of one to seven independent decoder stacks, fusion layers and low-rank output heads for new runs. Use `INDEPENDENT_DECODERS=0` to share a single decoder. Setting only `INDEPENDENT_DECODERS=1` gives each position a decoder while sharing fusion and output layers.
+
+By default, `COPY_PREVIOUS_DECODER=1` initializes each new position from its predecessor. Use `COPY_PREVIOUS_DECODER=0` in either offline script or `--no-copy-previous-decoder` on the CLI to initialize the new decoder and any position-specific fusion layers and low-rank head from scratch. The seed depends on the run seed and the new position. Existing weights are preserved. This choice has no effect when resuming or fine-tuning at the same horizon.
+
+With the default `JOINT_ON_GROWTH=1`, stage 2 trains both decoders, stage 3 trains all three, and so on. Each stage sums the losses of all current positions. Gradients flow back through the draft states and synthetic KV. All decoders and their position-specific layers train together. Shared fusion layers and shared heads stay frozen after stage 1. Set `JOINT_ON_GROWTH=0` to train only the new position on its own loss. Both modes log metrics across the rollout.
+
+Each stage starts with a fresh optimizer and schedule at the configured base learning rate. With `RESUME=1`, completed stages supply their weights even if their training mode differs. An interrupted stage must retain the saved training mode to restore the optimizer.
 
 Independent decoders require block size 1. They support the standard vocabulary head and the low-rank main head. Auxiliary candidate training and loop hidden-state alignment are disabled. The prefix is teacher-forced during training and autoregressive during evaluation. Each step retains the synthetic KV from earlier steps but projects the verified prefix with its own weights. With `K` positions and `D` physical layers per decoder, the checkpoint and verified-prefix cache contain `K × D` layer sets.
 
@@ -52,7 +58,7 @@ Independent decoders require block size 1. They support the standard vocabulary 
 
 Use `INDEPENDENT_HEADS=0` to share the low-rank head trained in stage 1. Leave the switch unset when loading an existing checkpoint to inherit its layout. Older checkpoints without `independent_heads` use a shared head. A one-position independent decoder with a low-rank main head can enable independent heads when starting a new run. Multi-position checkpoints and optimizer resumes retain their saved layout.
 
-Set `JOINT_EPOCHS=1` to append one joint epoch to an independent schedule. The default is 0. This stage starts from the last TTT=7 weights with a fresh optimizer, the previous base learning rate and a new schedule. It sums the seven step losses and backpropagates through the draft states and synthetic KV. All decoder stacks and any position-specific fusion layers and output heads train together. Shared weights stay frozen. For a standalone run, use `--leagle-joint-training` with `--from-pretrained`, `--no-resume-from-checkpoint`, the same multi-step horizon and a new save directory. The training mode is saved with the optimizer state and run configuration. It does not change the inference architecture.
+Set `JOINT_EPOCHS=1` to append one extra joint epoch after TTT=7. This setting defaults to 0 and is independent of `JOINT_ON_GROWTH`. For a standalone joint run, use `--leagle-joint-training` with `--from-pretrained`, `--no-resume-from-checkpoint` and a new save directory. Keep the same multi-step horizon or increase `--ttt-steps` by exactly one, including from 1 to 2. The training mode is saved with the optimizer state and run configuration. It does not change the inference architecture.
 
 The offline evaluator defaults to the saved `num_step_decoders` and allows shorter proposal lengths. For shorter requests it caches prefix projections only for the requested decoder positions. Use the repository's LEAGLE evaluator for these checkpoints. Native vLLM serving for this layout is not implemented.
 
@@ -249,7 +255,7 @@ By default, LEAGLE reports the same compact metrics as DSpark. These replace the
 
 | Metric                              | Definition                                                                                                                    |
 | ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| `loss`                              | Weighted sum across TTT steps in shared or joint training. Staged independent training uses only the newest step.             |
+| `loss`                              | Weighted sum across TTT steps in shared or joint training. Freezing earlier decoders uses only the newest step.               |
 | `position_0_loss` … `position_6_loss` | Independent decoders only. Main loss for each position, including TTT decay, even for frozen positions.                       |
 | `mean_position_loss`                | Independent decoders only. Equal-weight mean of the position losses over supervised rank, batch and position combinations.    |
 | `full_acc`                          | Argmax match rate across all valid prediction positions, weighted by their counts.                                            |

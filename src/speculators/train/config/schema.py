@@ -131,8 +131,15 @@ class DraftArgs(_Group):
     )
     independent_decoders: bool = Field(
         default=False,
-        description="Use DAL. Start at one TTT step, then train one new decoder "
-        "per stage with all earlier positions frozen.",
+        description="Use DAL. Start at one TTT step and add one decoder per stage. "
+        "Earlier positions stay frozen unless --leagle-joint-training is set.",
+        json_schema_extra=_CLI_BOOL_OPTIONAL,
+    )
+    copy_previous_decoder: bool = Field(
+        default=True,
+        description="Initialize a new DAL position from its predecessor. "
+        "Disable to start its decoder and any independent fusion layers and "
+        "low-rank head from scratch. Only applies when adding a position.",
         json_schema_extra=_CLI_BOOL_OPTIONAL,
     )
     independent_fusion: bool = Field(
@@ -149,8 +156,8 @@ class DraftArgs(_Group):
     )
     leagle_joint_training: bool = Field(
         default=False,
-        description="Fine-tune all trained DAL decoders together. Requires "
-        "a multi-step independent checkpoint and its original TTT horizon.",
+        description="Train all DAL positions together from a checkpoint. "
+        "Keep at least two positions or add one with --no-resume-from-checkpoint.",
         json_schema_extra=_CLI_BOOL_OPTIONAL,
     )
     loop_mode: Literal["full", "attn", "ffn"] = Field(

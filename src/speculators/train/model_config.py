@@ -93,15 +93,12 @@ def validate_step_decoder_training(
             )
         # Both the architecture and the horizon can be inherited after parsing.
         if saved_steps is not None and (
-            not draft.independent_decoders
-            or saved_steps <= 1
-            or saved_steps != loss.ttt_steps
+            not draft.independent_decoders or loss.ttt_steps <= 1
         ):
             raise ValueError(
-                "--leagle-joint-training requires a multi-step independent "
-                "checkpoint with the same --ttt-steps"
+                "--leagle-joint-training requires an independent decoder "
+                "checkpoint and at least two positions after expansion"
             )
-        return
     if config_only and (saved_steps != 1 or loss.ttt_steps != 1):
         raise ValueError("Independent expansion requires trained weights")
     if not draft.from_pretrained and loss.ttt_steps != 1:

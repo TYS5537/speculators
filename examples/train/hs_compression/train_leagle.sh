@@ -32,6 +32,9 @@ LOG_FREQ="${LOG_FREQ:-10}"
 INDEPENDENT_FUSION="${INDEPENDENT_FUSION:-0}"  # Separate fusion and norms per position
 INDEPENDENT_DECODERS="${INDEPENDENT_DECODERS:-$INDEPENDENT_FUSION}"
 INDEPENDENT_HEADS="${INDEPENDENT_HEADS:-}"  # Empty inherits or follows fusion for new low-rank heads
+if [[ -z "${COPY_PREVIOUS_DECODER:-}" ]]; then
+    COPY_PREVIOUS_DECODER=1  # DAL growth: 1 copies the last position, 0 initializes fresh weights
+fi
 LEAGLE_JOINT_TRAINING="${LEAGLE_JOINT_TRAINING:-0}"  # Train all existing positions together
 default_name=qwen3_4b_700k_leagle_offline
 if [[ "$INDEPENDENT_DECODERS" == 1 ]]; then
@@ -136,6 +139,7 @@ if [[ "$INDEPENDENT_HEADS" == 1 ]]; then
     [[ "${CANDIDATE_HEAD:-1}" == 1 && "${CANDIDATE_RERANK:-0}" == 0 ]] ||
         fail "INDEPENDENT_HEADS=1 requires CANDIDATE_HEAD=1 and CANDIDATE_RERANK=0."
 fi
+[[ "$COPY_PREVIOUS_DECODER" =~ ^[01]$ ]] || fail "COPY_PREVIOUS_DECODER must be 0 or 1."
 [[ "$LEAGLE_JOINT_TRAINING" =~ ^[01]$ ]] || fail "LEAGLE_JOINT_TRAINING must be 0 or 1."
 [[ "$LEAGLE_JOINT_TRAINING" == 0 || "$INDEPENDENT_DECODERS" == 1 ]] ||
     fail "LEAGLE_JOINT_TRAINING=1 requires independent decoders."
@@ -192,6 +196,9 @@ else
         fi
         [[ "$TTT_STEPS" == 1 || -n "$DRAFT_MODEL" ]] ||
             fail "Start independent decoders at TTT_STEPS=1 or supply the previous stage as DRAFT_MODEL."
+        if [[ "$TTT_STEPS" != 1 && "$COPY_PREVIOUS_DECODER" == 0 ]]; then
+            args+=(--no-copy-previous-decoder)
+        fi
         [[ "${LEAGLE_BLOCK_SIZE:-1}" == 1 ]] || fail "Independent decoders require LEAGLE_BLOCK_SIZE=1."
         [[ "${CANDIDATE_HEAD:-}" == 0 || "${CANDIDATE_RERANK:-0}" == 0 ]] ||
             fail "Independent decoders with a low-rank head require CANDIDATE_RERANK=0."

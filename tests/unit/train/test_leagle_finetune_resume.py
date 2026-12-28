@@ -46,22 +46,39 @@ def _tracked_weight(model, optimizer, independent, steps, joint):
     return model.input_fc.weight
 
 
+def _run_joint_growth_step(instance, run_training):
+    """Both the existing decoder and its new copy must update across resume."""
+    previous = instance.model.layers[0].mlp.up_proj.weight
+    added = instance.model.step_decoders[0][0].mlp.up_proj.weight
+    assert previous.data_ptr() != added.data_ptr()
+    if not instance.resume_from_checkpoint:
+        torch.testing.assert_close(previous, added, rtol=0, atol=0)
+    before = {p: p.detach().clone() for p in (previous, added)}
+    run_training(instance)
+    for param, initial in before.items():
+        assert not torch.equal(param, initial)
+        state = instance.optimizers[0].state[param]
+        assert state["step"].item() == instance.global_step
+        assert torch.count_nonzero(state["exp_avg"]) > 0
+
+
 @pytest.mark.parametrize(
     ("batches_per_epoch", "checkpoint", "epoch", "local_step"),
     [(3, "interrupted", 0, 1), (1, "0", 1, 0)],
 )
 @pytest.mark.parametrize(
-    ("block_size", "independent", "fusion", "joint", "heads"),
+    ("block_size", "independent", "fusion", "joint_from", "heads"),
     [
-        (1, False, False, False, False),
-        (3, False, False, False, False),
-        (1, True, False, False, False),
-        (1, True, True, False, False),
-        (1, True, False, True, False),
-        (1, True, True, True, False),
-        (1, True, False, False, True),
-        (1, True, True, False, True),
-        (1, True, True, True, True),
+        (1, False, False, None, False),
+        (3, False, False, None, False),
+        (1, True, False, None, False),
+        (1, True, True, None, False),
+        (1, True, False, 2, False),
+        (1, True, True, 2, False),
+        (1, True, False, None, True),
+        (1, True, True, None, True),
+        (1, True, True, 2, True),
+        pytest.param(1, True, True, 1, True, id="grow-joint-1-to-2"),
     ],
 )
 def test_resume_finetune_without_original_checkpoint(
@@ -74,14 +91,16 @@ def test_resume_finetune_without_original_checkpoint(
     block_size,
     independent,
     fusion,
-    joint,
+    joint_from,
     heads,
 ):
     steps = 2 if independent else 15
+    joint = joint_from is not None
+    grow_joint = joint and joint_from < steps
     target, draft = make_real_models(
         loops=2,
         reduced=True,
-        num_step_decoders=steps if joint else 1 if independent else None,
+        num_step_decoders=joint_from or (1 if independent else None),
         independent_fusion=fusion and joint,
         candidate_head=heads,
         candidate_rerank=not heads,
@@ -136,7 +155,10 @@ def test_resume_finetune_without_original_checkpoint(
             assert scheduler.state_dict() == saved["scheduler"]
             assert optimizer.param_groups[0]["lr"] == saved["lr"]
 
-        run_training(instance)
+        if grow_joint:
+            _run_joint_growth_step(instance, run_training)
+        else:
+            run_training(instance)
         if not instance.resume_from_checkpoint:
             # Trainer checkpoint tensors are serialized in BF16.
             saved["weight"] = weight.detach().bfloat16().float()
@@ -164,7 +186,8 @@ def test_resume_finetune_without_original_checkpoint(
             "--draft-attn-impl",
             "sdpa",
             "--no-resume-from-checkpoint",
-            *(["--leagle-joint-training"] if joint else ["--ttt-steps", str(steps)]),
+            *(["--leagle-joint-training"] if joint else []),
+            *(["--ttt-steps", str(steps)] if joint_from != steps else []),
             *(["--independent-decoders"] if independent and not joint else []),
             *(["--independent-fusion"] if fusion and not joint else []),
             *(["--independent-heads"] if heads and not joint else []),
@@ -207,6 +230,12 @@ def test_resume_finetune_without_original_checkpoint(
     assert saved_draft.independent_heads is heads
     assert saved_draft.leagle_joint_training is joint
     if independent:
+        with pytest.raises(ValueError, match="ttt-steps"):
+            cli.main(
+                TrainConfig.resolve(
+                    [*manifest, "--resume-from-checkpoint", "--ttt-steps", "3"]
+                )
+            )
         field = "independent-fusion" if fusion else "independent-decoders"
         with pytest.raises(ValueError, match=field):
             cli.main(

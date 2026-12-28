@@ -27,6 +27,7 @@ def test_independent_options(parse):
     parsed = parse(args)
     assert getattr(parsed, "loss", parsed).ttt_steps == 1
     assert not getattr(parsed, "draft", parsed).independent_fusion
+    assert getattr(parsed, "draft", parsed).copy_previous_decoder
     parsed = parse([*args, "--independent-fusion"])
     assert getattr(parsed, "draft", parsed).independent_fusion
     for flags in (
@@ -60,12 +61,25 @@ def test_independent_options(parse):
     assert getattr(parsed, "draft", parsed).independent_heads
     with pytest.raises(SystemExit):
         parse([*args, "--leagle-joint-training"])
-    parsed = parse([*args, "--leagle-joint-training", "--from-pretrained", "draft"])
-    assert getattr(parsed, "draft", parsed).leagle_joint_training
+    parsed = parse(
+        [
+            *args,
+            "--leagle-joint-training",
+            "--from-pretrained",
+            "draft",
+            "--ttt-steps",
+            "2",
+            "--no-copy-previous-decoder",
+        ]
+    )
+    draft = getattr(parsed, "draft", parsed)
+    assert draft.leagle_joint_training
+    assert not draft.copy_previous_decoder
 
 
 @pytest.mark.parametrize("fusion", [False, True])
-def test_independent_stages_copy_the_last_trained_stack(tmp_path, fusion):
+@pytest.mark.parametrize("joint", [False, True])
+def test_independent_stages_copy_the_last_trained_stack(tmp_path, fusion, joint):
     target, _ = make_real_models(reduced=False)
     verifier, first, second, third = (
         tmp_path / name for name in ("verifier", "first", "second", "third")
@@ -104,14 +118,16 @@ def test_independent_stages_copy_the_last_trained_stack(tmp_path, fusion):
     flags = ["--from-pretrained", str(first)]
     for invalid in (
         ["--ttt-steps", "3"],
-        ["--leagle-joint-training", "--ttt-steps", "2"],
+        ["--leagle-joint-training", "--ttt-steps", "1"],
+        ["--leagle-joint-training", "--ttt-steps", "3"],
         ["--no-independent-decoders"],
         ["--leagle-loop-hs-loss"],
         ["--leagle-block-size", "2", "--ttt-steps", "2"],
     ):
         with pytest.raises(ValueError):
             initialize(second, *flags, *invalid)
-    weights = initialize(second, *flags, "--ttt-steps", "2")
+    policy = ["--leagle-joint-training"] if joint else []
+    weights = initialize(second, *flags, "--ttt-steps", "2", *policy)
     for name, value in source.items():
         torch.testing.assert_close(weights[name], value, atol=0, rtol=0)
         if name.startswith("layers."):
@@ -140,8 +156,8 @@ def test_independent_stages_copy_the_last_trained_stack(tmp_path, fusion):
         weights["step_fusions.0.fc.weight"].fill_(0.25)
     save_file(weights, second / "model.safetensors")
     flags = ["--from-pretrained", str(second)]
-    for horizon in ("1", "3"):
-        with pytest.raises(ValueError, match="leagle-joint-training"):
+    for horizon in ("1", "4"):
+        with pytest.raises(ValueError, match="leagle-joint-training|exactly one"):
             initialize(third, *flags, "--ttt-steps", horizon, "--leagle-joint-training")
     with pytest.raises(ValueError, match="independent-fusion"):
         initialize(
@@ -154,7 +170,7 @@ def test_independent_stages_copy_the_last_trained_stack(tmp_path, fusion):
         )
     with pytest.raises(ValueError, match="exactly one"):
         initialize(third, *flags, "--ttt-steps", "1")
-    result = initialize(third, *flags, "--ttt-steps", "3")
+    result = initialize(third, *flags, "--ttt-steps", "3", *policy)
     torch.testing.assert_close(
         result["step_decoders.1.0.mlp.up_proj.weight"], weights[name]
     )
@@ -172,11 +188,71 @@ def test_independent_stages_copy_the_last_trained_stack(tmp_path, fusion):
     manifest = TrainConfig.resolve(["--config", str(third / "run.yaml")])
     assert manifest.draft.independent_decoders
     assert manifest.draft.independent_fusion is fusion
+    assert manifest.draft.leagle_joint_training is joint
     assert manifest.loss.ttt_steps == 3
 
 
+@pytest.mark.parametrize("joint", [False, True])
+def test_fresh_position_preserves_the_trained_decoder(tmp_path, joint):
+    target, draft = make_real_models(
+        num_step_decoders=1,
+        independent_fusion=True,
+        independent_heads=True,
+        candidate_head=True,
+        candidate_rerank=False,
+        reduced=False,
+    )
+    verifier, source, output = (
+        tmp_path / name for name in ("verifier", "source", "output")
+    )
+    target.save_pretrained(verifier)
+    # Mark even the RMSNorm weights, which would otherwise start at one in both.
+    with torch.no_grad():
+        for parameter in draft.parameters():
+            if parameter.requires_grad:
+                parameter.fill_(0.25)
+    draft.bfloat16().save_pretrained(source)
+    cfg = TrainConfig.resolve(
+        [
+            "--verifier-name-or-path",
+            str(verifier),
+            "--from-pretrained",
+            str(source),
+            "--no-resume-from-checkpoint",
+            "--save-path",
+            str(output),
+            "--ttt-steps",
+            "2",
+            "--no-copy-previous-decoder",
+            *(["--leagle-joint-training"] if joint else []),
+            "--dry-run",
+        ]
+    )
+    cli.main(cfg)
+    manifest = TrainConfig.resolve(["--config", str(output / "run.yaml")])
+    assert not manifest.draft.copy_previous_decoder
+    assert manifest.draft.leagle_joint_training is joint
+    original = load_file(source / "model.safetensors")
+    weights = load_file(output / "model.safetensors")
+    for key, value in original.items():
+        assert torch.equal(weights[key], value), key
+    added = weights.keys() - original.keys()
+    assert {key.split(".")[0] for key in added} == {
+        "step_decoders",
+        "step_fusions",
+        "step_heads",
+    }
+    for key in added:
+        value = weights[key]
+        if key.endswith("norm.weight"):
+            assert torch.all(value == 1), key
+        else:
+            assert torch.isfinite(value).all(), key
+            assert value.std() > 0, key
+
+
 @pytest.mark.parametrize("positions", [None, 1, 2])
-def test_joint_training_requires_multistep_independent_weights(tmp_path, positions):
+def test_joint_training_without_growth_requires_multistep_weights(tmp_path, positions):
     _, draft = make_real_models(num_step_decoders=positions)
     source = tmp_path / "source"
     if positions == 2:

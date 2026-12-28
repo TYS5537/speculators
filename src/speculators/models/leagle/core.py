@@ -87,20 +87,19 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
             raise ValueError("LEAGLE requires explicit auxiliary target layer IDs")
         width = self.hidden_size
         eps = decoder.rms_norm_eps
-        # Same persistent target memory as the baseline DFlash/DSpark backbone.
-        self.fc = nn.Linear(len(self.target_layer_ids) * width, width, bias=False)
-        self.hidden_norm = Qwen3RMSNorm(width, eps=eps)
-        # Fuse the known token and the previous token's draft state once per
-        # token, outside the shared core. No new token is consumed by a loop.
-        self.embed_norm = Qwen3RMSNorm(width, eps=eps)
-        self.state_norm = Qwen3RMSNorm(width, eps=eps)
-        self.input_fc = nn.Linear(2 * width, width, bias=False)
+        # Preserve the original names and optimizer parameter order for position 1.
+        fusion = self._new_fusion()
+        self.fc = fusion.fc
+        self.hidden_norm = fusion.hidden_norm
+        self.embed_norm = fusion.embed_norm
+        self.state_norm = fusion.state_norm
+        self.input_fc = fusion.input_fc
         # Keep the original layers.* keys for the shared model and position 1.
         self.layers = self._new_decoder()
         self.step_decoders = nn.ModuleList(
             self._new_decoder() for _ in range(1, config.num_step_decoders)
         )
-        self.norm = Qwen3RMSNorm(width, eps=eps)
+        self.norm = fusion.norm
         # The first position retains the original top-level checkpoint keys.
         self.step_fusions = nn.ModuleList()
         if config.independent_fusion:
@@ -117,12 +116,7 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
             # Build the head after backbone initialization and isolate its RNG:
             # adding the auxiliary objective must not change the seeded backbone.
             with torch.random.fork_rng(devices=[]):
-                self.candidate_head = LowRankCandidateHead(
-                    width,
-                    self.draft_vocab_size,
-                    config.candidate_head_rank,
-                    initializer_range=decoder.initializer_range,
-                )
+                self.candidate_head = self._new_candidate_head()
         # Keep candidate_head.* as position 1, including in one-step checkpoints.
         self.step_heads = nn.ModuleList()
         if config.independent_heads:
@@ -165,6 +159,28 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
             LEagleDecoderLayer(decoder, i) for i in range(decoder.num_hidden_layers)
         )
 
+    def _new_fusion(self):
+        width = self.hidden_size
+        eps = self.config.transformer_layer_config.rms_norm_eps
+        return nn.ModuleDict(
+            {
+                "fc": nn.Linear(len(self.target_layer_ids) * width, width, bias=False),
+                "hidden_norm": Qwen3RMSNorm(width, eps=eps),
+                "embed_norm": Qwen3RMSNorm(width, eps=eps),
+                "state_norm": Qwen3RMSNorm(width, eps=eps),
+                "input_fc": nn.Linear(2 * width, width, bias=False),
+                "norm": Qwen3RMSNorm(width, eps=eps),
+            }
+        )
+
+    def _new_candidate_head(self):
+        return LowRankCandidateHead(
+            self.hidden_size,
+            self.draft_vocab_size,
+            self.config.candidate_head_rank,
+            initializer_range=self.config.transformer_layer_config.initializer_range,
+        )
+
     def iter_context_layers(self):
         """Iterate physical layers in the order used by the verified KV cache."""
         yield from self.layers
@@ -197,12 +213,7 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
             return self.step_heads[step - 1]
         return self.candidate_head
 
-    def add_step_decoder(self):
-        """Initialize one new position from its predecessor before optimizer setup."""
-        if not self.config.independent_decoders:
-            raise ValueError("Growing the decoder chain requires independent_decoders")
-        if self.leagle_joint_training:
-            raise ValueError("Cannot grow the decoder chain during joint training")
+    def _copy_last_position(self):
         last = self.step_decoders[-1] if self.step_decoders else self.layers
         self.step_decoders.append(deepcopy(last))
         if self.config.independent_fusion:
@@ -210,6 +221,32 @@ class LEagleDraftModel(DraftVocabMixin, SpeculatorModel):
         if self.config.independent_heads:
             previous = self.head_for_step(self.config.num_step_decoders - 1)
             self.step_heads.append(deepcopy(previous))
+
+    def _append_fresh_position(self):
+        # Stages restart with the same seed. Give each position its own repeatable
+        # initialization without advancing the training or sampler RNG.
+        seed = (torch.initial_seed() + self.config.num_step_decoders) % (2**64)
+        with torch.random.fork_rng(devices=[]), torch.device("cpu"):
+            torch.default_generator.manual_seed(seed)
+            reference = self.fc.weight
+            decoder = self._new_decoder().apply(self._initialize_weights)
+            self.step_decoders.append(decoder.to(reference))
+            if self.config.independent_fusion:
+                fusion = self._new_fusion().apply(self._initialize_weights)
+                self.step_fusions.append(fusion.to(reference))
+            if self.config.independent_heads:
+                self.step_heads.append(self._new_candidate_head().to(reference))
+
+    def add_step_decoder(self, *, copy_previous=True):
+        """Initialize one new position before optimizer setup."""
+        if not self.config.independent_decoders:
+            raise ValueError("Growing the decoder chain requires independent_decoders")
+        if self.leagle_joint_training:
+            raise ValueError("Cannot grow the decoder chain during joint training")
+        if copy_previous:
+            self._copy_last_position()
+        else:
+            self._append_fresh_position()
         self.config.num_step_decoders += 1
         proposals = self.config.speculators_config
         if proposals is not None:

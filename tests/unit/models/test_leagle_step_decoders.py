@@ -28,6 +28,43 @@ def grow(model, steps=3, *, fusion=False, heads=False):
     return model
 
 
+@pytest.mark.parametrize("independent", [False, True])
+def test_fresh_positions_have_distinct_reproducible_weights(independent):
+    model = grow(
+        make_model(candidate_head=True, candidate_rerank=False).bfloat16(),
+        steps=1,
+        fusion=independent,
+        heads=independent,
+    )
+    replica = copy.deepcopy(model)
+    for draft in (model, replica):
+        before = torch.get_rng_state()
+        draft.add_step_decoder(copy_previous=False)
+        draft.add_step_decoder(copy_previous=False)
+        assert torch.equal(before, torch.get_rng_state())
+        expected = 2 if independent else 0
+        assert len(draft.step_fusions) == len(draft.step_heads) == expected
+        assert "copy_previous_decoder" not in draft.config.model_dump()
+
+    for stacks, other in (
+        (model.step_decoders, replica.step_decoders),
+        (model.step_fusions, replica.step_fusions),
+        (model.step_heads, replica.step_heads),
+    ):
+        if not stacks:
+            continue
+        for first, second, repeated in zip(
+            stacks[0].parameters(),
+            stacks[1].parameters(),
+            other[1].parameters(),
+            strict=True,
+        ):
+            assert second.dtype == torch.bfloat16
+            assert torch.equal(second, repeated)
+            if first.ndim == 2:
+                assert not torch.equal(first, second)
+
+
 @pytest.mark.parametrize("fusion", [False, True])
 def test_copied_decoders_keep_predictions_and_only_last_step_loss(fusion):
     shared = make_model()

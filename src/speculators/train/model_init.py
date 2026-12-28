@@ -82,7 +82,9 @@ def load_leagle_training_weights(args, config, t2d, d2t):
         raise ValueError("Source draft checkpoint has missing or incompatible weights")
     if config.independent_decoders:
         if args.ttt_steps > config.num_step_decoders:
-            model.add_step_decoder()
+            model.add_step_decoder(
+                copy_previous=getattr(args, "copy_previous_decoder", True)
+            )
         model.prepare_step_decoder_training(
             joint=getattr(args, "leagle_joint_training", False)
         )

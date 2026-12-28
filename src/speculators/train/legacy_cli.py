@@ -54,7 +54,8 @@ _LEGACY_FIELDS = """
     train_data_ratio no_resume_from_checkpoint logger total_seq_len log_freq
     profile_freq
     log_dir run_name num_layers num_loops loop_mode leagle_block_size
-    independent_decoders independent_fusion independent_heads leagle_joint_training
+    independent_decoders copy_previous_decoder independent_fusion independent_heads
+    leagle_joint_training
     draft_arch draft_hidden_act
     candidate_head candidate_rerank candidate_head_rank candidate_head_top_k
     candidate_head_loss_weight candidate_head_chunk_size

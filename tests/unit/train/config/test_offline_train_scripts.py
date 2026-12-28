@@ -46,6 +46,8 @@ def _script(method, *, preview=True, cwd=ROOT, recipes=RECIPES, **env):
         "MAX_ANCHORS",
         "SEQ_LENGTH",
         "SLIDING_WINDOW",
+        "COPY_PREVIOUS_DECODER",
+        "JOINT_ON_GROWTH",
         "INDEPENDENT_HEADS",
         "CANDIDATE_HEAD",
         "CANDIDATE_RERANK",
@@ -334,6 +336,8 @@ def test_ttt_edited_defaults_reach_every_stage(tmp_path):
         ("LEAGLE_LOSS_CHUNK_SIZE", "4096", "2048"),
         ("CANDIDATE_HEAD_RANK", '""', "192"),
         ("LR", "6e-4", "3e-4"),
+        ("COPY_PREVIOUS_DECODER", "1", "0"),
+        ("JOINT_ON_GROWTH", "1", "0"),
     ]:
         assert source.count(f"    {key}={original}") == 1
         source = source.replace(f"    {key}={original}", f"    {key}={edited}", 1)
@@ -344,12 +348,21 @@ def test_ttt_edited_defaults_reach_every_stage(tmp_path):
         "INDEPENDENT_FUSION": "1",
         "JOINT_EPOCHS": "1",
     }
-    for overrides in ({}, {"MAX_ANCHORS": "512", "CANDIDATE_HEAD_RANK": "128"}):
+    for overrides in (
+        {},
+        {
+            "MAX_ANCHORS": "512",
+            "CANDIDATE_HEAD_RANK": "128",
+            "COPY_PREVIOUS_DECODER": "1",
+            "JOINT_ON_GROWTH": "1",
+        },
+    ):
         commands = list(_ttt_commands(**env, **overrides))
         assert len(commands) == 8
         for i, args in enumerate(commands):
             cfg = TrainConfig.resolve(args)
-            assert cfg.draft.leagle_joint_training is (i == 7)
+            assert cfg.draft.leagle_joint_training is (i > 0 if overrides else i == 7)
+            assert cfg.draft.copy_previous_decoder is (bool(overrides) or i in (0, 7))
             assert cfg.optimizer.lr == 3e-4
             assert cfg.data.max_anchors == (512 if overrides else 1024)
             assert cfg.data.total_seq_len == 6144
@@ -411,6 +424,7 @@ def test_ttt_head_layout_defaults(tmp_path, settings, layout):
     for args in commands:
         assert "--candidate-head-rank" not in args
         draft = TrainConfig.resolve(args).draft
+        assert draft.copy_previous_decoder
         assert (
             draft.independent_decoders,
             draft.independent_fusion,
@@ -430,6 +444,17 @@ def test_independent_heads_explicit_warm_start():
     assert "--no-independent-heads" in args
 
 
+def test_copy_previous_decoder_single_stage():
+    env = {"DRAFT_MODEL": "one step", "INDEPENDENT_FUSION": "1"}
+    _, cfg = _preview("leagle", **env, TTT_STEPS="2")
+    assert cfg.draft.copy_previous_decoder
+    args, cfg = _preview("leagle", **env, TTT_STEPS="2", COPY_PREVIOUS_DECODER="0")
+    assert "--no-copy-previous-decoder" in args
+    assert not cfg.draft.copy_previous_decoder
+    args, _ = _preview("leagle", **env, TTT_STEPS="1", COPY_PREVIOUS_DECODER="0")
+    assert "--no-copy-previous-decoder" not in args
+
+
 @pytest.mark.parametrize(("independent", "fusion"), TTT_MODES)
 def test_leagle_ttt_handoff_and_config_roundtrip(tmp_path, independent, fusion):
     root = tmp_path / "progressive run"
@@ -440,6 +465,7 @@ def test_leagle_ttt_handoff_and_config_roundtrip(tmp_path, independent, fusion):
             TTT_EPOCHS=",".join(map(str, epochs)),
             INDEPENDENT_DECODERS=str(int(independent)),
             INDEPENDENT_FUSION=str(int(fusion)),
+            COPY_PREVIOUS_DECODER="0",
             MAX_SAMPLES="100000",
             CANDIDATE_HEAD="1",
             CANDIDATE_RERANK="0",
@@ -453,7 +479,9 @@ def test_leagle_ttt_handoff_and_config_roundtrip(tmp_path, independent, fusion):
     for i, (args, count) in enumerate(zip(commands, epochs, strict=True), 1):
         cfg = TrainConfig.resolve(args)
         assert cfg.loss.ttt_steps == i
-        assert not cfg.draft.leagle_joint_training
+        assert cfg.draft.leagle_joint_training is (independent and i > 1)
+        assert cfg.draft.copy_previous_decoder is (not independent or i == 1)
+        assert cfg.optimizer.lr == 6e-4
         assert (cfg.data.num_workers, cfg.data.prefetch_factor) == (16, 4)
         assert cfg.draft.independent_decoders is independent
         assert cfg.draft.independent_fusion is fusion
@@ -495,6 +523,7 @@ def test_joint_stage_preserves_horizon_and_base_lr(tmp_path, fusion):
         _ttt_commands(
             OUTPUT_DIR=tmp_path.as_posix(),
             TTT_EPOCHS="1,1,1,1,1,1,3",
+            JOINT_ON_GROWTH="0",
             JOINT_EPOCHS="2",
             LEAGLE_JOINT_TRAINING="1",  # Must never leak into stages 1 through 7.
             INDEPENDENT_DECODERS="1",
@@ -541,6 +570,9 @@ def test_leagle_direct_joint_stage_defaults():
 @pytest.mark.parametrize(
     ("method", "settings", "message"),
     [
+        ("leagle", {"COPY_PREVIOUS_DECODER": "2"}, "COPY_PREVIOUS_DECODER"),
+        ("leagle_ttt", {"COPY_PREVIOUS_DECODER": "-1"}, "COPY_PREVIOUS_DECODER"),
+        ("leagle_ttt", {"JOINT_ON_GROWTH": "2"}, "JOINT_ON_GROWTH"),
         ("leagle_ttt", {"JOINT_EPOCHS": "-1"}, "JOINT_EPOCHS"),
         (
             "leagle_ttt",
@@ -682,6 +714,27 @@ def test_joint_stage_can_be_appended_and_resumed(tmp_path):
     assert restored.trainer.save_path == cfg.trainer.save_path
 
 
+def test_ttt_switch_growth_policy_only_between_stages(tmp_path):
+    env = {"OUTPUT_DIR": tmp_path.as_posix(), "TTT_EPOCHS": "1"}
+    old = list(_ttt_commands(**env, JOINT_ON_GROWTH="0"))
+    _save_ttt_stage(old[0], finalized=True)
+    _save_ttt_stage(old[1], finalized=False)
+
+    result = _script("leagle_ttt", **env, RESUME="1")
+    assert result.returncode != 0
+    assert "JOINT_ON_GROWTH=0" in result.stderr
+    assert not result.stdout
+
+    SingleGPUCheckpointer(tmp_path / "ttt_2/checkpoints").mark_epoch_finalized(0, 12)
+    remaining = list(_ttt_commands(**env, RESUME="1"))
+    assert len(remaining) == 5
+    first = TrainConfig.resolve(remaining[0])
+    assert first.draft.from_pretrained.endswith("/ttt_2/checkpoints/0")
+    assert first.loss.ttt_steps == 3
+    assert first.trainer.no_resume_from_checkpoint
+    assert first.draft.leagle_joint_training
+
+
 @pytest.mark.parametrize(("independent", "fusion"), TTT_MODES)
 def test_leagle_ttt_resume_skips_only_finalized_epochs(tmp_path, independent, fusion):
     root = tmp_path / "stages"
@@ -693,13 +746,21 @@ def test_leagle_ttt_resume_skips_only_finalized_epochs(tmp_path, independent, fu
     }
     commands = list(_ttt_commands(**env))
     _save_ttt_stage(commands[0], finalized=True)
+    # A changed initialization policy applies only to future stages.
+    if independent:
+        commands[1].append("--no-copy-previous-decoder")
     _save_ttt_stage(commands[1], finalized=False)
 
     resumed = list(_ttt_commands(**env, RESUME="1"))
     assert len(resumed) == 6
     assert "--resume-from-checkpoint" in resumed[0]
+    assert {"--copy-previous-decoder", "--no-copy-previous-decoder"}.isdisjoint(
+        resumed[0]
+    )
     cfg = TrainConfig.resolve(resumed[0])
     assert cfg.loss.ttt_steps == 2
+    assert cfg.draft.copy_previous_decoder is (not independent)
+    assert cfg.draft.leagle_joint_training is independent
     assert cfg.draft.independent_decoders is independent
     assert cfg.draft.independent_fusion is fusion
     assert cfg.draft.independent_heads is fusion
