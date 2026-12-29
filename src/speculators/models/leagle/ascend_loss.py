@@ -1,4 +1,4 @@
-"""Optional Ascend A2/A3 loss for a frozen projection and cached CE + TV."""
+"""Optional Ascend A2/A3 loss for dense or factorized heads and cached CE + TV."""
 
 import hashlib
 import logging
@@ -7,6 +7,7 @@ import platform
 import re
 from ctypes import CDLL, c_int, c_void_p
 from functools import lru_cache
+from importlib import import_module
 from pathlib import Path
 from shutil import which
 from subprocess import CalledProcessError, run
@@ -235,23 +236,43 @@ class _VectorLoss(torch.autograd.Function):
             weight.shape[0],
             1,
         )
-        dh = torch.mm(dz, weight).unsqueeze(0)
-        return dh, None, None, None, None, None, None
+        # In the factorized path hidden is the saved BF16 reduced activation.
+        # Both consumers use the same dz. Keep the transpose as a view so that
+        # computing the weight gradient does not copy the full logits matrix.
+        del probs
+        dh = torch.mm(dz, weight).unsqueeze(0) if ctx.needs_input_grad[0] else None
+        dw = torch.mm(dz.t(), hidden[0]) if ctx.needs_input_grad[1] else None
+        return dh, dw, None, None, None, None, None
 
 
-def _supported_inputs(hidden, weight, teacher, slots, ids):
+def _supported_inputs(hidden, weight, teacher, slots, ids, down_weight=None):
     if weight.ndim != _MATRIX_NDIM:
         return False
     vocab, width = weight.shape
+    types = (torch.float32, torch.bfloat16)
+    if down_weight is None:
+        if weight.dtype != torch.bfloat16 or weight.requires_grad:
+            return False
+    else:
+        if (
+            down_weight.ndim != _MATRIX_NDIM
+            or down_weight.shape[0] != width
+            or not 0 < width <= vocab
+            or width > down_weight.shape[1]
+            or weight.dtype not in types
+            or down_weight.dtype not in types
+            or down_weight.device != hidden.device
+            or not down_weight.is_contiguous()
+        ):
+            return False
+        width = down_weight.shape[1]
     n = slots.numel()
     return (
         0 < n <= _MAX_ROWS
         and 0 < vocab <= _MAX_VOCAB
         and width > 0
         and hidden.shape == (1, n, width)
-        and hidden.dtype in (torch.float32, torch.bfloat16)
-        and weight.dtype == torch.bfloat16
-        and not weight.requires_grad
+        and hidden.dtype in types
         and teacher.shape == (1, ids.numel(), vocab)
         and teacher.dtype == torch.float32
         and not teacher.requires_grad
@@ -267,6 +288,37 @@ def _supported_inputs(hidden, weight, teacher, slots, ids):
     )
 
 
+def _dense_cache_layout(ops, *tensors):
+    """Pointers passed to Ascend C must refer to linear rows, even on NPU."""
+    try:
+        return all(str(ops.get_npu_format(t)) in ("ND", "NCHW") for t in tensors)
+    except (AttributeError, RuntimeError, TypeError, ValueError):
+        return False
+
+
+def _projection_inputs(objective, hidden):
+    """Keep the first linear in autograd and checkpoint just the large head."""
+    weight = objective.draft_weight
+    if objective.down_weight is None:
+        return hidden.bfloat16(), weight
+
+    reduced = torch.nn.functional.linear(hidden, objective.down_weight)
+    if weight.dtype == torch.float32:
+        # Keep the cast differentiable. TrainingObjective lives for one forward
+        # only, so separate chunks can share a cast without crossing an update.
+        if (
+            weight.is_leaf
+            and weight.requires_grad
+            and torch.is_autocast_cache_enabled()
+        ):
+            if objective.vector_up_weight is None:
+                objective.vector_up_weight = weight.bfloat16()
+            weight = objective.vector_up_weight
+        else:
+            weight = weight.bfloat16()
+    return reduced, weight
+
+
 def try_vector_loss(objective, hidden, plan, gradients):
     """Return the masked chunk result, or None to run the existing code."""
     cache = objective.teacher_cache
@@ -279,7 +331,6 @@ def try_vector_loss(objective, hidden, plan, gradients):
         or objective.model.config.leagle_block_size != 1
         or objective.shared_normalization
         or objective.candidate_loss is not None
-        or objective.down_weight is not None
         or set(objective.loss_config) != {"ce", "tv"}
         or cache is None
         or plan is None
@@ -289,20 +340,33 @@ def try_vector_loss(objective, hidden, plan, gradients):
         or not torch.is_autocast_enabled("npu")
         or torch.get_autocast_dtype("npu") != torch.bfloat16
         or not _supported_inputs(
-            hidden, objective.draft_weight, cache.probs, plan.slots, cache.ids
+            hidden,
+            objective.draft_weight,
+            cache.probs,
+            plan.slots,
+            cache.ids,
+            objective.down_weight,
         )
     ):
         return None
     device = torch.get_device_module("npu").current_device()
     if device != hidden.device.index:
         return None
+    # A contiguous PyTorch view can still wrap a blocked device format.
+    try:
+        ops = import_module("torch_npu")
+    except ImportError:
+        return None
+    if not _dense_cache_layout(ops, cache.probs, cache.ids, plan.slots):
+        return None
     kernel = _load(device)
     if kernel is None:
         return None
     metrics = objective.collect_metrics
+    projected, weight = _projection_inputs(objective, hidden)
     ce, tv, meta = _VectorLoss.apply(
-        hidden.bfloat16(),
-        objective.draft_weight,
+        projected,
+        weight,
         cache.probs,
         plan.slots,
         cache.ids,

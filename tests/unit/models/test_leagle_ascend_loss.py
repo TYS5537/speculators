@@ -11,6 +11,7 @@ import pytest
 import torch
 
 from speculators.models.leagle import ascend_loss
+from speculators.models.leagle.output_head import project_output
 from speculators.models.leagle.teacher_cache import TeacherLookupPlan, cached_terms
 from speculators.models.metrics import resolve_training_loss
 
@@ -267,6 +268,91 @@ def test_layout_guards():
         assert not supported(h, w.requires_grad_(), p, slots, ids)
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_trainable_low_rank_layout(dtype):
+    with torch.device("meta"):
+        h = torch.empty(1, 3072, 2560)
+        down = torch.empty(320, 2560, dtype=dtype, requires_grad=True)
+        up = torch.empty(151936, 320, dtype=dtype, requires_grad=True)
+        p = torch.empty(1, 3000, 151936)
+        slots = torch.empty(3072, dtype=torch.long)
+        ids = torch.empty(1, 3000, dtype=torch.long)
+        supported = ascend_loss._supported_inputs
+        assert supported(h, up, p, slots, ids, down)
+        assert not supported(h, up, p, slots, ids)
+        assert not supported(h, up, p, slots, ids, down[:-1])
+        assert not supported(h, up, p, slots, ids, down.half())
+        assert not supported(h, up.half(), p, slots, ids, down)
+        assert not supported(h, up, p, slots, ids, down.t().contiguous().t())
+        assert not supported(h, up.t().contiguous().t(), p, slots, ids, down)
+        assert not supported(h, up, p, slots, ids, down.reshape(-1))
+
+
+def test_device_cache_layout_rejects_blocked_pointers():
+    check = ascend_loss._dense_cache_layout
+    ops = SimpleNamespace(get_npu_format=lambda t: t)
+    assert check(ops, "ND", "NCHW", "ND")
+    for i in range(3):
+        formats = ["ND"] * 3
+        formats[i] = "FRACTAL_NZ"
+        assert not check(ops, *formats)
+    assert not check(SimpleNamespace(), "ND")
+
+
+@pytest.mark.parametrize("cache", [True, False])
+def test_low_rank_backward_replays_only_up_projection(monkeypatch, cache):
+    # Stand in for the device kernel with a known dLogits. Real autograd runs
+    # both linears and accumulates gradients through two differently sized chunks.
+    npu = SimpleNamespace(current_stream=lambda: SimpleNamespace(npu_stream=1))
+    monkeypatch.setattr(torch, "get_device_module", lambda _: npu)
+    torch.manual_seed(320)
+    hidden = torch.randn(1, 9, 16, requires_grad=True)
+    down = torch.randn(4, 16, requires_grad=True)
+    up = torch.randn(23, 4, requires_grad=True)
+    objective = SimpleNamespace(
+        down_weight=down, draft_weight=up, vector_up_weight=None
+    )
+    dz = {n: torch.randn(n, 23, dtype=torch.bfloat16) for n in (4, 5)}
+    buffers = []
+    calls = []
+
+    def project(reduced, weight, _metrics=False):
+        # The native backward overwrites its private log-probability buffer.
+        calls.append(reduced.shape)
+        logits = reduced[0] @ weight.t()
+        buffers.append(logits)
+        return logits, logits.float()[None], None
+
+    def launch(_, ptr, *args):
+        if args[-1] == 1:
+            assert ptr == buffers[-1].data_ptr()
+            buffers[-1].copy_(dz[args[-5]])
+
+    monkeypatch.setattr(ascend_loss, "_project", project)
+    lib = SimpleNamespace(launch_native_v2=launch)
+    outputs, expected, scales, weights = [], [], [], []
+    with torch.autocast("cpu", dtype=torch.bfloat16, cache_enabled=cache):
+        for h in hidden.split([4, 5], dim=1):
+            x, w = ascend_loss._projection_inputs(objective, h)
+            weights.append(w)
+            n = x.shape[1]
+            slots = torch.arange(n)
+            ce, _, _ = ascend_loss._VectorLoss.apply(
+                x, w, torch.empty(1, n, 23), slots, slots[None], False, (lib, 40)
+            )
+            outputs.append(ce)
+            ref = project_output(h, up, down)
+            expected.append(ref)
+            scales.append(dz[n][None])
+    assert (weights[0] is weights[1]) == cache
+    inputs = (hidden, down, up)
+    reference = torch.autograd.grad(expected, inputs, scales)
+    actual = torch.autograd.grad(outputs, inputs, [torch.ones_like(t) for t in outputs])
+    torch.testing.assert_close(actual, reference, atol=0, rtol=0)
+    assert len(calls) == 4
+    assert all(shape[-1] == down.shape[0] for shape in calls)
+
+
 @pytest.mark.parametrize("rows", [0, 511, 512, 513, 1024, 4097, 2**31])
 def test_chunk_length_is_runtime(rows):
     with torch.device("meta"):
@@ -334,10 +420,13 @@ def test_cpu_training_with_switch_set(monkeypatch):
     torch.testing.assert_close(*results, rtol=0, atol=0)
 
 
-@pytest.mark.skipif(
+_device_test = pytest.mark.skipif(
     os.environ.get("LEAGLE_ASCEND_VECTOR_LOSS") != "1",
     reason="Opt in to build and test the dav-2201 library",
 )
+
+
+@_device_test
 @pytest.mark.parametrize(
     ("rows", "vocab", "width"),
     [
@@ -359,6 +448,28 @@ def test_cpu_training_with_switch_set(monkeypatch):
     ],
 )
 def test_vector_matches_eager_on_ascend(rows, vocab, width):
+    _compare_on_ascend(rows, vocab, width, None, torch.bfloat16)
+
+
+@_device_test
+@pytest.mark.parametrize(
+    ("rows", "vocab", "width", "rank", "dtype"),
+    [
+        (513, 151936, 2560, 320, torch.float32),
+        (17, 151936, 2560, 320, torch.bfloat16),
+        (9, 257, 128, 32, torch.float32),
+        (1025, 6401, 256, 64, torch.bfloat16),
+        (3, 6419, 257, 65, torch.bfloat16),
+        (41, 128257, 4096, 640, torch.float32),
+        (769, 151936, 2560, 640, torch.bfloat16),
+        (4097, 511, 1024, 64, torch.float32),
+    ],
+)
+def test_trainable_head_on_ascend(rows, vocab, width, rank, dtype):
+    _compare_on_ascend(rows, vocab, width, rank, dtype)
+
+
+def _compare_on_ascend(rows, vocab, width, rank, dtype):
     pytest.importorskip("torch_npu")
     npu = torch.get_device_module("npu")
     if (
@@ -367,8 +478,13 @@ def test_vector_matches_eager_on_ascend(rows, vocab, width):
     ):
         pytest.skip("Requires a compatible Ascend A2 or A3 NPU")
     torch.manual_seed(512)
-    w = torch.randn(vocab, width, device="npu", dtype=torch.bfloat16) * 0.02
+    w = torch.randn(vocab, rank or width, device="npu", dtype=dtype) * 0.02
     h = torch.randn(1, rows, width, device="npu", requires_grad=True)
+    down = None
+    inputs: tuple[torch.Tensor, ...] = (h,)
+    if rank is not None:
+        down = torch.randn(rank, width, device="npu", dtype=dtype) * 0.02
+        inputs = (h, down.requires_grad_(), w.requires_grad_())
     scores = torch.randn(1, 11, vocab, device="npu", dtype=torch.bfloat16)
     p = scores.softmax(-1, dtype=torch.float32)
     ids = scores.argmax(-1)
@@ -385,12 +501,13 @@ def test_vector_matches_eager_on_ascend(rows, vocab, width):
         collect_metrics=True,
         candidate_loss=None,
         shared_normalization=False,
-        down_weight=None,
+        down_weight=down,
+        vector_up_weight=None,
         loss_config=config,
     )
     plan = TeacherLookupPlan(rows, slots)
     with torch.autocast("npu", dtype=torch.bfloat16):
-        logits = torch.nn.functional.linear(h.bfloat16(), w)
+        logits = project_output(h.bfloat16(), w, down)
         expected, overlap = cached_terms(
             logits, p[:, slots], ids[:, slots], config, True
         )
@@ -403,6 +520,8 @@ def test_vector_matches_eager_on_ascend(rows, vocab, width):
     torch.testing.assert_close(target, ids[:, slots])
     torch.testing.assert_close(acceptance, overlap, rtol=0, atol=2e-6)
     scales = tuple(torch.randn_like(x) / rows for x in expected)
-    (reference,) = torch.autograd.grad(expected, h, scales)
-    (gradient,) = torch.autograd.grad(actual, h, scales)
-    assert (gradient - reference).norm() <= 1e-7 + 0.001 * reference.norm()
+    references = torch.autograd.grad(expected, inputs, scales)
+    gradients = torch.autograd.grad(actual, inputs, scales)
+    for ref, grad in zip(references, gradients, strict=True):
+        assert grad.dtype == ref.dtype
+        assert (grad.float() - ref.float()).norm() <= 1e-7 + 0.001 * ref.float().norm()

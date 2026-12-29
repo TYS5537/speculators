@@ -86,6 +86,7 @@ class TrainingObjective:
         self.down_weight = (
             model.candidate_head.down_proj.weight if model.low_rank_main else None
         )
+        self.vector_up_weight = None  # Lazy BF16 cast, shared only within this forward.
         self.loss_config = (
             {"kl_div": (kl_div_loss, 1.0)} if loss_config is None else loss_config
         )
