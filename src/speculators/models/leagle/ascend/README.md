@@ -1,6 +1,6 @@
 # Optional Ascend C loss for LEAGLE
 
-The masked loss can read selected teacher probabilities directly on compatible Ascend A2 and A3 devices. Forward saves two bits per vocabulary entry to record which probability was smaller and whether they tied. Backward uses these comparisons and a saved sum, so it can skip reading the teacher cache again. CANN still runs the output projection, softmax, log-softmax and hidden-state gradient matrix multiply.
+The masked loss can read selected teacher probabilities directly on compatible Ascend A2 and A3 devices. Forward saves two bits per vocabulary entry to record which probability was smaller and whether they tied. Backward uses these comparisons and a saved sum, so it can skip reading the teacher cache again. CANN runs the projections, softmax, log-softmax and gradient matrix multiplications.
 
 Only the A3 `Ascend910_9372` has been tested on hardware. The same `dav-2201` build can run on devices that report architecture 2201. When the runtime omits the architecture, the trainer checks for an A2 name such as `Ascend910B1` or an A3 name such as `Ascend910_9382`. The older `Ascend910B` alone does not qualify.
 
@@ -30,8 +30,13 @@ On a cache miss the loader also checks for a manually built `leagle_vector.so` b
 
 ## Runtime shapes
 
-One build accepts a frozen BF16 projection `[V, H]`, hidden states `[1, N, H]`, FP32 teacher probabilities `[1, C, V]`, int64 teacher labels `[1, C]` and int64 slots `[N]`. These tensors must be contiguous on the current NPU. The vocabulary, hidden width and number of selected positions can change between calls. The 512 anchors in the example are a training setting. The trainer still controls chunking and memory use.
+Both paths use hidden states `[1, N, H]`, FP32 teacher probabilities `[1, C, V]`, int64 teacher labels `[1, C]` and int64 slots `[N]`. Inputs must be contiguous on the current NPU. The kernel reads the three teacher lookup buffers directly. They must also have dense ND or NCHW device storage. If their physical format cannot be verified, the worker uses the ordinary loss. Vocabulary size, hidden width and the number of selected rows come from each chunk.
+
+- The dense path takes a frozen BF16 weight `[V, H]` and returns the hidden-state gradient.
+- The low-rank main head (`candidate_head=true`, `candidate_rerank=false`) takes FP32 or BF16 weights `[R, H]` and `[V, R]` under BF16 autocast. The rank must be between 1 and `min(H, V)`. The first linear stays in PyTorch autograd. The loss saves its BF16 output `[1, N, R]` and replays just the vocabulary projection and normalization during backward. The same logits gradient drives both the reduced activation gradient and the vocabulary weight gradient. Autograd then computes the input and down-projection weight gradients. A trainable FP32 leaf up-projection shares a differentiable BF16 cast across chunks of this forward when autocast caching is enabled.
+
+Use the same opt-in switch for either head. The low-rank path reuses the existing packed library and its ABI. Changing the rank requires no new Ascend C build. The new Qwen3-4B training example defaults to rank 320 and allows up to 3,072 anchors. Actual supervised row counts vary by step.
 
 Each of the two masks uses `32 * ceil(V / 256)` bytes per selected position. Partial tiles are padded only in local memory. The kernel reads and writes the exact row length in device memory. Vocabulary IDs travel through FP32 metadata, so the fast path accepts up to 2^24 vocabulary entries. The row counts N and C must be positive and fit in signed 32-bit launch arguments. Device memory and the projection and normalization operators impose their own limits.
 
-Incompatible hardware, partial cache plans, block prediction, candidate heads and unsupported shapes keep the existing loss without compiling. If an eligible chunk needs a build and it fails, training stops with an error. Fix the build environment or set `LEAGLE_ASCEND_VECTOR_LOSS=0` to use the original loss. To compare runs, change only this switch and use separate output directories.
+Incompatible hardware, partial cache plans, block prediction, auxiliary candidate distillation, shared FP32 normalization and unsupported shapes keep the existing loss without compiling. If an eligible chunk needs a build and it fails, training stops with an error. Fix the build environment or set `LEAGLE_ASCEND_VECTOR_LOSS=0` to use the original loss. To compare runs, change only this switch and use separate output directories.
